@@ -16,10 +16,13 @@ import {
   ChevronRight,
   ChevronDown,
   QrCode,
+  Mic,
+  MicOff,
+  ImagePlus,
 } from 'lucide-react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import type { IdeaCard, PermissionMode, SessionTurn, TaskRecord, ThinkingLevel } from '../types';
+import type { IdeaCard, ImageAttachment, PermissionMode, SessionTurn, TaskRecord, ThinkingLevel } from '../types';
 import { HeronMark } from './HeronMark';
 
 const THINKING_OPTIONS: Array<{ id: ThinkingLevel; short: string; label: string; desc: string }> = [
@@ -97,13 +100,17 @@ export function ChatHall({
   onOpenSettings?: () => void;
   wechatConnected?: boolean;
   onOpenWechatQr?: () => void;
-  onSendMessage: (msg: string) => Promise<void>;
+  onSendMessage: (msg: string, images?: ImageAttachment[]) => Promise<void>;
   onStop: () => void;
   onAcceptIdea: (id: string) => void;
   onDismissIdea: (id: string) => void;
   onPatrolNow: () => Promise<void>;
 }) {
   const [input, setInput] = useState('');
+  const [pendingImages, setPendingImages] = useState<ImageAttachment[]>([]);
+  const [isDragging, setIsDragging] = useState(false);
+  const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
+  const [isListening, setIsListening] = useState(false);
   const [patrolling, setPatrolling] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -117,6 +124,22 @@ export function ChatHall({
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const ideasPopoverRef = useRef<HTMLDivElement | null>(null);
   const thinkingPopoverRef = useRef<HTMLDivElement | null>(null);
+  const recognitionRef = useRef<any>(null);
+  const voiceBaseInputRef = useRef('');
+
+  const speechSupported =
+    typeof window !== 'undefined' &&
+    Boolean((window as any).SpeechRecognition || (window as any).webkitSpeechRecognition);
+
+  useEffect(() => {
+    return () => {
+      try {
+        recognitionRef.current?.stop();
+      } catch {
+        // ignore
+      }
+    };
+  }, []);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: streamingText ? 'auto' : 'smooth' });
@@ -157,26 +180,116 @@ export function ChatHall({
   const handleSubmit = async (e?: React.FormEvent) => {
     e?.preventDefault();
     const text = input.trim();
-    if (!text || isGenerating) return;
+    if ((!text && pendingImages.length === 0) || isGenerating) return;
+    if (isListening) {
+      try {
+        recognitionRef.current?.stop();
+      } catch {
+        // ignore
+      }
+      setIsListening(false);
+    }
+    const imgsToSend = [...pendingImages];
     setInput('');
-    await onSendMessage(text);
+    setPendingImages([]);
+    await onSendMessage(text, imgsToSend.length > 0 ? imgsToSend : undefined);
     setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: 'smooth' }), 60);
   };
 
-  const handleFilePick = async (file: File) => {
+  const handleFilesUpload = async (files: FileList | File[]) => {
+    const list = Array.from(files);
+    if (list.length === 0) return;
     setUploading(true);
     try {
-      const fd = new FormData();
-      fd.append('file', file);
-      const resp = await fetch('/api/upload', { method: 'POST', body: fd });
-      const data = await resp.json();
-      if (data.ok) {
-        setInput((prev) =>
-          `${prev ? prev + '\n' : ''}我刚上传了文件「${data.name}」（路径：${data.path}），帮我看看并按需处理。`
-        );
+      for (const file of list) {
+        const fd = new FormData();
+        fd.append('file', file);
+        const resp = await fetch('/api/upload', { method: 'POST', body: fd });
+        const data = await resp.json();
+        if (data.ok) {
+          if (data.isImage) {
+            setPendingImages((prev) =>
+              [
+                ...prev,
+                {
+                  name: data.name,
+                  mimeType: data.mimeType || file.type || 'image/png',
+                  url: data.url,
+                  filePath: data.path,
+                  size: data.size,
+                },
+              ].slice(0, 4)
+            );
+          } else {
+            setInput((prev) =>
+              `${prev ? prev + '\n' : ''}我刚上传了文件「${data.name}」（路径：${data.path}），帮我看看并按需处理。`
+            );
+          }
+        }
       }
     } finally {
       setUploading(false);
+    }
+  };
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    const imageFiles: File[] = [];
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (it.type && it.type.startsWith('image/')) {
+        const f = it.getAsFile();
+        if (f) {
+          const ext = it.type.split('/')[1] || 'png';
+          const named = f.name && f.name !== 'image.png' ? f : new File([f], `截图_${Date.now()}.${ext}`, { type: it.type });
+          imageFiles.push(named);
+        }
+      }
+    }
+    if (imageFiles.length > 0) {
+      e.preventDefault();
+      void handleFilesUpload(imageFiles);
+    }
+  };
+
+  const handleToggleVoice = () => {
+    if (!speechSupported) return;
+    if (isListening) {
+      try {
+        recognitionRef.current?.stop();
+      } catch {
+        // ignore
+      }
+      setIsListening(false);
+      return;
+    }
+    const SpeechRec = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    if (!SpeechRec) return;
+    const rec = new SpeechRec();
+    rec.lang = 'zh-CN';
+    rec.continuous = true;
+    rec.interimResults = true;
+    voiceBaseInputRef.current = input.trim() ? `${input.trim()} ` : '';
+    rec.onresult = (ev: any) => {
+      let transcript = '';
+      for (let i = 0; i < ev.results.length; i++) {
+        transcript += ev.results[i][0]?.transcript || '';
+      }
+      setInput(`${voiceBaseInputRef.current}${transcript}`);
+    };
+    rec.onerror = () => {
+      setIsListening(false);
+    };
+    rec.onend = () => {
+      setIsListening(false);
+    };
+    recognitionRef.current = rec;
+    setIsListening(true);
+    try {
+      rec.start();
+    } catch {
+      setIsListening(false);
     }
   };
 
@@ -427,11 +540,32 @@ export function ChatHall({
 
             if (isUser) {
               return (
-                <div key={turn.turnId} className="group flex flex-col items-end">
-                  <div className="max-w-[78%] rounded-2xl px-4 py-2.5 bg-[var(--bg-subtle)] text-[var(--text-main)] text-[14.5px] leading-relaxed whitespace-pre-wrap break-words">
-                    {turn.content}
-                  </div>
-                  <div className="text-[11px] text-[var(--text-muted)] mt-1 pr-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                <div key={turn.turnId} className="group flex flex-col items-end gap-1.5">
+                  {turn.images && turn.images.length > 0 && (
+                    <div className="flex flex-wrap justify-end gap-2 max-w-[78%]">
+                      {turn.images.map((img, idx) => (
+                        <button
+                          key={`${img.url}_${idx}`}
+                          type="button"
+                          onClick={() => setLightboxUrl(img.url)}
+                          className="group/img relative rounded-xl overflow-hidden border border-[var(--border-soft)] bg-[var(--bg-surface)] shadow-2xs hover:opacity-95 transition-opacity cursor-pointer"
+                          title={`点击查看大图：${img.name}`}
+                        >
+                          <img
+                            src={img.url}
+                            alt={img.name}
+                            className="max-h-48 max-w-[220px] object-cover block"
+                          />
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  {turn.content && (
+                    <div className="max-w-[78%] rounded-2xl px-4 py-2.5 bg-[var(--bg-subtle)] text-[var(--text-main)] text-[14.5px] leading-relaxed whitespace-pre-wrap break-words">
+                      {turn.content}
+                    </div>
+                  )}
+                  <div className="text-[11px] text-[var(--text-muted)] pr-1 opacity-0 group-hover:opacity-100 transition-opacity">
                     {timeLabel}
                   </div>
                 </div>
@@ -586,23 +720,81 @@ export function ChatHall({
       <div className="pointer-events-none absolute inset-x-0 bottom-0 px-4 sm:px-8 pb-5 pt-10 bg-gradient-to-t from-[var(--bg-canvas)] via-[var(--bg-canvas)]/92 to-transparent">
         <form
           onSubmit={handleSubmit}
-          className="pointer-events-auto max-w-[740px] mx-auto rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-soft)] focus-within:border-[var(--accent)]/55 shadow-[var(--shadow-float)] transition-all px-4 pt-3 pb-2.5 space-y-2"
+          onDragOver={(e) => {
+            e.preventDefault();
+            if (!isDragging) setIsDragging(true);
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node)) setIsDragging(false);
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            setIsDragging(false);
+            if (e.dataTransfer?.files?.length) {
+              void handleFilesUpload(e.dataTransfer.files);
+            }
+          }}
+          className={`pointer-events-auto max-w-[740px] mx-auto rounded-2xl bg-[var(--bg-surface)] border transition-all px-4 pt-3 pb-2.5 space-y-2 shadow-[var(--shadow-float)] ${
+            isDragging
+              ? 'border-[var(--accent)] ring-2 ring-[var(--accent)]/25'
+              : 'border-[var(--border-soft)] focus-within:border-[var(--accent)]/55'
+          }`}
         >
           <input
             ref={fileRef}
             type="file"
+            multiple
             className="hidden"
             onChange={(e) => {
-              const f = e.target.files?.[0];
-              if (f) void handleFilePick(f);
+              if (e.target.files && e.target.files.length > 0) {
+                void handleFilesUpload(e.target.files);
+              }
               e.target.value = '';
             }}
           />
+
+          {pendingImages.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2 pb-1">
+              {pendingImages.map((img, idx) => (
+                <div
+                  key={`${img.url}_${idx}`}
+                  className="relative group w-16 h-16 rounded-xl overflow-hidden border border-[var(--border-soft)] bg-[var(--bg-subtle)] shrink-0"
+                >
+                  <img
+                    src={img.url}
+                    alt={img.name}
+                    onClick={() => setLightboxUrl(img.url)}
+                    className="w-full h-full object-cover cursor-pointer"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setPendingImages((prev) => prev.filter((_, i) => i !== idx))}
+                    className="absolute top-1 right-1 w-4 h-4 rounded-full bg-black/65 text-white flex items-center justify-center opacity-85 hover:opacity-100 cursor-pointer"
+                    title="移除图片"
+                  >
+                    <X className="w-2.5 h-2.5" />
+                  </button>
+                </div>
+              ))}
+              {pendingImages.length < 4 && (
+                <button
+                  type="button"
+                  onClick={() => fileRef.current?.click()}
+                  className="w-16 h-16 rounded-xl border border-dashed border-[var(--border-soft)] hover:border-[var(--accent)]/50 text-[var(--text-muted)] hover:text-[var(--accent)] flex flex-col items-center justify-center gap-0.5 text-[10px] transition-colors cursor-pointer"
+                  title="继续添加图片（最多 4 张）"
+                >
+                  <ImagePlus className="w-4 h-4" />
+                  <span>加图</span>
+                </button>
+              )}
+            </div>
+          )}
 
           <textarea
             ref={textareaRef}
             value={input}
             onChange={(e) => setInput(e.target.value)}
+            onPaste={handlePaste}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
@@ -610,7 +802,11 @@ export function ChatHall({
               }
             }}
             rows={1}
-            placeholder="跟时间鹤说点什么，或直接交代一件事…"
+            placeholder={
+              isDragging
+                ? '松开鼠标即可上传图片或文档…'
+                : '跟时间鹤说点什么，或直接 Cmd+V 粘贴截图 / 拖入文件…'
+            }
             className="w-full bg-transparent resize-none outline-none text-[14.5px] text-[var(--text-main)] placeholder:text-[var(--text-muted)]/75 leading-relaxed max-h-36 muse-scroll"
           />
 
@@ -621,11 +817,27 @@ export function ChatHall({
                 onClick={() => fileRef.current?.click()}
                 disabled={uploading}
                 className="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg text-xs text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-main)] transition-colors cursor-pointer"
-                title="上传文件给时间鹤"
+                title="上传图片或文档（也支持直接粘贴截图或拖入）"
               >
                 <Paperclip className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">{uploading ? '上传中…' : '附件'}</span>
+                <span className="hidden sm:inline">{uploading ? '上传中…' : '图片/附件'}</span>
               </button>
+
+              {speechSupported && (
+                <button
+                  type="button"
+                  onClick={handleToggleVoice}
+                  className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                    isListening
+                      ? 'bg-red-500/15 text-red-600 dark:text-red-400 animate-pulse'
+                      : 'text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-main)]'
+                  }`}
+                  title={isListening ? '正在听写，点击停止' : '语音输入（说话自动转文字）'}
+                >
+                  {isListening ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
+                  <span className="hidden sm:inline">{isListening ? '录音中' : '语音'}</span>
+                </button>
+              )}
 
               {/* Inline 1-Click Permission Mode Pill */}
               <button
@@ -718,7 +930,7 @@ export function ChatHall({
             ) : (
               <button
                 type="submit"
-                disabled={!input.trim()}
+                disabled={!input.trim() && pendingImages.length === 0}
                 className="w-8 h-8 rounded-xl bg-[var(--accent)] text-white flex items-center justify-center hover:bg-[var(--accent-hover)] disabled:opacity-35 cursor-pointer transition-all active:scale-95"
                 title="发送 (Enter)"
               >
@@ -728,6 +940,29 @@ export function ChatHall({
           </div>
         </form>
       </div>
+
+      {/* Image Lightbox Modal */}
+      {lightboxUrl && (
+        <div
+          onClick={() => setLightboxUrl(null)}
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-6 cursor-zoom-out"
+        >
+          <button
+            type="button"
+            onClick={() => setLightboxUrl(null)}
+            className="absolute top-5 right-5 w-9 h-9 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center cursor-pointer"
+            title="关闭预览"
+          >
+            <X className="w-5 h-5" />
+          </button>
+          <img
+            src={lightboxUrl}
+            alt="预览大图"
+            onClick={(e) => e.stopPropagation()}
+            className="max-w-[90vw] max-h-[86vh] rounded-2xl shadow-2xl object-contain cursor-default"
+          />
+        </div>
+      )}
     </div>
   );
 }

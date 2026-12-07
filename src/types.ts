@@ -146,9 +146,24 @@ export interface ToolCallRecord {
   arguments: string;
 }
 
+export interface ImageAttachment {
+  name: string;
+  mimeType: string;
+  url: string;
+  filePath?: string;
+  size?: number;
+}
+
+export interface ChatImageInput {
+  mimeType: string;
+  base64: string;
+  name?: string;
+}
+
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string;
+  images?: ChatImageInput[];
   name?: string;
   tool_call_id?: string;
   tool_calls?: ToolCallRecord[];
@@ -161,6 +176,7 @@ export interface SessionTurn {
   sessionId: string;
   role: 'user' | 'assistant' | 'tool' | 'system_notice';
   content: string;
+  images?: ImageAttachment[];
   reasoning?: string;
   toolCalls?: ToolCallRecord[];
   toolCallId?: string;

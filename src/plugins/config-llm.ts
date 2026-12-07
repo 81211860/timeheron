@@ -690,6 +690,21 @@ export class ConfigLlmService extends Service {
           content: m.content,
         };
       }
+      if (m.images && m.images.length > 0) {
+        const parts: Array<Record<string, unknown>> = [];
+        if (m.content) {
+          parts.push({ type: 'text', text: m.content });
+        } else {
+          parts.push({ type: 'text', text: '请查看我发送的图片。' });
+        }
+        for (const img of m.images) {
+          parts.push({
+            type: 'image_url',
+            image_url: { url: `data:${img.mimeType};base64,${img.base64}` },
+          });
+        }
+        return { role: m.role, content: parts };
+      }
       return { role: m.role, content: m.content };
     });
 
@@ -747,10 +762,38 @@ export class ConfigLlmService extends Service {
         resp.status === 400 &&
         body.reasoning_effort !== undefined &&
         /reasoning|thinking|effort|unsupported|unknown|invalid|extra/i.test(errText);
+      const hasImages = opts.messages.some((m) => m.images && m.images.length > 0);
+      const needsVisionFallback =
+        (resp.status === 400 || resp.status === 422) &&
+        hasImages &&
+        /image|vision|multimodal|content.*string|unknown variant|not support/i.test(errText);
 
-      if (needsTempFix || needsReasoningStrip) {
+      if (needsTempFix || needsReasoningStrip || needsVisionFallback) {
         if (needsTempFix) body.temperature = 1;
         if (needsReasoningStrip) delete body.reasoning_effort;
+        if (needsVisionFallback) {
+          body.messages = opts.messages.map((m) => {
+            if (m.role === 'assistant' && m.tool_calls && m.tool_calls.length > 0) {
+              return {
+                role: 'assistant',
+                content: m.content || '',
+                tool_calls: m.tool_calls.map((tc) => ({
+                  id: tc.id,
+                  type: 'function',
+                  function: { name: tc.name, arguments: tc.arguments },
+                })),
+              };
+            }
+            if (m.role === 'tool') {
+              return { role: 'tool', tool_call_id: m.tool_call_id, content: m.content };
+            }
+            const note =
+              m.images && m.images.length > 0
+                ? `\n[系统提示：当前主模型 ${model} 为纯文本模型，不支持直接看图。请如实告知用户，并建议在设置中切换支持视觉的模型如 gpt-4o / claude-sonnet / gemini-2.5 / qwen2.5-vl。]`
+                : '';
+            return { role: m.role, content: `${m.content || ''}${note}` };
+          });
+        }
         const retrySignal = opts.signal ? AbortSignal.any([opts.signal, totalCapSignal]) : totalCapSignal;
         resp = await fetch(url, {
           method: 'POST',
@@ -966,10 +1009,27 @@ export class ConfigLlmService extends Service {
       .join('\n\n');
     const msgs = opts.messages
       .filter((m) => m.role !== 'system')
-      .map((m) => ({
-        role: m.role === 'tool' ? 'user' : m.role,
-        content: m.role === 'tool' ? `[Tool Result ${m.tool_call_id || ''}]\n${m.content}` : m.content,
-      }));
+      .map((m) => {
+        if (m.role === 'tool') {
+          return {
+            role: 'user',
+            content: `[Tool Result ${m.tool_call_id || ''}]\n${m.content}`,
+          };
+        }
+        if (m.images && m.images.length > 0) {
+          const blocks: Array<Record<string, unknown>> = m.images.map((img) => ({
+            type: 'image',
+            source: {
+              type: 'base64',
+              media_type: img.mimeType,
+              data: img.base64,
+            },
+          }));
+          blocks.push({ type: 'text', text: m.content || '请查看我发送的图片。' });
+          return { role: m.role, content: blocks };
+        }
+        return { role: m.role, content: m.content };
+      });
 
     const tLevel = opts.thinkingLevel ?? 'auto';
     const anthropicBudget =
@@ -1089,10 +1149,19 @@ export class ConfigLlmService extends Service {
       .join('\n\n');
     const contents = opts.messages
       .filter((m) => m.role !== 'system')
-      .map((m) => ({
-        role: m.role === 'assistant' ? 'model' : 'user',
-        parts: [{ text: m.content }],
-      }));
+      .map((m) => {
+        const parts: Array<Record<string, unknown>> = [];
+        if (m.images && m.images.length > 0) {
+          for (const img of m.images) {
+            parts.push({ inlineData: { mimeType: img.mimeType, data: img.base64 } });
+          }
+        }
+        parts.push({ text: m.content || (m.images?.length ? '请查看我发送的图片。' : '') });
+        return {
+          role: m.role === 'assistant' ? 'model' : 'user',
+          parts,
+        };
+      });
     const body: Record<string, unknown> = { contents };
     if (systemText) body.systemInstruction = { parts: [{ text: systemText }] };
     const tLevel = opts.thinkingLevel ?? 'auto';
@@ -1145,7 +1214,11 @@ export class ConfigLlmService extends Service {
     const tLevel = opts.thinkingLevel ?? 'auto';
     const body: Record<string, unknown> = {
       model,
-      messages: opts.messages.map((m) => ({ role: m.role === 'tool' ? 'user' : m.role, content: m.content })),
+      messages: opts.messages.map((m) => ({
+        role: m.role === 'tool' ? 'user' : m.role,
+        content: m.content || (m.images?.length ? '请查看我发送的图片。' : ''),
+        ...(m.images && m.images.length > 0 ? { images: m.images.map((img) => img.base64) } : {}),
+      })),
       stream: true,
     };
     if (tLevel === 'off') body.think = false;

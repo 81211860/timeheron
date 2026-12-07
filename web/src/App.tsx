@@ -5,6 +5,7 @@ import type {
   ApprovalRequest,
   ArtifactRecord,
   IdeaCard,
+  ImageAttachment,
   MemorySnapshot,
   SessionTurn,
   TaskRecord,
@@ -195,7 +196,7 @@ export function App() {
     return () => es.close();
   }, [refreshAll]);
 
-  const handleSendMessage = async (message: string) => {
+  const handleSendMessage = async (message: string, images?: ImageAttachment[]) => {
     setIsGenerating(true);
     setStreamingText('');
     setStreamingReasoning('');
@@ -205,7 +206,11 @@ export function App() {
       const resp = await fetch('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message, thinkingLevel }),
+        body: JSON.stringify({
+          message,
+          thinkingLevel,
+          ...(images && images.length > 0 ? { images } : {}),
+        }),
       });
       if (!resp.ok) {
         const errData = await resp.json().catch(() => ({}));

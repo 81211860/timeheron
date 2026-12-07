@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import { Context, Service } from '@deepseek-ai/cordis';
 import { Agent, type AgentMessage, type AgentTool, type StreamFn } from '@mariozechner/pi-agent-core';
 import {
@@ -10,7 +11,7 @@ import {
   type ThinkingContent,
   type ToolCall,
 } from '@mariozechner/pi-ai';
-import type { ApprovalRequest, ChatMessage, HandoverBrief, TaskRecord } from '../types.js';
+import type { ApprovalRequest, ChatImageInput, ChatMessage, HandoverBrief, ImageAttachment, TaskRecord } from '../types.js';
 import { estimateMessagesTokens, estimateTokens, extractJson, shortId, todayDateStr } from '../utils/tokens.js';
 
 declare module '@deepseek-ai/cordis' {
@@ -193,13 +194,53 @@ ${living.entityDirectory ? `\n### 你平时记在心里的线索轮廓\n${living
       return parts.join('\n\n---\n\n') || '（当前没有正在跑的后台事务）';
     };
 
-    const toChatMsgs = (turns: typeof uncompacted): ChatMessage[] =>
-      turns
-        .filter((t) => t.role === 'user' || t.role === 'assistant' || t.role === 'system_notice')
-        .map((t) => ({
+    const hydrateTurnImages = (imgs?: ImageAttachment[]): ChatImageInput[] | undefined => {
+      if (!imgs || imgs.length === 0) return undefined;
+      const out: ChatImageInput[] = [];
+      for (const img of imgs.slice(0, 4)) {
+        if (!img.filePath || !fs.existsSync(img.filePath)) continue;
+        try {
+          const stat = fs.statSync(img.filePath);
+          if (stat.size <= 0 || stat.size > 10 * 1024 * 1024) continue;
+          const buf = fs.readFileSync(img.filePath);
+          out.push({
+            mimeType: img.mimeType || 'image/png',
+            base64: buf.toString('base64'),
+            name: img.name,
+          });
+        } catch {
+          // ignore unreadable upload
+        }
+      }
+      return out.length > 0 ? out : undefined;
+    };
+
+    const toChatMsgs = (turns: typeof uncompacted): ChatMessage[] => {
+      const filtered = turns.filter(
+        (t) => t.role === 'user' || t.role === 'assistant' || t.role === 'system_notice'
+      );
+      // Hydrate raw vision bytes only for the 2 most recent turns that carry images (keeps context lean!)
+      const imageTurnSeqs = new Set(
+        filtered
+          .filter((t) => t.images && t.images.length > 0)
+          .slice(-2)
+          .map((t) => t.seq)
+      );
+      return filtered.map((t) => {
+        const baseText = t.role === 'system_notice' ? `[后台系统同步] ${t.content}` : t.content;
+        const hasImgs = t.images && t.images.length > 0;
+        const imgNote =
+          hasImgs && !baseText.includes('本地路径：')
+            ? `\n[附带 ${t.images!.length} 张图片：${t.images!.map((i) => `${i.name}${i.filePath ? `（本地路径：${i.filePath}）` : ''}`).join('、')}]`
+            : '';
+        const hydrated = hasImgs && imageTurnSeqs.has(t.seq) ? hydrateTurnImages(t.images) : undefined;
+        return {
           role: (t.role === 'system_notice' ? 'user' : t.role) as ChatMessage['role'],
-          content: t.role === 'system_notice' ? `[后台系统同步] ${t.content}` : t.content,
-        }));
+          content: `${baseText}${imgNote}`.trim(),
+          ...(hydrated ? { images: hydrated } : {}),
+        };
+      });
+    };
 
     let assembled: ChatMessage[] = [
       { role: 'system', content: stableSystem },

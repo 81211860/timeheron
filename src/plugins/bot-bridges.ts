@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Context, Service } from '@deepseek-ai/cordis';
 import QRCode from 'qrcode';
+import type { ImageAttachment } from '../types.js';
 import { getQqAccessToken, sendQqOfficialMessage } from '../utils/official-bots.js';
 
 declare module '@deepseek-ai/cordis' {
@@ -16,7 +17,71 @@ export interface BotBridgesConfig {
 }
 
 const ILINK_DEFAULT_BASE_URL = 'https://ilinkai.weixin.qq.com';
+const ILINK_CDN_BASE_URL = 'https://novac2c.cdn.weixin.qq.com/c2c';
 const ILINK_CHANNEL_VERSION = '2.4.10';
+
+function detectImageMime(buf: Buffer): { mimeType: string; ext: string } {
+  if (buf.length >= 4 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    return { mimeType: 'image/png', ext: '.png' };
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return { mimeType: 'image/jpeg', ext: '.jpg' };
+  }
+  if (buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') {
+    return { mimeType: 'image/webp', ext: '.webp' };
+  }
+  if (buf.length >= 4 && buf.subarray(0, 4).toString('ascii') === 'GIF8') {
+    return { mimeType: 'image/gif', ext: '.gif' };
+  }
+  return { mimeType: 'image/jpeg', ext: '.jpg' };
+}
+
+function parseWechatAesKey(rawKey?: string): Buffer | null {
+  if (!rawKey) return null;
+  const trimmed = rawKey.trim();
+  if (/^[0-9a-fA-F]{32}$/.test(trimmed)) {
+    return Buffer.from(trimmed, 'hex');
+  }
+  const b64 = Buffer.from(trimmed, 'base64');
+  if (b64.length === 16) return b64;
+  if (b64.length === 32 && /^[0-9a-fA-F]{32}$/.test(b64.toString('ascii'))) {
+    return Buffer.from(b64.toString('ascii'), 'hex');
+  }
+  return null;
+}
+
+async function downloadWechatCdnImage(
+  uploadsDir: string,
+  encryptQueryParam: string,
+  rawAesKey?: string
+): Promise<ImageAttachment | null> {
+  try {
+    const url = `${ILINK_CDN_BASE_URL}/download?encrypted_query_param=${encodeURIComponent(encryptQueryParam)}`;
+    const resp = await fetch(url, { signal: AbortSignal.timeout(20_000) });
+    if (!resp.ok) return null;
+    const rawBuf = Buffer.from(await resp.arrayBuffer());
+    let finalBuf = rawBuf;
+    const keyBuf = parseWechatAesKey(rawAesKey);
+    if (keyBuf) {
+      const decipher = crypto.createDecipheriv('aes-128-ecb', keyBuf, null);
+      finalBuf = Buffer.concat([decipher.update(rawBuf), decipher.final()]);
+    }
+    const { mimeType, ext } = detectImageMime(finalBuf);
+    fs.mkdirSync(uploadsDir, { recursive: true });
+    const storedName = `${Date.now()}_wx_image${ext}`;
+    const dest = path.join(uploadsDir, storedName);
+    fs.writeFileSync(dest, finalBuf);
+    return {
+      name: `微信图片${ext}`,
+      mimeType,
+      url: `/api/uploads/${encodeURIComponent(storedName)}`,
+      filePath: dest,
+      size: finalBuf.length,
+    };
+  } catch {
+    return null;
+  }
+}
 const ILINK_CLIENT_VERSION_NUM = (2 << 16) | (4 << 8) | 10; // 132106
 const ILINK_BOT_AGENT = 'TimeHeron/1.0.0';
 
@@ -515,6 +580,10 @@ export class BotBridgesService extends Service {
               type?: number;
               text_item?: { text?: string };
               voice_item?: { text?: string };
+              image_item?: {
+                aeskey?: string;
+                media?: { encrypt_query_param?: string; aes_key?: string };
+              };
             }>;
           }>;
         };
@@ -552,7 +621,17 @@ export class BotBridgesService extends Service {
             .map((it) => (it.type === 1 ? it.text_item?.text : it.type === 3 ? it.voice_item?.text : ''))
             .filter(Boolean);
           const text = textParts.join('\n').trim();
-          if (!text) continue;
+
+          const wxImages: ImageAttachment[] = [];
+          const uploadsDir = path.join(this.pluginConfig.dataDir, 'uploads');
+          for (const it of msg.item_list || []) {
+            if (it.type === 2 && it.image_item?.media?.encrypt_query_param) {
+              const keyStr = it.image_item.aeskey || it.image_item.media.aes_key;
+              const img = await downloadWechatCdnImage(uploadsDir, it.image_item.media.encrypt_query_param, keyStr);
+              if (img) wxImages.push(img);
+            }
+          }
+          if (!text && wxImages.length === 0) continue;
 
           if (msg.context_token) {
             const latest = this.ctx.llm.getConfig().remote;
@@ -568,8 +647,12 @@ export class BotBridgesService extends Service {
             });
           }
 
+          const promptMsg = text ? `[来自个人微信] ${text}` : '[来自个人微信] 请帮我看看这张图片。';
           void this.ctx.orchestrator
-            .handleUserMessage(`[来自个人微信] ${text}`, { source: 'remote' })
+            .handleUserMessage(promptMsg, {
+              source: 'remote',
+              ...(wxImages.length > 0 ? { images: wxImages } : {}),
+            })
             .then((out) => this.sendWechatClawbotText(out.reply, fromUser, msg.context_token))
             .catch(() => undefined);
         }
@@ -761,7 +844,15 @@ export class BotBridgesService extends Service {
         const data = (await resp.json()) as {
           ok?: boolean;
           description?: string;
-          result?: Array<{ update_id: number; message?: { chat?: { id: number | string }; text?: string } }>;
+          result?: Array<{
+            update_id: number;
+            message?: {
+              chat?: { id: number | string };
+              text?: string;
+              caption?: string;
+              photo?: Array<{ file_id: string; file_size?: number }>;
+            };
+          }>;
         };
         if (!resp.ok || !data.ok) {
           throw new Error(data.description || `HTTP ${resp.status}`);
@@ -772,12 +863,55 @@ export class BotBridgesService extends Service {
         for (const upd of data.result || []) {
           this.tgOffset = Math.max(this.tgOffset, upd.update_id + 1);
           const chatId = upd.message?.chat?.id ? String(upd.message.chat.id) : '';
-          const text = String(upd.message?.text || '').trim();
-          if (!text || !chatId) continue;
+          const text = String(upd.message?.text || upd.message?.caption || '').trim();
+          if (!chatId) continue;
           if (tg.chatId && chatId !== tg.chatId) continue;
 
+          const tgImages: ImageAttachment[] = [];
+          const photos = upd.message?.photo || [];
+          if (photos.length > 0) {
+            const best = photos[photos.length - 1];
+            try {
+              const fResp = await fetch(
+                `https://api.telegram.org/bot${tg.botToken}/getFile?file_id=${encodeURIComponent(best.file_id)}`,
+                { signal: AbortSignal.timeout(15_000) }
+              );
+              const fJson = (await fResp.json()) as { ok?: boolean; result?: { file_path?: string } };
+              if (fJson.ok && fJson.result?.file_path) {
+                const imgResp = await fetch(
+                  `https://api.telegram.org/file/bot${tg.botToken}/${fJson.result.file_path}`,
+                  { signal: AbortSignal.timeout(20_000) }
+                );
+                if (imgResp.ok) {
+                  const buf = Buffer.from(await imgResp.arrayBuffer());
+                  const { mimeType, ext } = detectImageMime(buf);
+                  const uploadsDir = path.join(this.pluginConfig.dataDir, 'uploads');
+                  fs.mkdirSync(uploadsDir, { recursive: true });
+                  const storedName = `${Date.now()}_tg_photo${ext}`;
+                  const dest = path.join(uploadsDir, storedName);
+                  fs.writeFileSync(dest, buf);
+                  tgImages.push({
+                    name: `Telegram图片${ext}`,
+                    mimeType,
+                    url: `/api/uploads/${encodeURIComponent(storedName)}`,
+                    filePath: dest,
+                    size: buf.length,
+                  });
+                }
+              }
+            } catch {
+              // ignore photo download error
+            }
+          }
+
+          if (!text && tgImages.length === 0) continue;
+
+          const promptMsg = text ? `[来自Telegram] ${text}` : '[来自Telegram] 请帮我看看这张图片。';
           void this.ctx.orchestrator
-            .handleUserMessage(`[来自Telegram] ${text}`, { source: 'remote' })
+            .handleUserMessage(promptMsg, {
+              source: 'remote',
+              ...(tgImages.length > 0 ? { images: tgImages } : {}),
+            })
             .then((out) =>
               fetch(`https://api.telegram.org/bot${tg.botToken}/sendMessage`, {
                 method: 'POST',

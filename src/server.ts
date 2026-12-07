@@ -149,15 +149,39 @@ async function main() {
 
   app.post('/api/chat', async (req, res) => {
     const message = String(req.body?.message || '').trim();
-    if (!message) {
-      res.status(400).json({ error: '消息不能为空' });
+    const rawImages = Array.isArray(req.body?.images) ? req.body.images : [];
+    const safeImages = rawImages
+      .slice(0, 4)
+      .map((item: any) => {
+        const name = String(item?.name || 'image.png').slice(0, 120);
+        const mimeType = String(item?.mimeType || 'image/png');
+        const url = String(item?.url || '');
+        const rawPath = String(item?.filePath || '');
+        // Security: only allow files strictly inside uploadsDir
+        const resolved = rawPath ? path.resolve(rawPath) : '';
+        const uploadsRoot = path.resolve(uploadsDir);
+        if (!resolved || (!resolved.startsWith(uploadsRoot + path.sep) && resolved !== uploadsRoot)) {
+          return null;
+        }
+        if (!fs.existsSync(resolved)) return null;
+        if (!/^image\/(png|jpeg|jpg|webp|gif)$/i.test(mimeType)) return null;
+        return { name, mimeType, url, filePath: resolved, size: Number(item?.size || 0) || undefined };
+      })
+      .filter((x: any): x is NonNullable<typeof x> => Boolean(x));
+
+    if (!message && safeImages.length === 0) {
+      res.status(400).json({ error: '消息或图片不能同时为空' });
       return;
     }
     const rawThinking = req.body?.thinkingLevel;
     const validThinking: ThinkingLevel[] = ['auto', 'off', 'low', 'medium', 'high'];
     const thinkingLevel = validThinking.includes(rawThinking) ? (rawThinking as ThinkingLevel) : undefined;
     try {
-      const out = await ctx.orchestrator.handleUserMessage(message, { source: 'web', thinkingLevel });
+      const out = await ctx.orchestrator.handleUserMessage(message, {
+        source: 'web',
+        thinkingLevel,
+        images: safeImages.length > 0 ? safeImages : undefined,
+      });
       res.json(out);
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
@@ -175,9 +199,41 @@ async function main() {
       return;
     }
     const safeOrig = Buffer.from(req.file.originalname, 'latin1').toString('utf8');
-    const dest = path.join(uploadsDir, `${Date.now()}_${path.basename(safeOrig)}`);
+    const storedName = `${Date.now()}_${path.basename(safeOrig).replace(/[\\/]/g, '_')}`;
+    const dest = path.join(uploadsDir, storedName);
     fs.renameSync(req.file.path, dest);
-    res.json({ ok: true, path: dest, name: safeOrig, size: req.file.size });
+    const ext = path.extname(safeOrig).toLowerCase();
+    const inferredMime =
+      ext === '.png'
+        ? 'image/png'
+        : ext === '.jpg' || ext === '.jpeg'
+          ? 'image/jpeg'
+          : ext === '.webp'
+            ? 'image/webp'
+            : ext === '.gif'
+              ? 'image/gif'
+              : req.file.mimetype || 'application/octet-stream';
+    const mimeType = req.file.mimetype && req.file.mimetype.startsWith('image/') ? req.file.mimetype : inferredMime;
+    const isImage = /^image\/(png|jpeg|jpg|webp|gif)$/i.test(mimeType);
+    res.json({
+      ok: true,
+      path: dest,
+      name: safeOrig,
+      size: req.file.size,
+      mimeType,
+      isImage,
+      url: `/api/uploads/${encodeURIComponent(storedName)}`,
+    });
+  });
+
+  app.get('/api/uploads/:filename', (req, res) => {
+    const safeName = path.basename(req.params.filename);
+    const target = path.resolve(uploadsDir, safeName);
+    if (!target.startsWith(path.resolve(uploadsDir) + path.sep) || !fs.existsSync(target)) {
+      res.status(404).send('Not found');
+      return;
+    }
+    res.sendFile(target);
   });
 
   // Tasks & Handovers

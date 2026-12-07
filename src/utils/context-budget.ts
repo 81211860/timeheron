@@ -68,6 +68,7 @@ export class ContextBudgetGate {
     let total = 32; // request envelope overhead
     for (const m of messages) {
       total += 8 + estimateTokens(m.content || '');
+      if (m.images && m.images.length > 0) total += m.images.length * 420;
       if (m.name) total += estimateTokens(m.name) + 2;
       if (m.tool_call_id) total += 6;
       if (m.tool_calls && m.tool_calls.length > 0) {

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { Context, Service } from '@deepseek-ai/cordis';
-import type { ChatMessage, SessionTurn, TaskRecord, ThinkingLevel, ToolDefinition } from '../types.js';
+import type { ChatMessage, ImageAttachment, SessionTurn, TaskRecord, ThinkingLevel, ToolDefinition } from '../types.js';
 import { shortId, todayDateStr } from '../utils/tokens.js';
 
 declare module '@deepseek-ai/cordis' {
@@ -271,16 +271,24 @@ export class BossOrchestratorService extends Service {
 
   async handleUserMessage(
     message: string,
-    opts?: { source?: 'web' | 'remote' | 'idea'; skipWait?: boolean; thinkingLevel?: ThinkingLevel }
+    opts?: {
+      source?: 'web' | 'remote' | 'idea';
+      skipWait?: boolean;
+      thinkingLevel?: ThinkingLevel;
+      images?: ImageAttachment[];
+    }
   ): Promise<{ reply: string; turn: SessionTurn; spawnedTaskIds: string[] }> {
     let result!: { reply: string; turn: SessionTurn; spawnedTaskIds: string[] };
 
     const run = async () => {
       const source = opts?.source || 'web';
       const runId = shortId('run');
+      const images = opts?.images && opts.images.length > 0 ? opts.images : undefined;
+      const effectiveMessage = message.trim() || (images ? '请帮我看看这张图片。' : '');
       const userTurn = await this.ctx.sessions.appendTurn('boss', {
         role: 'user',
-        content: message,
+        content: effectiveMessage,
+        ...(images ? { images } : {}),
         source,
       });
       this.emit('boss:turn', { ...userTurn, runId });
@@ -307,7 +315,7 @@ export class BossOrchestratorService extends Service {
             assistantName: appCfg.assistantName,
             personaStyle: appCfg.personaStyle,
           }) + skillsCatalog,
-          message
+          effectiveMessage
         );
         recalledMemories = built.recalledMemories || [];
         const workingMessages: ChatMessage[] = [...built.messages];

@@ -146,6 +146,14 @@ export interface AppConfig {
   mcpServers?: McpServerConfig[];
 }
 
+export interface ImageAttachment {
+  name: string;
+  mimeType: string;
+  url: string;
+  filePath?: string;
+  size?: number;
+}
+
 export interface SessionTurn {
   turnId: string;
   seq: number;
@@ -153,6 +161,7 @@ export interface SessionTurn {
   sessionId: string;
   role: 'user' | 'assistant' | 'tool' | 'system_notice';
   content: string;
+  images?: ImageAttachment[];
   reasoning?: string;
   statusPills?: string[];
   recalledMemories?: string[];
