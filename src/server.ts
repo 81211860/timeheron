@@ -7,6 +7,17 @@ import multer from 'multer';
 import { bootMuseKernel } from './kernel.js';
 import type { ThinkingLevel, VolumeName } from './types.js';
 import { VOLUME_NAMES } from './plugins/aoci-memory.js';
+import {
+  computeWeComSignature,
+  decryptFeishuEvent,
+  decryptWeComMessage,
+  extractXmlTag,
+  replyFeishuMessage,
+  sendQqOfficialMessage,
+  sendWeComAppMessage,
+  signQqWebhookChallenge,
+  verifyQqWebhookSignature,
+} from './utils/official-bots.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -19,7 +30,16 @@ async function main() {
 
   const app = express();
   app.use(cors());
-  app.use(express.json({ limit: '5mb' }));
+  app.use(
+    express.json({
+      limit: '5mb',
+      verify: (req, _res, buf) => {
+        (req as express.Request & { rawBody?: string }).rawBody = buf.toString('utf8');
+      },
+    })
+  );
+  // Support WeCom official XML callbacks (text/xml & application/xml)
+  app.use(express.text({ type: ['text/xml', 'application/xml'], limit: '2mb' }));
 
   // Remote Web Access PIN Guard (protects public tunnel / frp / Tailscale access while keeping localhost frictionless)
   const parseCookies = (cookieHeader?: string): Record<string, string> => {
@@ -401,13 +421,107 @@ async function main() {
     res.json({ ok: true, channel, reply: out.reply, spawnedTaskIds: out.spawnedTaskIds });
   });
 
-  // 2. QQ Bot Inbound (OneBot v11 / NapCat / Lagrange / go-cqhttp)
+  // 2. QQ Bot Inbound — Supports BOTH Official QQ Bot API v2 (bots.qq.com Ed25519) AND OneBot v11
   app.post('/api/remote/qq/webhook', async (req, res) => {
     const cfg = ctx.llm.getConfig().remote;
+    const body = (req.body || {}) as Record<string, any>;
+
+    // Official QQ Bot API v2 Webhook Callback Validation (op: 13, Ed25519 signature)
+    // Must respond even before enabling other auth layers when saving Webhook URL in bots.qq.com
+    if (body.op === 13 && body.d?.plain_token && body.d?.event_ts) {
+      if (!cfg.qq?.clientSecret) {
+        res.status(400).json({ error: '请先在 TimeHeron 设置中填写 QQ 开放平台 ClientSecret' });
+        return;
+      }
+      const signature = signQqWebhookChallenge(
+        cfg.qq.clientSecret,
+        String(body.d.event_ts),
+        String(body.d.plain_token)
+      );
+      res.json({ plain_token: String(body.d.plain_token), signature });
+      return;
+    }
+
     if (!cfg.enabled || !cfg.qq?.enabled) {
       res.status(403).json({ error: 'QQ 远程通道未开启' });
       return;
     }
+
+    // Branch A: Official QQ Bot API v2 (op: 0 Dispatch — C2C_MESSAGE_CREATE / GROUP_AT_MESSAGE_CREATE)
+    if (cfg.qq.mode === 'official' || body.op === 0) {
+      const sigHex = String(req.headers['x-signature-ed25519'] || '');
+      const sigTs = String(req.headers['x-signature-timestamp'] || '');
+      const rawBody = (req as express.Request & { rawBody?: string }).rawBody || JSON.stringify(body);
+      if (sigHex && sigTs && cfg.qq.clientSecret) {
+        const ok = verifyQqWebhookSignature(cfg.qq.clientSecret, sigTs, rawBody, sigHex);
+        if (!ok) {
+          res.status(401).json({ error: 'QQ 官方 Ed25519 签名校验失败' });
+          return;
+        }
+      } else if (req.headers['x-timeheron-token'] !== cfg.inboundToken && cfg.qq.clientSecret) {
+        res.status(401).json({ error: '缺少 QQ 官方签名头或本地调试 Token' });
+        return;
+      }
+
+      const eventType = String(body.t || '');
+      const d = (body.d || {}) as Record<string, any>;
+      const msgId = String(d.id || '');
+      if (msgId && markEventSeen(`qqv2_${msgId}`)) {
+        res.json({ op: 12, d: 0 });
+        return;
+      }
+
+      const isGroup = eventType === 'GROUP_AT_MESSAGE_CREATE';
+      const isC2C = eventType === 'C2C_MESSAGE_CREATE';
+      if (!isGroup && !isC2C) {
+        res.json({ op: 12, d: 0 });
+        return;
+      }
+
+      const senderOpenid = String(isGroup ? d.author?.member_openid : d.author?.user_openid || '');
+      const targetOpenid = String(isGroup ? d.group_openid : senderOpenid);
+      if (cfg.qq.allowedUserIds.length > 0 && senderOpenid && !cfg.qq.allowedUserIds.includes(senderOpenid)) {
+        res.status(403).json({ error: '该 QQ OpenID 不在白名单内' });
+        return;
+      }
+      const text = String(d.content || '').trim();
+      if (!text) {
+        res.json({ op: 12, d: 0 });
+        return;
+      }
+
+      const replyOfficial = async (replyText: string) => {
+        if (!cfg.qq.appId || !cfg.qq.clientSecret || !targetOpenid) return;
+        await sendQqOfficialMessage({
+          appId: cfg.qq.appId,
+          clientSecret: cfg.qq.clientSecret,
+          sandbox: cfg.qq.sandbox,
+          targetType: isGroup ? 'group' : 'c2c',
+          openid: targetOpenid,
+          content: replyText,
+          msgId: msgId || undefined,
+        }).catch(() => undefined);
+      };
+
+      if (req.query.sync === '1') {
+        const out = await ctx.orchestrator.handleUserMessage(`[来自QQ官方-${isGroup ? '群聊' : '私聊'}] ${text}`, {
+          source: 'remote',
+        });
+        await replyOfficial(out.reply);
+        res.json({ ok: true, channel: 'qq_official', reply: out.reply, spawnedTaskIds: out.spawnedTaskIds });
+        return;
+      }
+
+      // Official QQ Webhook ACK (op: 12 = HTTP Callback ACK)
+      res.json({ op: 12, d: 0 });
+      void ctx.orchestrator
+        .handleUserMessage(`[来自QQ官方-${isGroup ? '群聊' : '私聊'}] ${text}`, { source: 'remote' })
+        .then((out) => replyOfficial(out.reply))
+        .catch(() => undefined);
+      return;
+    }
+
+    // Branch B: OneBot v11 Community Protocol (NapCat / Lagrange / go-cqhttp)
     const authHeader = String(req.headers.authorization || '');
     const bearer = authHeader.replace(/^Bearer\s+/i, '').trim();
     const tokenOk =
@@ -418,7 +532,6 @@ async function main() {
       return;
     }
 
-    const body = req.body || {};
     if (body.post_type && body.post_type !== 'message') {
       res.json({ ok: true, ignored: body.post_type });
       return;
@@ -449,7 +562,7 @@ async function main() {
       return;
     }
 
-    const sendBackToQQ = async (replyText: string) => {
+    const sendBackToOneBot = async (replyText: string) => {
       if (!cfg.qq.onebotApiUrl) return;
       const apiBase = cfg.qq.onebotApiUrl.replace(/\/+$/, '');
       const endpoint = groupId ? `${apiBase}/send_group_msg` : `${apiBase}/send_private_msg`;
@@ -470,25 +583,123 @@ async function main() {
       const out = await ctx.orchestrator.handleUserMessage(`[来自QQ-${groupId ? `群${groupId}` : `私聊${userId}`}] ${cleanText}`, {
         source: 'remote',
       });
-      await sendBackToQQ(out.reply);
-      res.json({ ok: true, channel: 'qq', reply: out.reply, spawnedTaskIds: out.spawnedTaskIds });
+      await sendBackToOneBot(out.reply);
+      res.json({ ok: true, channel: 'qq_onebot', reply: out.reply, spawnedTaskIds: out.spawnedTaskIds });
       return;
     }
 
     res.json({ ok: true, queued: true });
     void ctx.orchestrator
       .handleUserMessage(`[来自QQ-${groupId ? `群${groupId}` : `私聊${userId}`}] ${cleanText}`, { source: 'remote' })
-      .then((out) => sendBackToQQ(out.reply))
+      .then((out) => sendBackToOneBot(out.reply))
       .catch(() => undefined);
   });
 
-  // 3. WeChat / WeCom / Gewechat / Wechaty Bridge Inbound
+  // 3a. WeCom Official Self-Built App URL Verification (GET /api/remote/wechat/webhook)
+  // Strictly implements WXBizMsgCrypt SHA1 signature check + AES-256-CBC echostr decryption
+  app.get('/api/remote/wechat/webhook', (req, res) => {
+    const cfg = ctx.llm.getConfig().remote.wechat;
+    const msgSignature = String(req.query.msg_signature || '');
+    const timestamp = String(req.query.timestamp || '');
+    const nonce = String(req.query.nonce || '');
+    const echostr = String(req.query.echostr || '');
+    if (!msgSignature || !echostr) {
+      res.status(400).send('Missing msg_signature or echostr');
+      return;
+    }
+    if (!cfg.callbackToken || !cfg.encodingAesKey) {
+      res.status(400).send('请先在 TimeHeron 设置中填写企业微信 Token 与 EncodingAESKey');
+      return;
+    }
+    const expectedSig = computeWeComSignature(cfg.callbackToken, timestamp, nonce, echostr);
+    if (expectedSig !== msgSignature) {
+      res.status(401).send('WeCom msg_signature mismatch');
+      return;
+    }
+    try {
+      const { message } = decryptWeComMessage(cfg.encodingAesKey, echostr, cfg.corpId || undefined);
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.send(message);
+    } catch (err) {
+      res.status(400).send(err instanceof Error ? err.message : 'Decrypt failed');
+    }
+  });
+
+  // 3b. WeCom Official XML+AES Callback & WeChat Bridge Inbound (POST /api/remote/wechat/webhook)
   app.post('/api/remote/wechat/webhook', async (req, res) => {
     const cfg = ctx.llm.getConfig().remote;
     if (!cfg.enabled || !cfg.wechat?.enabled) {
-      res.status(403).json({ error: '微信远程通道未开启' });
+      res.status(403).json({ error: '微信 / 企业微信远程通道未开启' });
       return;
     }
+
+    // Branch A: Official WeCom Self-Built App Encrypted XML Callback
+    if (typeof req.body === 'string' && req.body.includes('<xml>')) {
+      const msgSignature = String(req.query.msg_signature || '');
+      const timestamp = String(req.query.timestamp || '');
+      const nonce = String(req.query.nonce || '');
+      const encryptedXml = extractXmlTag(req.body, 'Encrypt');
+      if (!encryptedXml || !cfg.wechat.callbackToken || !cfg.wechat.encodingAesKey) {
+        res.status(400).send('Invalid WeCom XML callback or missing callbackToken/encodingAesKey');
+        return;
+      }
+      const expectedSig = computeWeComSignature(cfg.wechat.callbackToken, timestamp, nonce, encryptedXml);
+      if (expectedSig !== msgSignature) {
+        res.status(401).send('WeCom XML signature mismatch');
+        return;
+      }
+      let innerXml = '';
+      try {
+        innerXml = decryptWeComMessage(cfg.wechat.encodingAesKey, encryptedXml, cfg.wechat.corpId || undefined).message;
+      } catch (err) {
+        res.status(400).send(err instanceof Error ? err.message : 'WeCom XML decrypt error');
+        return;
+      }
+
+      const msgId = extractXmlTag(innerXml, 'MsgId');
+      if (msgId && markEventSeen(`wecom_${msgId}`)) {
+        res.send('success');
+        return;
+      }
+      const fromUser = extractXmlTag(innerXml, 'FromUserName');
+      const content = extractXmlTag(innerXml, 'Content').trim();
+      if (!content) {
+        res.send('success');
+        return;
+      }
+      if (cfg.wechat.allowedSenders.length > 0 && fromUser && !cfg.wechat.allowedSenders.includes(fromUser)) {
+        res.status(403).send('Sender not in allowlist');
+        return;
+      }
+
+      const replyWeCom = async (replyText: string) => {
+        if (!cfg.wechat.corpId || !cfg.wechat.corpSecret || !cfg.wechat.agentId || !fromUser) return;
+        await sendWeComAppMessage({
+          corpId: cfg.wechat.corpId,
+          corpSecret: cfg.wechat.corpSecret,
+          agentId: cfg.wechat.agentId,
+          toUser: fromUser,
+          content: replyText,
+        }).catch(() => undefined);
+      };
+
+      if (req.query.sync === '1') {
+        const out = await ctx.orchestrator.handleUserMessage(`[来自企业微信-${fromUser}] ${content}`, { source: 'remote' });
+        await replyWeCom(out.reply);
+        res.json({ ok: true, channel: 'wecom_app', fromUser, reply: out.reply });
+        return;
+      }
+
+      // WeCom requires fast HTTP 200 acknowledgement (<5s)
+      res.send('success');
+      void ctx.orchestrator
+        .handleUserMessage(`[来自企业微信-${fromUser}] ${content}`, { source: 'remote' })
+        .then((out) => replyWeCom(out.reply))
+        .catch(() => undefined);
+      return;
+    }
+
+    // Branch B: JSON Bridge (Gewechat / Wechaty / Custom Forwarder)
     const reqToken = String(req.headers['x-timeheron-token'] || req.query.token || req.body?.token || '');
     const expected = cfg.wechat.token || cfg.inboundToken;
     if (expected && reqToken !== expected && reqToken !== cfg.inboundToken) {
@@ -519,16 +730,32 @@ async function main() {
     res.json({ ok: true, channel: 'wechat', reply: out.reply, spawnedTaskIds: out.spawnedTaskIds });
   });
 
-  // 4. Feishu / Lark Event Subscription Webhook (handles url_verification + im.message.receive_v1)
+  // 4. Feishu / Lark Official Event Subscription Webhook
+  // Supports Encrypt Key AES-256-CBC decryption, url_verification challenge, and official im/v1/messages/:id/reply!
   app.post('/api/remote/feishu/events', async (req, res) => {
-    const body = req.body || {};
-    // Feishu URL challenge handshake (must work immediately when saving Event URL in Feishu console)
+    const cfg = ctx.llm.getConfig().remote;
+    let body = (req.body || {}) as Record<string, any>;
+
+    // Official Feishu Encrypt Key AES-256-CBC decryption if payload is encrypted
+    if (typeof body.encrypt === 'string') {
+      if (!cfg.feishu?.encryptKey) {
+        res.status(400).json({ error: '收到飞书加密事件，请先在设置中填写 Encrypt Key' });
+        return;
+      }
+      try {
+        body = decryptFeishuEvent(cfg.feishu.encryptKey, body.encrypt);
+      } catch (err) {
+        res.status(400).json({ error: `飞书事件解密失败: ${err instanceof Error ? err.message : String(err)}` });
+        return;
+      }
+    }
+
+    // Feishu URL challenge handshake (works in both plaintext and Encrypt Key modes!)
     if (body.type === 'url_verification' && body.challenge) {
       res.json({ challenge: body.challenge });
       return;
     }
 
-    const cfg = ctx.llm.getConfig().remote;
     if (!cfg.enabled || !cfg.feishu?.enabled) {
       res.status(403).json({ error: '飞书远程通道未开启' });
       return;
@@ -545,6 +772,7 @@ async function main() {
       return;
     }
 
+    const messageId = String(body.event?.message?.message_id || '');
     let text = '';
     const msgContent = body.event?.message?.content;
     if (typeof msgContent === 'string') {
@@ -563,11 +791,18 @@ async function main() {
       return;
     }
 
+    const sendFeishuReply = async (replyText: string) => {
+      // Official Feishu Self-Built App reply API (works for both 1-on-1 DM and Group @ mentions!)
+      if (cfg.feishu.mode === 'app' && cfg.feishu.appId && cfg.feishu.appSecret && messageId) {
+        await replyFeishuMessage(cfg.feishu.appId, cfg.feishu.appSecret, messageId, replyText).catch(() => undefined);
+      } else if (cfg.feishu.webhookUrl) {
+        await ctx.tools.sendRemoteNotification('feishu', replyText).catch(() => undefined);
+      }
+    };
+
     if (req.query.sync === '1') {
       const out = await ctx.orchestrator.handleUserMessage(`[来自飞书] ${text}`, { source: 'remote' });
-      if (cfg.feishu.webhookUrl) {
-        void ctx.tools.sendRemoteNotification('feishu', out.reply).catch(() => undefined);
-      }
+      await sendFeishuReply(out.reply);
       res.json({ ok: true, channel: 'feishu', reply: out.reply, spawnedTaskIds: out.spawnedTaskIds });
       return;
     }
@@ -576,11 +811,7 @@ async function main() {
     res.json({ ok: true, received: true });
     void ctx.orchestrator
       .handleUserMessage(`[来自飞书] ${text}`, { source: 'remote' })
-      .then((out) => {
-        if (cfg.feishu.webhookUrl) {
-          return ctx.tools.sendRemoteNotification('feishu', out.reply);
-        }
-      })
+      .then((out) => sendFeishuReply(out.reply))
       .catch(() => undefined);
   });
 

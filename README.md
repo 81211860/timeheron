@@ -121,14 +121,16 @@ cloudflared tunnel --url http://127.0.0.1:3800
 tailscale serve 3800
 ```
 
-### 2. 即时通讯机器人双向接入
+### 2. 官方开放平台机器人双向接入
 
-| 渠道 | 接入方式 | 入站回调路径 | 安全校验 |
+所有机器人协议均严格按各平台官方文档实现（零额外加密依赖，原生基于 Node `node:crypto`）：
+
+| 渠道 | 官方标准协议 | 回调路径 | 签名与加解密机制 |
 | :--- | :--- | :--- | :--- |
-| **QQ Bot** | OneBot v11（NapCat / Lagrange / go-cqhttp） | `POST /api/remote/qq/webhook` | Bearer Access Token + 允许操控 QQ 白名单 |
-| **微信 / 企业微信** | 企业微信群机器人 / Gewechat / Wechaty 桥接 | `POST /api/remote/wechat/webhook` | 独立 Token + 发送者白名单 |
-| **飞书 / Lark** | 事件订阅（自动过 `url_verification`）+ 群机器人推送 | `POST /api/remote/feishu/events` | Verification Token + HMAC-SHA256 加签 + 事件去重 |
-| **Telegram** | Bot Webhook + 自动 `sendMessage` 回复 | `POST /api/remote/telegram/webhook` | Secret Token + 本人 Chat ID 白名单 |
+| **QQ 官方机器人** | QQ 开放平台 API v2（`bots.qq.com` / `api.sgroup.qq.com`）<br/>*另兼容 OneBot v11 (NapCat/Lagrange)* | `POST /api/remote/qq/webhook` | 官方 `op: 13` **Ed25519** 回调验证 + `X-Signature-Ed25519` 验签 + `getAppAccessToken` 自动缓存 + 单聊/群聊 `/v2/.../messages` 回复 |
+| **企业微信 / 微信** | 企业微信自建应用官方回调（`qyapi.weixin.qq.com`）<br/>*另兼容企微群机器人与个人微信桥接* | `GET/POST /api/remote/wechat/webhook` | 官方 **WXBizMsgCrypt**（SHA1 `msg_signature` + `EncodingAESKey` **AES-256-CBC** 32字节 PKCS#7 解密）+ `cgi-bin/gettoken` & `cgi-bin/message/send` |
+| **飞书 / Lark** | 飞书企业自建应用事件订阅 v2（`open.feishu.cn`）<br/>*另兼容自定义群机器人* | `POST /api/remote/feishu/events` | 官方 `Encrypt Key` **AES-256-CBC** 解密 + `url_verification` 自动握手 + `tenant_access_token` + `im/v1/messages/:id/reply` 1v1/群聊回复 + 群 Webhook HMAC-SHA256 |
+| **Telegram** | Telegram Official Bot API | `POST /api/remote/telegram/webhook` | `X-Telegram-Bot-Api-Secret-Token` + Chat ID 白名单 + `sendMessage` |
 | **OpenClaw / iOS 快捷指令** | 标准 JSON POST | `POST /api/remote/inbound` | `x-timeheron-token` Header |
 
 ---

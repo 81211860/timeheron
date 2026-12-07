@@ -1,7 +1,12 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import crypto from 'node:crypto';
+import {
+  computeFeishuWebhookSign,
+  sendFeishuAppMessage,
+  sendQqOfficialMessage,
+  sendWeComAppMessage,
+} from '../utils/official-bots.js';
 import { createRequire } from 'node:module';
 import { Context, Service } from '@deepseek-ai/cordis';
 import * as cheerio from 'cheerio';
@@ -1325,64 +1330,96 @@ export class ToolboxService extends Service {
       }
     }
 
-    if ((channel === 'all' || channel === 'feishu') && cfg.feishu.enabled && cfg.feishu.webhookUrl) {
+    if ((channel === 'all' || channel === 'feishu') && cfg.feishu.enabled) {
       try {
-        const payload: Record<string, unknown> = { msg_type: 'text', content: { text } };
-        if (cfg.feishu.signSecret) {
-          const timestamp = String(Math.floor(Date.now() / 1000));
-          const stringToSign = `${timestamp}\n${cfg.feishu.signSecret}`;
-          const sign = crypto.createHmac('sha256', stringToSign).update('').digest('base64');
-          payload.timestamp = timestamp;
-          payload.sign = sign;
+        if (cfg.feishu.mode === 'app' && cfg.feishu.appId && cfg.feishu.appSecret && cfg.feishu.defaultReceiveId) {
+          const r = await sendFeishuAppMessage(
+            cfg.feishu.appId,
+            cfg.feishu.appSecret,
+            cfg.feishu.defaultReceiveId,
+            cfg.feishu.defaultReceiveIdType || 'open_id',
+            text
+          );
+          out.feishu = r.ok ? 'sent' : `error_${r.status}`;
+        } else if (cfg.feishu.webhookUrl) {
+          const payload: Record<string, unknown> = { msg_type: 'text', content: { text } };
+          if (cfg.feishu.signSecret) {
+            const timestamp = String(Math.floor(Date.now() / 1000));
+            payload.timestamp = timestamp;
+            payload.sign = computeFeishuWebhookSign(timestamp, cfg.feishu.signSecret);
+          }
+          const r = await fetch(cfg.feishu.webhookUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          out.feishu = r.ok ? 'sent' : `error_${r.status}`;
         }
-        const r = await fetch(cfg.feishu.webhookUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        });
-        out.feishu = r.ok ? 'sent' : `error_${r.status}`;
       } catch (e) {
         out.feishu = String(e);
       }
     }
 
-    if ((channel === 'all' || channel === 'qq') && cfg.qq?.enabled && cfg.qq.onebotApiUrl && cfg.qq.targetId) {
+    if ((channel === 'all' || channel === 'qq') && cfg.qq?.enabled) {
       try {
-        const apiBase = cfg.qq.onebotApiUrl.replace(/\/+$/, '');
-        const isGroup = cfg.qq.targetType === 'group';
-        const endpoint = isGroup ? `${apiBase}/send_group_msg` : `${apiBase}/send_private_msg`;
-        const payload = isGroup
-          ? { group_id: Number(cfg.qq.targetId) || cfg.qq.targetId, message: text }
-          : { user_id: Number(cfg.qq.targetId) || cfg.qq.targetId, message: text };
-        const r = await fetch(endpoint, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(cfg.qq.accessToken ? { Authorization: `Bearer ${cfg.qq.accessToken}` } : {}),
-          },
-          body: JSON.stringify(payload),
-        });
-        out.qq = r.ok ? 'sent' : `error_${r.status}`;
+        if (cfg.qq.mode === 'official' && cfg.qq.appId && cfg.qq.clientSecret && cfg.qq.defaultOpenid) {
+          const r = await sendQqOfficialMessage({
+            appId: cfg.qq.appId,
+            clientSecret: cfg.qq.clientSecret,
+            sandbox: cfg.qq.sandbox,
+            targetType: cfg.qq.targetType === 'group' ? 'group' : 'c2c',
+            openid: cfg.qq.defaultOpenid,
+            content: text,
+          });
+          out.qq = r.ok ? 'sent' : `error_${r.status}`;
+        } else if (cfg.qq.mode === 'onebot' && cfg.qq.onebotApiUrl && cfg.qq.targetId) {
+          const apiBase = cfg.qq.onebotApiUrl.replace(/\/+$/, '');
+          const isGroup = cfg.qq.targetType === 'group';
+          const endpoint = isGroup ? `${apiBase}/send_group_msg` : `${apiBase}/send_private_msg`;
+          const payload = isGroup
+            ? { group_id: Number(cfg.qq.targetId) || cfg.qq.targetId, message: text }
+            : { user_id: Number(cfg.qq.targetId) || cfg.qq.targetId, message: text };
+          const r = await fetch(endpoint, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(cfg.qq.accessToken ? { Authorization: `Bearer ${cfg.qq.accessToken}` } : {}),
+            },
+            body: JSON.stringify(payload),
+          });
+          out.qq = r.ok ? 'sent' : `error_${r.status}`;
+        }
       } catch (e) {
         out.qq = String(e);
       }
     }
 
-    if ((channel === 'all' || channel === 'wechat') && cfg.wechat?.enabled && cfg.wechat.webhookUrl) {
+    if ((channel === 'all' || channel === 'wechat') && cfg.wechat?.enabled) {
       try {
-        const payload =
-          cfg.wechat.mode === 'wecom'
-            ? { msgtype: 'text', text: { content: text } }
-            : { source: 'timeheron', mode: cfg.wechat.mode, text, token: cfg.wechat.token || undefined, timestamp: new Date().toISOString() };
-        const r = await fetch(cfg.wechat.webhookUrl, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(cfg.wechat.token ? { 'x-timeheron-token': cfg.wechat.token } : {}),
-          },
-          body: JSON.stringify(payload),
-        });
-        out.wechat = r.ok ? 'sent' : `error_${r.status}`;
+        if (cfg.wechat.mode === 'wecom_app' && cfg.wechat.corpId && cfg.wechat.corpSecret && cfg.wechat.agentId) {
+          const r = await sendWeComAppMessage({
+            corpId: cfg.wechat.corpId,
+            corpSecret: cfg.wechat.corpSecret,
+            agentId: cfg.wechat.agentId,
+            toUser: cfg.wechat.defaultToUser || '@all',
+            content: text,
+          });
+          out.wechat = r.ok ? 'sent' : `error_${r.errcode ?? r.status}`;
+        } else if (cfg.wechat.webhookUrl) {
+          const payload =
+            cfg.wechat.mode === 'wecom_webhook'
+              ? { msgtype: 'text', text: { content: text } }
+              : { source: 'timeheron', mode: cfg.wechat.mode, text, token: cfg.wechat.token || undefined, timestamp: new Date().toISOString() };
+          const r = await fetch(cfg.wechat.webhookUrl, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(cfg.wechat.token ? { 'x-timeheron-token': cfg.wechat.token } : {}),
+            },
+            body: JSON.stringify(payload),
+          });
+          out.wechat = r.ok ? 'sent' : `error_${r.status}`;
+        }
       } catch (e) {
         out.wechat = String(e);
       }

@@ -45,12 +45,23 @@ export interface RemoteChannelConfig {
   };
   feishu: {
     enabled: boolean;
+    mode: 'app' | 'webhook';
+    appId: string;
+    appSecret: string;
+    encryptKey: string;
+    verificationToken: string;
+    defaultReceiveId: string;
+    defaultReceiveIdType: 'open_id' | 'chat_id';
     webhookUrl: string;
     signSecret?: string;
-    verificationToken?: string;
   };
   qq: {
     enabled: boolean;
+    mode: 'official' | 'onebot';
+    appId: string;
+    clientSecret: string;
+    sandbox?: boolean;
+    defaultOpenid: string;
     onebotApiUrl: string;
     accessToken: string;
     targetType: 'private' | 'group';
@@ -59,7 +70,13 @@ export interface RemoteChannelConfig {
   };
   wechat: {
     enabled: boolean;
-    mode: 'wecom' | 'gewechat' | 'webhook';
+    mode: 'wecom_app' | 'wecom_webhook' | 'bridge';
+    corpId: string;
+    corpSecret: string;
+    agentId: string;
+    callbackToken: string;
+    encodingAesKey: string;
+    defaultToUser: string;
     webhookUrl: string;
     token: string;
     allowedSenders: string[];
