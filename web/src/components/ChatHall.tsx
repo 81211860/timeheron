@@ -15,6 +15,7 @@ import {
   Brain,
   ChevronRight,
   ChevronDown,
+  QrCode,
 } from 'lucide-react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -68,6 +69,8 @@ export function ChatHall({
   onOpenMemory,
   needsApiKey,
   onOpenSettings,
+  wechatConnected,
+  onOpenWechatQr,
   onSendMessage,
   onStop,
   onAcceptIdea,
@@ -92,6 +95,8 @@ export function ChatHall({
   onOpenMemory: () => void;
   needsApiKey?: boolean;
   onOpenSettings?: () => void;
+  wechatConnected?: boolean;
+  onOpenWechatQr?: () => void;
   onSendMessage: (msg: string) => Promise<void>;
   onStop: () => void;
   onAcceptIdea: (id: string) => void;
@@ -200,6 +205,32 @@ export function ChatHall({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          {/* Prominent 1-Click WeChat ClawBot QR Connect Pill */}
+          {onOpenWechatQr && (
+            <button
+              type="button"
+              onClick={onOpenWechatQr}
+              className={`inline-flex items-center gap-1.5 h-8 px-3 rounded-full text-xs font-medium whitespace-nowrap transition-all cursor-pointer ${
+                wechatConnected
+                  ? 'bg-[var(--sage-soft)] text-[var(--sage)] border border-[var(--sage)]/25 hover:opacity-90'
+                  : 'bg-[var(--accent-soft)] text-[var(--accent)] border border-[var(--accent)]/25 hover:bg-[var(--accent)] hover:text-white'
+              }`}
+              title={wechatConnected ? '个人微信已连接，点击查看状态或管理远程通道' : '一扫即连个人微信，手机随时远程派活'}
+            >
+              {wechatConnected ? (
+                <>
+                  <span className="w-2 h-2 rounded-full bg-[var(--sage)] animate-pulse" />
+                  <span>微信已连</span>
+                </>
+              ) : (
+                <>
+                  <QrCode className="w-3.5 h-3.5" />
+                  <span>扫码连微信</span>
+                </>
+              )}
+            </button>
+          )}
+
           {/* Quiet Ideas Sparkle Popover (replaces bulky banner!) */}
           <div className="relative" ref={ideasPopoverRef}>
             <button

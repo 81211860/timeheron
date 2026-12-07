@@ -46,6 +46,13 @@ export function App() {
   const [pinLocked, setPinLocked] = useState(false);
   const [pinInput, setPinInput] = useState('');
   const [pinError, setPinError] = useState('');
+  const [wechatModalOpen, setWechatModalOpen] = useState(false);
+  const [wechatConnected, setWechatConnected] = useState(false);
+  const [wechatQrSvg, setWechatQrSvg] = useState('');
+  const [wechatQrMsg, setWechatQrMsg] = useState('');
+  const [wechatQrStatus, setWechatQrStatus] = useState('');
+  const [wechatQrLoading, setWechatQrLoading] = useState(false);
+  const [wechatVerifyCode, setWechatVerifyCode] = useState('');
   const activeRunIdRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -267,9 +274,87 @@ export function App() {
     { id: 'chat', label: '对话', icon: MessageSquare },
     { id: 'memory', label: '记忆', icon: Brain },
     { id: 'tasks', label: '交付', icon: ListTodo, badge: activeTaskBadge || undefined },
-    { id: 'patrol', label: '巡检', icon: Radio },
+    { id: 'patrol', label: '远程', icon: Radio },
     { id: 'settings', label: '设置', icon: Sliders },
   ];
+
+  // Keep lightweight WeChat ClawBot status in sync (and poll faster while QR modal is open)
+  useEffect(() => {
+    const loadBridge = async () => {
+      try {
+        const r = await fetch('/api/remote/bridges/status');
+        const d = await r.json();
+        const wx = d.status?.wechatClawbot;
+        if (wx) {
+          setWechatConnected(Boolean(wx.running || wx.connected));
+          if (wx.qrSession) {
+            setWechatQrSvg(wx.qrSession.qrcodeSvg || '');
+            setWechatQrMsg(wx.qrSession.message || '');
+            setWechatQrStatus(wx.qrSession.status || '');
+          } else if (wx.running) {
+            setWechatQrStatus('confirmed');
+            setWechatQrMsg('已绑定个人微信，后台实时监听中！');
+          }
+        }
+      } catch {
+        // ignore transient network errors
+      }
+    };
+    void loadBridge();
+    const iv = setInterval(() => void loadBridge(), wechatModalOpen ? 1800 : 12000);
+    return () => clearInterval(iv);
+  }, [wechatModalOpen]);
+
+  const handleOpenWechatModal = async () => {
+    setWechatModalOpen(true);
+    if (!wechatConnected && !wechatQrSvg) {
+      setWechatQrLoading(true);
+      setWechatQrMsg('正在获取微信官方扫码二维码…');
+      try {
+        const r = await fetch('/api/remote/wechat/clawbot/qr-start', { method: 'POST' });
+        const d = await r.json();
+        if (d.ok) {
+          setWechatQrSvg(d.qrcodeSvg || '');
+          setWechatQrMsg(d.message || '请用手机微信扫一扫，点确认即可连上');
+          setWechatQrStatus(d.status || 'wait');
+        } else {
+          setWechatQrMsg(d.error || '获取二维码失败，请稍后重试');
+        }
+      } catch (e) {
+        setWechatQrMsg(e instanceof Error ? e.message : String(e));
+      } finally {
+        setWechatQrLoading(false);
+      }
+    }
+  };
+
+  const handleRefreshWechatQr = async () => {
+    setWechatQrLoading(true);
+    setWechatQrMsg('正在刷新微信二维码…');
+    try {
+      const r = await fetch('/api/remote/wechat/clawbot/qr-start', { method: 'POST' });
+      const d = await r.json();
+      if (d.ok) {
+        setWechatQrSvg(d.qrcodeSvg || '');
+        setWechatQrMsg(d.message || '请用手机微信扫一扫，点确认即可连上');
+        setWechatQrStatus(d.status || 'wait');
+      } else {
+        setWechatQrMsg(d.error || '获取二维码失败');
+      }
+    } finally {
+      setWechatQrLoading(false);
+    }
+  };
+
+  const handleSubmitWechatVerify = async () => {
+    if (!wechatVerifyCode.trim()) return;
+    await fetch('/api/remote/wechat/clawbot/verify-code', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: wechatVerifyCode.trim() }),
+    });
+    setWechatVerifyCode('');
+  };
 
   const needsApiKey = Boolean(
     config &&
@@ -398,6 +483,8 @@ export function App() {
               onOpenMemory={() => setNav('memory')}
               needsApiKey={needsApiKey}
               onOpenSettings={() => setNav('settings')}
+              wechatConnected={wechatConnected}
+              onOpenWechatQr={() => void handleOpenWechatModal()}
               onSendMessage={handleSendMessage}
               onStop={handleStop}
               onAcceptIdea={handleAcceptIdea}
@@ -537,6 +624,119 @@ export function App() {
       </div>
 
       {modalArtifact && <ArtifactModal artifact={modalArtifact} onClose={() => setModalArtifact(null)} />}
+
+      {/* 1-Click Personal WeChat ClawBot QR Connect Modal */}
+      {wechatModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/35 backdrop-blur-[2px] flex items-center justify-center p-4"
+          onClick={() => setWechatModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-sm rounded-3xl bg-[var(--bg-surface)] border border-[var(--border-soft)] shadow-[var(--shadow-float)] p-6 space-y-4 text-center"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <div className="text-left">
+                <h2 className="font-editorial text-lg font-bold text-[var(--text-main)]">扫码连接个人微信</h2>
+                <p className="text-[11px] text-[var(--text-muted)]">官方 ClawBot (iLink) 协议 · 免内网穿透</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setWechatModalOpen(false)}
+                className="w-7 h-7 rounded-lg hover:bg-[var(--bg-subtle)] text-[var(--text-muted)] flex items-center justify-center cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+
+            {wechatConnected && wechatQrStatus !== 'wait' && wechatQrStatus !== 'scaned' ? (
+              <div className="py-5 space-y-3">
+                <div className="w-12 h-12 rounded-full bg-[var(--sage-soft)] text-[var(--sage)] flex items-center justify-center mx-auto text-xl font-bold">
+                  ✓
+                </div>
+                <div className="text-sm font-semibold text-[var(--text-main)]">个人微信已连接在线</div>
+                <p className="text-xs text-[var(--text-muted)]">
+                  直接在手机微信里给它发消息，就能随时远程派活、查记忆、看进度。
+                </p>
+                <div className="flex justify-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => void handleRefreshWechatQr()}
+                    className="px-3 py-1.5 rounded-xl border border-[var(--border-soft)] text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                  >
+                    重新扫码
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setWechatModalOpen(false);
+                      setNav('patrol');
+                    }}
+                    className="px-3.5 py-1.5 rounded-xl bg-[var(--accent)] text-white text-xs font-medium hover:bg-[var(--accent-hover)] cursor-pointer"
+                  >
+                    管理远程通道
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                <div className="w-52 h-52 mx-auto rounded-2xl bg-white border border-black/10 p-2.5 flex items-center justify-center shadow-2xs">
+                  {wechatQrLoading ? (
+                    <span className="text-xs text-neutral-500">获取二维码中…</span>
+                  ) : wechatQrSvg ? (
+                    <div className="w-full h-full" dangerouslySetInnerHTML={{ __html: wechatQrSvg }} />
+                  ) : (
+                    <span className="text-xs text-neutral-500">点击下方按钮获取二维码</span>
+                  )}
+                </div>
+
+                <div className="text-xs font-medium text-[var(--text-main)]">
+                  {wechatQrMsg || '请用手机微信扫一扫，点确认即可连上'}
+                </div>
+
+                {wechatQrStatus === 'need_verifycode' && (
+                  <div className="flex gap-2">
+                    <input
+                      value={wechatVerifyCode}
+                      onChange={(e) => setWechatVerifyCode(e.target.value)}
+                      placeholder="输入手机微信显示的验证码"
+                      className="flex-1 h-9 px-3 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-xs"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void handleSubmitWechatVerify()}
+                      className="px-3 h-9 rounded-xl bg-[var(--accent)] text-white text-xs cursor-pointer"
+                    >
+                      提交
+                    </button>
+                  </div>
+                )}
+
+                <div className="flex items-center justify-between pt-2 border-t border-[var(--border-soft)] text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => void handleRefreshWechatQr()}
+                    disabled={wechatQrLoading}
+                    className="text-[var(--text-muted)] hover:text-[var(--accent)] cursor-pointer"
+                  >
+                    刷新二维码
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setWechatModalOpen(false);
+                      setNav('patrol');
+                    }}
+                    className="text-[var(--accent)] hover:underline cursor-pointer"
+                  >
+                    配置 QQ / 飞书 / Telegram →
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }
