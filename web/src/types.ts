@@ -1,0 +1,177 @@
+export type RoleKey = 'boss' | 'worker' | 'librarian';
+export type PermissionMode = 'strict' | 'balanced' | 'autonomous';
+export type ThinkingLevel = 'auto' | 'off' | 'low' | 'medium' | 'high';
+export type VolumeName = 'people' | 'projects' | 'preferences' | 'assets' | 'episodes';
+
+export interface ProviderConfig {
+  id: string;
+  name: string;
+  kind: 'openai' | 'anthropic' | 'gemini' | 'ollama';
+  baseUrl: string;
+  apiKey: string;
+  models: string[];
+  enabled: boolean;
+}
+
+export interface RoleRouteConfig {
+  providerId: string;
+  model: string;
+  temperature: number;
+  maxTokens: number;
+  thinkingLevel?: ThinkingLevel;
+}
+
+export interface AppConfig {
+  version: number;
+  userName: string;
+  assistantName: string;
+  personaStyle?: string;
+  permissionMode?: PermissionMode;
+  providers: ProviderConfig[];
+  roles: Record<RoleKey, RoleRouteConfig>;
+  budgets: {
+    bossEoCCMaxTokens: number;
+    bossKeepRecentTurns: number;
+    workerMaxTokens: number;
+    hardCeilingTokens?: number;
+    workerCompactEverySteps: number;
+    docReadStrategy?: 'auto' | 'economical' | 'full_first';
+  };
+  proactive: {
+    enabled: boolean;
+    intervalMinutes: number;
+    watchedTopics: string[];
+    authorizedFolders: string[];
+  };
+  remote: {
+    enabled: boolean;
+    inboundToken: string;
+    publicBaseUrl?: string;
+    webAccessPin?: string;
+    telegram: { enabled: boolean; botToken: string; chatId: string };
+    feishu: { enabled: boolean; webhookUrl: string; signSecret?: string; verificationToken?: string };
+    qq: {
+      enabled: boolean;
+      onebotApiUrl: string;
+      accessToken: string;
+      targetType: 'private' | 'group';
+      targetId: string;
+      allowedUserIds: string[];
+    };
+    wechat: {
+      enabled: boolean;
+      mode: 'wecom' | 'gewechat' | 'webhook';
+      webhookUrl: string;
+      token: string;
+      allowedSenders: string[];
+    };
+    openclaw: { enabled: boolean; webhookUrl: string; secret: string };
+  };
+}
+
+export interface SessionTurn {
+  turnId: string;
+  seq: number;
+  timestamp: string;
+  sessionId: string;
+  role: 'user' | 'assistant' | 'tool' | 'system_notice';
+  content: string;
+  reasoning?: string;
+  statusPills?: string[];
+  recalledMemories?: string[];
+  source?: 'web' | 'remote' | 'idea' | 'worker_callback';
+  tokensEstimate: number;
+}
+
+export interface ArtifactRecord {
+  id: string;
+  taskId?: string;
+  title: string;
+  kind: 'markdown' | 'csv' | 'html' | 'json' | 'image' | 'text';
+  filePath: string;
+  relativePath: string;
+  createdAt: string;
+  previewText?: string;
+}
+
+export interface HandoverBrief {
+  version: number;
+  timestamp: string;
+  stepAt: number;
+  rawMarkdown: string;
+}
+
+export interface TaskRecord {
+  id: string;
+  title: string;
+  goal: string;
+  status: 'queued' | 'running' | 'waiting_approval' | 'paused' | 'completed' | 'failed' | 'cancelled';
+  createdAt: string;
+  updatedAt: string;
+  completedAt?: string;
+  currentStep: number;
+  maxSteps: number;
+  currentAction: string;
+  activeContextTokens: number;
+  peakContextTokens: number;
+  compactionCount: number;
+  tokensSavedEstimate: number;
+  totalPromptTokens: number;
+  totalCompletionTokens: number;
+  latestHandover?: HandoverBrief;
+  handoverHistory: string[];
+  artifacts: ArtifactRecord[];
+  summary?: string;
+  error?: string;
+  source?: 'web' | 'remote' | 'idea';
+}
+
+export interface ApprovalRequest {
+  id: string;
+  taskId?: string;
+  taskTitle?: string;
+  toolName: string;
+  tier: 'green' | 'yellow' | 'red';
+  actionSummary: string;
+  args: Record<string, unknown>;
+  status: 'pending' | 'approved' | 'rejected';
+  createdAt: string;
+  resolvedAt?: string;
+  note?: string;
+}
+
+export interface IdeaCard {
+  id: string;
+  title: string;
+  description: string;
+  suggestedGoal: string;
+  reason: string;
+  status: 'active' | 'accepted' | 'dismissed';
+  createdAt: string;
+  taskId?: string;
+}
+
+export interface MemorySnapshot {
+  root: string;
+  recap: string;
+  volumes: Record<VolumeName, string>;
+  details: Array<{ name: string; size: number; updatedAt: string }>;
+  history: Array<{ hash: string; date: string; message: string }>;
+  state: { lastIndexedBossSeq: number; lastUpdatedAt: string };
+}
+
+export interface UsageMetrics {
+  totalRequests: number;
+  totalPromptTokens: number;
+  totalCompletionTokens: number;
+  totalCachedTokens: number;
+  totalCompactions: number;
+  estimatedTokensSaved: number;
+  estimatedCostUsd: number;
+  byRole: Record<RoleKey, {
+    requests: number;
+    promptTokens: number;
+    completionTokens: number;
+    cachedTokens: number;
+  }>;
+}

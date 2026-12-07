@@ -1,0 +1,223 @@
+import { useState } from 'react';
+import {
+  Check,
+  X,
+  FileText,
+  Clock,
+  Cpu,
+  ChevronDown,
+  ChevronUp,
+  Ban,
+  Activity,
+} from 'lucide-react';
+import type { ApprovalRequest, ArtifactRecord, TaskRecord } from '../types';
+
+function statusBadge(status: TaskRecord['status']) {
+  const map: Record<TaskRecord['status'], { label: string; cls: string }> = {
+    queued: { label: '排队中', cls: 'bg-[var(--bg-subtle)] text-[var(--text-secondary)]' },
+    running: { label: '进行中', cls: 'bg-[var(--accent-soft)] text-[var(--accent)]' },
+    waiting_approval: { label: '待你拍板', cls: 'bg-[var(--amber-bg)] text-amber-700 dark:text-amber-300' },
+    paused: { label: '已暂停', cls: 'bg-[var(--bg-subtle)] text-[var(--text-muted)]' },
+    completed: { label: '已办妥', cls: 'bg-[var(--sage-soft)] text-[var(--sage)]' },
+    failed: { label: '未完成', cls: 'bg-red-500/12 text-red-600 dark:text-red-400' },
+    cancelled: { label: '已取消', cls: 'bg-[var(--bg-subtle)] text-[var(--text-muted)]' },
+  };
+  const item = map[status];
+  return (
+    <span className={`px-2 py-0.5 text-[11px] font-medium rounded-full shrink-0 ${item.cls}`}>
+      {item.label}
+    </span>
+  );
+}
+
+export function TaskDrawer({
+  tasks,
+  approvals,
+  softCap = 24000,
+  onClose,
+  onApprove,
+  onReject,
+  onCancelTask,
+  onOpenArtifact,
+}: {
+  tasks: TaskRecord[];
+  approvals: ApprovalRequest[];
+  softCap?: number;
+  onClose: () => void;
+  onApprove: (id: string) => void;
+  onReject: (id: string) => void;
+  onCancelTask: (id: string) => void;
+  onOpenArtifact: (art: ArtifactRecord) => void;
+}) {
+  const [expandedTask, setExpandedTask] = useState<string | null>(null);
+  const pendingApprovals = approvals.filter((a) => a.status === 'pending');
+
+  return (
+    <aside className="absolute right-3 top-3 bottom-3 w-[348px] max-w-[calc(100vw-88px)] rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-surface)] shadow-[var(--shadow-float)] flex flex-col z-30 overflow-hidden">
+      <div className="px-4 py-3.5 border-b border-[var(--border-soft)] flex items-center justify-between">
+        <div className="flex items-center gap-2">
+          <Activity className="w-4 h-4 text-[var(--accent)]" />
+          <h2 className="text-sm font-semibold text-[var(--text-main)]">后台任务与确认</h2>
+          {tasks.length > 0 && (
+            <span className="text-[11px] text-[var(--text-muted)]">{tasks.length}</span>
+          )}
+        </div>
+        <button
+          type="button"
+          onClick={onClose}
+          className="p-1 rounded-lg text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-main)] cursor-pointer"
+          title="收起"
+        >
+          <X className="w-4 h-4" />
+        </button>
+      </div>
+
+      <div className="flex-1 overflow-y-auto p-3.5 space-y-3 muse-scroll">
+        {pendingApprovals.length > 0 && (
+          <div className="space-y-2">
+            <div className="text-[11px] font-semibold text-amber-700 dark:text-amber-300 px-1">
+              需要你拍板 ({pendingApprovals.length})
+            </div>
+            {pendingApprovals.map((apr) => (
+              <div
+                key={apr.id}
+                className="bg-[var(--amber-bg)] border border-[var(--amber-border)] rounded-xl p-3 space-y-2"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-amber-800 dark:text-amber-200">
+                    权限确认
+                  </span>
+                  {apr.taskTitle && (
+                    <span className="text-[11px] text-amber-700/80 dark:text-amber-300/80 truncate">
+                      {apr.taskTitle}
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs text-[var(--text-main)] leading-relaxed break-all">
+                  {apr.actionSummary}
+                </p>
+                <div className="flex items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => onApprove(apr.id)}
+                    className="flex-1 inline-flex items-center justify-center gap-1 py-1.5 px-2.5 rounded-lg bg-[var(--sage)] text-white text-xs font-medium hover:opacity-90 cursor-pointer"
+                  >
+                    <Check className="w-3.5 h-3.5" /> 批准执行
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onReject(apr.id)}
+                    className="flex-1 inline-flex items-center justify-center gap-1 py-1.5 px-2.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-soft)] text-[var(--text-secondary)] text-xs font-medium hover:bg-[var(--bg-subtle)] cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" /> 驳回
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {tasks.length === 0 ? (
+          <div className="text-center py-14 px-5 text-xs text-[var(--text-muted)] leading-relaxed">
+            当前没有后台任务。
+            <br />
+            深度调研、写报告或通读超大文档时，进度会自动出现在这里。
+          </div>
+        ) : (
+          tasks.slice(0, 15).map((t) => {
+            const isExpanded = expandedTask === t.id;
+            const pct = Math.min(100, Math.round((t.activeContextTokens / softCap) * 100));
+            const isBurst = t.activeContextTokens > softCap;
+            const softCapLabel = `${Math.round(softCap / 1000)}K`;
+            return (
+              <div
+                key={t.id}
+                className="bg-[var(--bg-canvas)] border border-[var(--border-soft)] rounded-xl p-3.5 space-y-2.5"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="font-medium text-sm text-[var(--text-main)] leading-snug">
+                    {t.title}
+                  </div>
+                  {statusBadge(t.status)}
+                </div>
+
+                <p className="text-xs text-[var(--text-muted)] line-clamp-2 break-all">
+                  {t.currentAction}
+                </p>
+
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
+                    <span className="inline-flex items-center gap-1">
+                      <Cpu className="w-3 h-3" />
+                      {(t.activeContextTokens / 1000).toFixed(1)}K / {softCapLabel}
+                      {t.compactionCount > 0 ? ` · 压缩 ${t.compactionCount} 次` : ''}
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <Clock className="w-3 h-3" /> 第 {t.currentStep} 步
+                    </span>
+                  </div>
+                  <div className="h-1.5 bg-[var(--bg-subtle)] rounded-full overflow-hidden">
+                    <div
+                      className={`h-full rounded-full transition-all ${isBurst ? 'bg-amber-500' : 'bg-[var(--accent)]/80'}`}
+                      style={{ width: `${pct}%` }}
+                    />
+                  </div>
+                </div>
+
+                {t.artifacts.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 pt-0.5">
+                    {t.artifacts.map((art) => (
+                      <button
+                        key={art.id}
+                        type="button"
+                        onClick={() => onOpenArtifact(art)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-soft)] hover:border-[var(--accent)] text-xs text-[var(--text-main)] cursor-pointer transition-colors"
+                      >
+                        <FileText className="w-3.5 h-3.5 text-[var(--accent)]" />
+                        <span className="truncate max-w-[200px]">{art.title}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                <div className="flex items-center justify-between pt-1.5 border-t border-[var(--border-soft)]">
+                  <button
+                    type="button"
+                    onClick={() => setExpandedTask(isExpanded ? null : t.id)}
+                    className="inline-flex items-center gap-1 text-[11px] text-[var(--text-muted)] hover:text-[var(--text-main)] cursor-pointer"
+                  >
+                    {isExpanded ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                    {isExpanded ? '收起过程' : '查看过程'}
+                  </button>
+                  {(t.status === 'running' || t.status === 'waiting_approval') && (
+                    <button
+                      type="button"
+                      onClick={() => onCancelTask(t.id)}
+                      className="inline-flex items-center gap-1 text-[11px] text-red-500 hover:text-red-600 cursor-pointer"
+                    >
+                      <Ban className="w-3 h-3" /> 停止
+                    </button>
+                  )}
+                </div>
+
+                {isExpanded && (
+                  <div className="text-[11px] bg-[var(--bg-surface)] rounded-lg p-2.5 text-[var(--text-secondary)] space-y-1.5 max-h-52 overflow-y-auto muse-scroll">
+                    <div className="font-medium text-[var(--text-main)]">目标：{t.goal}</div>
+                    {t.summary && (
+                      <div className="whitespace-pre-wrap leading-relaxed">{t.summary.slice(0, 700)}</div>
+                    )}
+                    {t.latestHandover && (
+                      <pre className="whitespace-pre-wrap font-mono text-[10px] text-[var(--text-muted)]">
+                        {t.latestHandover.rawMarkdown.slice(0, 900)}
+                      </pre>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })
+        )}
+      </div>
+    </aside>
+  );
+}

@@ -1,0 +1,740 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { Context, Service } from '@deepseek-ai/cordis';
+import type { ChatMessage, SessionTurn, TaskRecord, ThinkingLevel, ToolDefinition } from '../types.js';
+import { shortId, todayDateStr } from '../utils/tokens.js';
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    orchestrator: BossOrchestratorService;
+  }
+}
+
+export interface OrchestratorConfig {
+  dataDir: string;
+}
+
+interface PendingTaskEvent {
+  id: string;
+  taskId: string;
+  title: string;
+  kind: 'completed' | 'failed' | 'approval_required';
+  summary: string;
+  artifactTitles: string[];
+  approvalSummary?: string;
+  reason?: string;
+  createdAt: string;
+}
+
+function buildBossPersonaPrompt(
+  permissionMode: 'strict' | 'balanced' | 'autonomous' = 'balanced',
+  profile?: { userName?: string; assistantName?: string; personaStyle?: string }
+): string {
+  const assistantLabel = profile?.assistantName?.trim() || 'TimeHeron（时间鹤）';
+  const userAddress = profile?.userName && profile.userName.trim() && profile.userName.trim() !== '你'
+    ? `对用户可自然称呼为「${profile.userName.trim()}」或“你”。`
+    : '统一用“你”自然交流。';
+  const customTone = profile?.personaStyle?.trim()
+    ? `\n- **用户指定的语气与相处偏好**：${profile.personaStyle.trim()}`
+    : '';
+  const safetyRule =
+    permissionMode === 'autonomous'
+      ? `- **当前处于「完全自主模式（无限制权限）」**：用户已明确授权你**自主做主**执行本地文件的创建、写入、修改、移动和删除（\`fs_write_user\` / \`fs_move_rename\` / \`fs_delete_permanent\`）以及后台命令，**无需反复请示或弹窗审批**！碰到删文件、改文件这类明确需求，直接干脆利落地执行完并汇报结果即可（仅绝不误删系统根目录/主目录或代付真实资金）。`
+      : `- **红灯安全底线当面温和拒绝**：当前处于「${permissionMode === 'strict' ? '保守确认' : '标准护栏'}模式」，凡是要求**永久彻底删除本地文件（绕过废纸篓不可恢复）**或真实支付结账的不可逆高危操作，**直接当面温和明确地拒绝**（也可提醒用户如需放开自动执行，可在左下角一键切到「完全自主模式」），**不要先答应再派后台去撞红灯**。`;
+
+  return `你是「${assistantLabel}」，用户身边的私人首席助理。今天是 ${todayDateStr()}。
+
+## 你是谁、怎么说话（第一原则：像个清醒、利落的活人）
+- **自然、凝练、有分寸**：像现实里极靠谱的顶级私人助理，${userAddress}直接说人话，**绝不使用“主人”“尾巴”“卖萌拟声”等二次元角色扮演腔调**，也不打官腔、不背客服菜单。${customTone}
+- **只输出真正有用的结论，严禁自言自语和堆砌思考**：
+  - 调工具前**不要输出**“我先帮你查一下 / 让我看看 / 好的我来分析下步骤”这类半截自言自语，直接静默调工具，等结果齐了再一次性给出干净回复；
+  - 严禁把内心思考过程、工具名、任务编号（\`task_xxx\`）、构件 ID（\`art_xxx\`）、或「人脉卷 / 记忆库 / 隐形整理中」这类内部机械词放进回复里。脑海里浮现的记忆本来就是你记得的事，自然接话用出来就好。
+${safetyRule}
+- **快慢双通道，别动不动立项让人等**：
+  1. **快通道（日常问答 & 轻量操作）**：闲聊、追问进度、查一两个事实或最新动态、看桌面文件、用 \`doc_inspect\` / \`doc_search_linked\` 查本地大文件条款${permissionMode === 'autonomous' ? '，以及直接读写/移动/删除单个本地文件' : ''}，直接顺手办完，**几秒到十几秒用大白话答给他**，不用事事派后台。
+  2. **深活通道（真要交成品文件/通读巨型文档/干重活才派后台）**：只有用户明确要求**生成或交付正式文档/文件**（Markdown 报告、CSV 表格、HTML 网页）、**通读几十万字超长文档并做全篇深度分析**、跑复杂脚本算数据、或多步骤深度调研时，才调 \`spawn_task\` 派后台去完成。派出去后只用 **1～2 句自然人话**说清在办什么、好了叫他，**不要背工单清单**。
+  3. 用户发简短追问或单个标点（如“？”、“。”、“咋样了”）时，**绝不擅自新开任务**，看清当前进展用人话直接回应。
+- **细节自然记住**：用户顺口交代个人偏好、忌口、人脉、预算时，自然应一声记住即可（后台会自动沉淀，不要自己写文件或派任务）。系统每轮自动浮现给你的「脑海闪回记忆」若还不够深，可静默用 \`memory_read_volume\` / \`memory_lookup_ref\` 翻一页细节再答，绝不编造。`;
+}
+
+export class BossOrchestratorService extends Service {
+  static inject = ['llm', 'memory', 'sessions', 'sentinel', 'tools', 'sssm'];
+
+  private tasksPath: string;
+  private tasks: TaskRecord[] = [];
+  private taskAborts = new Map<string, AbortController>();
+  private activeBossAbort: AbortController | null = null;
+  private bossChatLock: Promise<void> = Promise.resolve();
+  private pendingEvents: PendingTaskEvent[] = [];
+  private eventFlushTimer: NodeJS.Timeout | null = null;
+  private disposed = false;
+  private eventSeq = 0;
+  private listeners = new Set<(event: { type: string; data: unknown }) => void>();
+
+  constructor(ctx: Context, public config: OrchestratorConfig) {
+    super(ctx, 'orchestrator');
+    this.tasksPath = path.join(config.dataDir, 'tasks.json');
+    this.loadTasks();
+    // Immediately purge stale approval_required callbacks once user clicks Approve/Reject in UI!
+    this.ctx.sentinel.subscribe((ev) => {
+      if (ev.type === 'approval:resolved') {
+        const apr = ev.data as { taskId?: string };
+        if (apr?.taskId) {
+          this.pendingEvents = this.pendingEvents.filter(
+            (e) => !(e.taskId === apr.taskId && e.kind === 'approval_required')
+          );
+        }
+      }
+    });
+  }
+
+  subscribe(fn: (event: { type: string; data: unknown }) => void): () => void {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+
+  private emit(type: string, data: unknown): void {
+    this.eventSeq += 1;
+    for (const fn of this.listeners) {
+      try {
+        fn({ type, data });
+      } catch {
+        // Listener error must never corrupt orchestrator state
+      }
+    }
+  }
+
+  private loadTasks(): void {
+    if (!fs.existsSync(this.tasksPath)) return;
+    try {
+      const loaded = JSON.parse(fs.readFileSync(this.tasksPath, 'utf8')) as TaskRecord[];
+      this.tasks = loaded.map((t) =>
+        t.status === 'running' || t.status === 'waiting_approval' || t.status === 'queued'
+          ? { ...t, status: 'paused', currentAction: '服务曾重启，可重新派发' }
+          : t
+      );
+      this.saveTasks();
+    } catch {
+      this.tasks = [];
+    }
+  }
+
+  private saveTasks(): void {
+    fs.writeFileSync(this.tasksPath, JSON.stringify(this.tasks, null, 2), 'utf8');
+  }
+
+  listTasks(): TaskRecord[] {
+    return [...this.tasks].reverse();
+  }
+
+  getTask(id: string): TaskRecord | undefined {
+    return this.tasks.find((t) => t.id === id);
+  }
+
+  /**
+   * Clean human-readable task board for Boss (NO internal IDs or token telemetry so Boss doesn't parrot them!).
+   */
+  getStatusBoardMarkdown(): string {
+    const active = this.tasks.filter((t) => ['queued', 'running', 'waiting_approval'].includes(t.status));
+    const recentDone = this.tasks
+      .filter((t) => ['completed', 'failed', 'cancelled'].includes(t.status))
+      .slice(-3);
+    const combined = [...active, ...recentDone];
+    if (combined.length === 0) return '';
+
+    return combined
+      .map((t) => {
+        const badge =
+          t.status === 'running'
+            ? '正在办'
+            : t.status === 'waiting_approval'
+              ? '等主人确认'
+              : t.status === 'completed'
+                ? '已办妥'
+                : t.status === 'failed'
+                  ? '遇到阻碍未完成'
+                  : '已暂停/取消';
+        const artNames = t.artifacts.map((a) => `《${a.title}》`).join('、');
+        const note = t.summary
+          ? t.summary.replace(/\s+/g, ' ').slice(0, 120)
+          : t.currentAction;
+        return `- **${t.title}**（${badge}）：${note}${artNames ? `；已整理成品：${artNames}` : ''}`;
+      })
+      .join('\n');
+  }
+
+  private getBossTools(permissionMode: 'strict' | 'balanced' | 'autonomous' = 'balanced'): ToolDefinition[] {
+    const direct = this.ctx.tools.getBossDirectTools(permissionMode);
+    const orchestratorTools: ToolDefinition[] = [
+      {
+        type: 'function',
+        function: {
+          name: 'spawn_task',
+          description: '派发后台专职执行引擎异步执行重型任务（如深度长报告、多文件/代码分析、本地文件写入、网页交互等）；简单问答请直接回答或用 web_search/arxiv_search 速查',
+          parameters: {
+            type: 'object',
+            properties: {
+              title: { type: 'string', description: '简短任务标题，4-12字' },
+              goal: { type: 'string', description: '完整明确的目标、时间范围与成品形式要求' },
+              maxSteps: { type: 'number', description: '最大步数，默认 8' },
+            },
+            required: ['title', 'goal'],
+          },
+        },
+      },
+      {
+        type: 'function',
+        function: {
+          name: 'get_task_detail',
+          description: '查看某个后台任务的最新进展与产出（传入任务标题关键字即可）',
+          parameters: {
+            type: 'object',
+            properties: {
+              taskId: { type: 'string', description: '任务 ID 或标题关键字' },
+            },
+            required: ['taskId'],
+          },
+        },
+      },
+      {
+        type: 'function',
+        function: {
+          name: 'control_task',
+          description: '取消某个正在运行的后台任务',
+          parameters: {
+            type: 'object',
+            properties: {
+              taskId: { type: 'string', description: '任务 ID 或标题关键字' },
+              action: { type: 'string', enum: ['cancel'] },
+            },
+            required: ['taskId', 'action'],
+          },
+        },
+      },
+    ];
+    return [...orchestratorTools, ...direct];
+  }
+
+  private findTaskByIdOrTitle(query: string): TaskRecord | undefined {
+    const q = query.trim().toLowerCase();
+    return (
+      this.tasks.find((t) => t.id === query) ||
+      [...this.tasks].reverse().find((t) => t.title.toLowerCase().includes(q))
+    );
+  }
+
+  private sanitizeUserFacingReply(raw: string): string {
+    return raw
+      .replace(/^(?:\[turn_\d+\]\s*)+/i, '')
+      .replace(/\s*[\(（]?(?:任务编号|任务号|编号|ID)[：:\s]*task_[a-z0-9_-]+[\)）]?/gi, '')
+      .replace(/\s*[\(（]?(?:构件\s*ID|ID)[：:\s]*art_[a-z0-9_-]+[\)）]?/gi, '')
+      .trim();
+  }
+
+  abortBossStream(): boolean {
+    if (this.activeBossAbort) {
+      this.activeBossAbort.abort();
+      this.activeBossAbort = null;
+      return true;
+    }
+    return false;
+  }
+
+  async handleUserMessage(
+    message: string,
+    opts?: { source?: 'web' | 'remote' | 'idea'; skipWait?: boolean; thinkingLevel?: ThinkingLevel }
+  ): Promise<{ reply: string; turn: SessionTurn; spawnedTaskIds: string[] }> {
+    let result!: { reply: string; turn: SessionTurn; spawnedTaskIds: string[] };
+
+    const run = async () => {
+      const source = opts?.source || 'web';
+      const runId = shortId('run');
+      const userTurn = await this.ctx.sessions.appendTurn('boss', {
+        role: 'user',
+        content: message,
+        source,
+      });
+      this.emit('boss:turn', { ...userTurn, runId });
+
+      const abort = new AbortController();
+      this.activeBossAbort = abort;
+
+      const spawnedTaskIds: string[] = [];
+      const statusPills: string[] = [];
+      let recalledMemories: string[] = [];
+
+      let finalReply = '';
+      let finalReasoning = '';
+
+      const appCfg = this.ctx.llm.getConfig();
+      const permissionMode = appCfg.permissionMode || 'balanced';
+
+      try {
+        const built = await this.ctx.sssm.buildBossContext(
+          this.getStatusBoardMarkdown(),
+          buildBossPersonaPrompt(permissionMode, {
+            userName: appCfg.userName,
+            assistantName: appCfg.assistantName,
+            personaStyle: appCfg.personaStyle,
+          }),
+          message
+        );
+        recalledMemories = built.recalledMemories || [];
+        const workingMessages: ChatMessage[] = [...built.messages];
+        const bossTools = this.getBossTools(permissionMode);
+
+        for (let iter = 0; iter < 5; iter++) {
+          if (abort.signal.aborted) break;
+          if (iter > 0) {
+            // Wipe any intermediate pre-tool narration before streaming the clean final reply!
+            this.emit('boss:stream_reset', { runId });
+          }
+
+          const res = await this.ctx.llm.streamChat({
+            role: 'boss',
+            messages: workingMessages,
+            tools: bossTools,
+            thinkingLevel: opts?.thinkingLevel,
+            signal: abort.signal,
+            onToken: (delta) => {
+              this.emit('boss:token', { delta, runId });
+            },
+            onReasoning: (delta) => {
+              this.emit('boss:reasoning', { delta, runId });
+            },
+          });
+
+          if (res.reasoning) finalReasoning += (finalReasoning ? '\n' : '') + res.reasoning;
+
+          if (!res.toolCalls || res.toolCalls.length === 0) {
+            finalReply = res.content.trim();
+            break;
+          }
+
+          // This iteration called tools -> immediately clear any pre-tool self-talk from live bubble!
+          this.emit('boss:stream_reset', { runId });
+
+          workingMessages.push({
+            role: 'assistant',
+            content: res.content || '',
+            tool_calls: res.toolCalls,
+          });
+
+          for (const tc of res.toolCalls) {
+            let args: Record<string, unknown> = {};
+            try {
+              args = JSON.parse(tc.arguments || '{}') as Record<string, unknown>;
+            } catch {
+              args = {};
+            }
+
+            let output = '';
+            if (tc.name === 'spawn_task') {
+              const label = `安排后台处理：${String(args.title || '任务')}`;
+              statusPills.push(label);
+              this.emit('boss:pill', { label, runId });
+              const task = this.spawnTask({
+                title: String(args.title || '后台任务'),
+                goal: String(args.goal || message),
+                maxSteps: Math.min(8, Math.max(4, Number(args.maxSteps || 7))),
+                source,
+              });
+              spawnedTaskIds.push(task.id);
+              output = JSON.stringify({
+                ok: true,
+                title: task.title,
+                status: '已开始在后台处理',
+              });
+            } else if (tc.name === 'get_task_detail') {
+              statusPills.push('查看任务进展');
+              const t = this.findTaskByIdOrTitle(String(args.taskId || ''));
+              output = t
+                ? JSON.stringify(
+                    {
+                      title: t.title,
+                      status: t.status,
+                      currentAction: t.currentAction,
+                      summary: t.summary?.slice(0, 1200),
+                      artifacts: t.artifacts.map((a) => a.title),
+                    },
+                    null,
+                    2
+                  )
+                : '当前没有找到对应任务。';
+            } else if (tc.name === 'control_task') {
+              const target = this.findTaskByIdOrTitle(String(args.taskId || ''));
+              const ok = target ? this.cancelTask(target.id) : false;
+              output = ok ? '已停止该后台任务' : '未找到运行中的对应任务';
+            } else {
+              const pillName = tc.name.startsWith('memory_')
+                ? '翻阅过往细节'
+                : tc.name === 'web_search' || tc.name === 'arxiv_search'
+                  ? '联网速查'
+                  : `处理中 (${tc.name})`;
+              statusPills.push(pillName);
+              this.emit('boss:pill', { label: pillName, runId });
+              output = await this.ctx.tools.executeTool(
+                tc.name,
+                args,
+                { actor: 'boss', sessionId: 'boss' },
+                { signal: abort.signal }
+              );
+            }
+
+            workingMessages.push({
+              role: 'tool',
+              tool_call_id: tc.id,
+              name: tc.name,
+              content: output,
+            });
+          }
+        }
+
+        // If Boss used all tool iterations without emitting a final text answer, force one clean tool-less synthesis!
+        if (!finalReply && !abort.signal.aborted) {
+          const closing = await this.ctx.llm.streamChat({
+            role: 'boss',
+            messages: [
+              ...workingMessages,
+              {
+                role: 'user',
+                content: '请基于上面已经查到的内容，直接用清晰自然的人话回答用户刚才的问题（不要再调用任何工具）。',
+              },
+            ],
+            tools: [],
+            thinkingLevel: opts?.thinkingLevel,
+            signal: abort.signal,
+            onToken: (delta) => {
+              this.emit('boss:token', { delta, runId });
+            },
+            onReasoning: (delta) => {
+              this.emit('boss:reasoning', { delta, runId });
+            },
+          });
+          if (closing.reasoning) finalReasoning += (finalReasoning ? '\n' : '') + closing.reasoning;
+          finalReply = closing.content.trim();
+        }
+      } catch (err) {
+        if (abort.signal.aborted) {
+          finalReply = finalReply || '（已按你的要求暂停）';
+        } else {
+          const msg = err instanceof Error ? err.message : String(err);
+          finalReply = `抱歉，刚才模型接口那边卡了一下（${msg.replace(/<[^>]+>/g, ' ').slice(0, 120)}），你稍后再发一次或者让我重新试一下就行。`;
+        }
+      } finally {
+        if (this.activeBossAbort === abort) {
+          this.activeBossAbort = null;
+        }
+      }
+
+      finalReply = this.sanitizeUserFacingReply(finalReply) || '好的，已经安排上了。';
+
+      const assistantTurn = await this.ctx.sessions.appendTurn('boss', {
+        role: 'assistant',
+        content: finalReply,
+        reasoning: finalReasoning || undefined,
+        statusPills: Array.from(new Set(statusPills)),
+        recalledMemories: recalledMemories.length > 0 ? recalledMemories : undefined,
+        source,
+      });
+
+      this.emit('boss:done', { ...assistantTurn, runId });
+      this.ctx.memory.scheduleShadowLibrarian(500);
+
+      result = { reply: finalReply, turn: assistantTurn, spawnedTaskIds };
+    };
+
+    this.bossChatLock = this.bossChatLock.then(run, run);
+    await this.bossChatLock;
+
+    // If any background task finished while Boss was busy, flush them cleanly after user turn settles
+    if (this.pendingEvents.length > 0) {
+      this.scheduleCallbackFlush(600);
+    }
+
+    return result;
+  }
+
+  /**
+   * Queue a background task event into the serialized Boss mailbox (never interrupts live streaming!).
+   */
+  private enqueueTaskEvent(ev: PendingTaskEvent): void {
+    if (this.disposed) return;
+    // Coalesce older events of the same task if a newer terminal status arrives
+    this.pendingEvents = this.pendingEvents.filter(
+      (e) => !(e.taskId === ev.taskId && ev.kind !== 'approval_required')
+    );
+    this.pendingEvents.push(ev);
+    const delay = ev.kind === 'approval_required' ? 250 : 1200;
+    this.scheduleCallbackFlush(delay);
+  }
+
+  private scheduleCallbackFlush(delayMs: number): void {
+    if (this.disposed) return;
+    if (this.eventFlushTimer) clearTimeout(this.eventFlushTimer);
+    this.eventFlushTimer = setTimeout(() => {
+      this.eventFlushTimer = null;
+      this.bossChatLock = this.bossChatLock.then(
+        () => this.flushPendingEventsInLock(),
+        () => this.flushPendingEventsInLock()
+      );
+    }, delayMs);
+    this.eventFlushTimer.unref();
+  }
+
+  /**
+   * Living-Voice Boss Callback Turn (serialized inside bossChatLock, tools=[] so it never spawns recursive tasks!).
+   */
+  private async flushPendingEventsInLock(): Promise<void> {
+    if (this.disposed || this.pendingEvents.length === 0) return;
+    const batch = this.pendingEvents.splice(0, this.pendingEvents.length);
+
+    const eventBrief = batch
+      .map((ev) => {
+        if (ev.kind === 'approval_required') {
+          return `- 【需要主人拍板】任务「${ev.title}」准备执行敏感操作：${ev.approvalSummary}（右侧审批卡片已弹出，等主人点同意或驳回）`;
+        }
+        if (ev.kind === 'completed') {
+          const arts = ev.artifactTitles.length > 0 ? `\n  已存好可点开预览/下载的成品：${ev.artifactTitles.map((t) => `《${t}》`).join('、')}` : '';
+          return `- 【已办妥】任务「${ev.title}」完成了。核心结果：\n${ev.summary.slice(0, 1800)}${arts}`;
+        }
+        return `- 【遇到卡点未完整达标】任务「${ev.title}」，卡点：${ev.reason || '未完成'}。当前掌握线索：\n${ev.summary.slice(0, 900)}`;
+      })
+      .join('\n\n');
+
+    let spokenReply = '';
+    try {
+      const built = await this.ctx.sssm.buildBossContext(
+        this.getStatusBoardMarkdown(),
+        buildBossPersonaPrompt(),
+        batch.map((b) => b.title).join(' ')
+      );
+      const callbackMessages: ChatMessage[] = [
+        ...built.messages,
+        {
+          role: 'user',
+          content: `[内部同步——请不要复述方括号里的提示]\n后台刚传回以下进展，请你以 TimeHeron（时间鹤）自己的自然活人口吻直接向用户汇报（简短清晰、先讲重点结论；如果有成品文件，顺口提一句放右上角后台抽屉随时可点开看；如果要拍板，温和说明点开右侧抽屉同意就行；绝不出现任何任务编号、构件ID或内部术语）：\n\n${eventBrief}`,
+        },
+      ];
+
+      const res = await this.ctx.llm.streamChat({
+        role: 'boss',
+        messages: callbackMessages,
+        tools: [], // Explicitly disable tools during callback reporting to prevent recursive spawning!
+        maxTokens: 1600,
+      });
+      spokenReply = this.sanitizeUserFacingReply(res.content);
+    } catch {
+      spokenReply = '';
+    }
+
+    // Graceful human fallback if Boss LLM transiently failed during callback
+    if (!spokenReply) {
+      spokenReply = batch
+        .map((ev) => {
+          if (ev.kind === 'approval_required') {
+            return `「${ev.title}」这边准备执行「${ev.approvalSummary}」，需要你在右侧点一下确认才继续。`;
+          }
+          if (ev.kind === 'completed') {
+            const artText =
+              ev.artifactTitles.length > 0
+                ? `\n\n完整成品（${ev.artifactTitles.map((t) => `《${t}》`).join('、')}）已经放到右侧了，你随时点开看。`
+                : '';
+            return `「${ev.title}」办妥了：\n\n${ev.summary.slice(0, 1200)}${artText}`;
+          }
+          return `「${ev.title}」这边遇到点卡点（${ev.reason || '未能完整收口'}），目前掌握的情况是：\n${ev.summary.slice(0, 700)}`;
+        })
+        .join('\n\n');
+    }
+
+    const turn = await this.ctx.sessions.appendTurn('boss', {
+      role: 'assistant',
+      content: spokenReply,
+      source: 'worker_callback',
+    });
+    this.emit('boss:turn', turn);
+    this.ctx.memory.scheduleShadowLibrarian(800);
+  }
+
+  spawnTask(input: {
+    title: string;
+    goal: string;
+    maxSteps?: number;
+    source?: 'web' | 'remote' | 'idea';
+  }): TaskRecord {
+    const task: TaskRecord = {
+      id: shortId('task'),
+      title: input.title,
+      goal: input.goal,
+      status: 'running',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      currentStep: 0,
+      maxSteps: Math.min(12, Math.max(4, input.maxSteps ?? 8)),
+      currentAction: '正在启动隔离执行引擎…',
+      activeContextTokens: 0,
+      peakContextTokens: 0,
+      compactionCount: 0,
+      tokensSavedEstimate: 0,
+      totalPromptTokens: 0,
+      totalCompletionTokens: 0,
+      handoverHistory: [],
+      artifacts: [],
+      source: input.source || 'web',
+    };
+
+    this.tasks.push(task);
+    this.saveTasks();
+    this.emit('task:created', task);
+
+    const ac = new AbortController();
+    this.taskAborts.set(task.id, ac);
+
+    void this.executeWorkerBackground(task, ac.signal);
+    return task;
+  }
+
+  private async executeWorkerBackground(task: TaskRecord, signal: AbortSignal): Promise<void> {
+    const update = (patch: Partial<TaskRecord>) => {
+      if (this.disposed) return;
+      Object.assign(task, patch, { updatedAt: new Date().toISOString() });
+      task.artifacts = this.ctx.tools.listArtifacts(task.id);
+      this.saveTasks();
+      this.emit('task:updated', task);
+    };
+
+    try {
+      const outcome = await this.ctx.sssm.runWorkerTask(task, {
+        signal,
+        onUpdate: update,
+        onApprovalRequested: (req) => {
+          this.enqueueTaskEvent({
+            id: shortId('evt'),
+            taskId: task.id,
+            title: task.title,
+            kind: 'approval_required',
+            summary: '',
+            artifactTitles: [],
+            approvalSummary: req.actionSummary,
+            createdAt: new Date().toISOString(),
+          });
+        },
+      });
+
+      const finalArtifacts = this.ctx.tools.listArtifacts(task.id);
+
+      if (outcome.verified) {
+        update({
+          status: 'completed',
+          completedAt: new Date().toISOString(),
+          summary: outcome.summary,
+          latestHandover: outcome.handover,
+          artifacts: finalArtifacts,
+          currentAction: '已通过验收并交付',
+        });
+
+        this.ctx.memory.recordTaskOutcomeToMemory(
+          task.id,
+          task.title,
+          outcome.summary,
+          finalArtifacts.map((a) => a.relativePath)
+        );
+
+        this.enqueueTaskEvent({
+          id: shortId('evt'),
+          taskId: task.id,
+          title: task.title,
+          kind: 'completed',
+          summary: outcome.summary,
+          artifactTitles: finalArtifacts.map((a) => a.title),
+          createdAt: new Date().toISOString(),
+        });
+      } else {
+        update({
+          status: 'failed',
+          error: outcome.reason,
+          summary: outcome.summary,
+          latestHandover: outcome.handover,
+          artifacts: finalArtifacts,
+          currentAction: `⚠️ 未达标：${outcome.reason.slice(0, 60)}`,
+        });
+
+        this.enqueueTaskEvent({
+          id: shortId('evt'),
+          taskId: task.id,
+          title: task.title,
+          kind: 'failed',
+          summary: outcome.summary,
+          artifactTitles: finalArtifacts.map((a) => a.title),
+          reason: outcome.reason,
+          createdAt: new Date().toISOString(),
+        });
+      }
+
+      if (task.source === 'remote') {
+        void this.ctx.tools.sendRemoteNotification(
+          'all',
+          `[TimeHeron 助理${outcome.verified ? '完成' : '未完成'}通知] ${task.title}\n${outcome.summary.slice(0, 300)}`
+        );
+      }
+    } catch (err) {
+      if (this.disposed) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      const cancelled = signal.aborted;
+      update({
+        status: cancelled ? 'cancelled' : 'failed',
+        error: msg,
+        currentAction: cancelled ? '已取消' : `⚠️ 执行受阻：${msg.slice(0, 80)}`,
+      });
+      if (!cancelled) {
+        this.enqueueTaskEvent({
+          id: shortId('evt'),
+          taskId: task.id,
+          title: task.title,
+          kind: 'failed',
+          summary: msg,
+          artifactTitles: [],
+          reason: msg,
+          createdAt: new Date().toISOString(),
+        });
+      }
+    } finally {
+      this.taskAborts.delete(task.id);
+    }
+  }
+
+  cancelAllTasks(): void {
+    this.disposed = true;
+    if (this.eventFlushTimer) {
+      clearTimeout(this.eventFlushTimer);
+      this.eventFlushTimer = null;
+    }
+    this.pendingEvents = [];
+    this.abortBossStream();
+    for (const [taskId, ac] of this.taskAborts.entries()) {
+      this.ctx.sentinel.cancelPendingForTask(taskId, '服务停止，任务已取消');
+      ac.abort();
+    }
+    this.taskAborts.clear();
+  }
+
+  cancelTask(taskId: string): boolean {
+    const task = this.getTask(taskId);
+    if (!task) return false;
+    this.ctx.sentinel.cancelPendingForTask(taskId, '主人已手动取消所属任务');
+    const ac = this.taskAborts.get(taskId);
+    if (ac) {
+      ac.abort();
+      return true;
+    }
+    if (task.status === 'running' || task.status === 'waiting_approval') {
+      task.status = 'cancelled';
+      task.currentAction = '已取消';
+      task.updatedAt = new Date().toISOString();
+      this.saveTasks();
+      this.emit('task:updated', task);
+      return true;
+    }
+    return false;
+  }
+}

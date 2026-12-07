@@ -1,0 +1,39 @@
+{
+  "name": "timeheron",
+  "version": "1.0.0",
+  "description": "TimeHeron (时间鹤) — Local-first personal AI assistant with small working context, million-character progressive memory, adaptive large-document cognition, and multi-channel remote dispatch",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "setup": "npm install && npm --prefix web install",
+    "dev": "tsx watch src/server.ts",
+    "dev:web": "npm --prefix web run dev",
+    "build:backend": "tsc -p tsconfig.json",
+    "build:web": "npm --prefix web run build",
+    "build": "npm run build:backend && npm run build:web",
+    "start": "node dist/server.js",
+    "test:e2e": "tsx tests/e2e.test.ts"
+  },
+  "dependencies": {
+    "@deepseek-ai/cordis": "^4.1.0",
+    "@mariozechner/pi-coding-agent": "^0.73.1",
+    "cheerio": "^1.0.0",
+    "cors": "^2.8.5",
+    "express": "^5.1.0",
+    "multer": "^2.0.0",
+    "pdf-parse": "^1.1.1",
+    "playwright-core": "^1.50.0",
+    "zod": "^3.24.0"
+  },
+  "devDependencies": {
+    "@types/cors": "^2.8.17",
+    "@types/express": "^5.0.0",
+    "@types/multer": "^1.4.12",
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}

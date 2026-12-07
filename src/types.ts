@@ -1,0 +1,255 @@
+export type RoleKey = 'boss' | 'worker' | 'librarian';
+export type PermissionMode = 'strict' | 'balanced' | 'autonomous';
+export type ThinkingLevel = 'auto' | 'off' | 'low' | 'medium' | 'high';
+
+export type ProviderKind = 'openai' | 'anthropic' | 'gemini' | 'ollama';
+
+export interface ProviderConfig {
+  id: string;
+  name: string;
+  kind: ProviderKind;
+  baseUrl: string;
+  apiKey: string;
+  models: string[];
+  enabled: boolean;
+}
+
+export interface RoleRouteConfig {
+  providerId: string;
+  model: string;
+  temperature: number;
+  maxTokens: number;
+  thinkingLevel?: ThinkingLevel;
+}
+
+export type DocReadStrategy = 'auto' | 'economical' | 'full_first';
+
+export interface ContextBudgetConfig {
+  bossEoCCMaxTokens: number;
+  bossKeepRecentTurns: number;
+  workerMaxTokens: number;
+  hardCeilingTokens: number;
+  workerCompactEverySteps: number;
+  docReadStrategy?: DocReadStrategy;
+}
+
+export interface RemoteChannelConfig {
+  enabled: boolean;
+  inboundToken: string;
+  publicBaseUrl?: string;
+  webAccessPin?: string;
+  telegram: {
+    enabled: boolean;
+    botToken: string;
+    chatId: string;
+  };
+  feishu: {
+    enabled: boolean;
+    webhookUrl: string;
+    signSecret?: string;
+    verificationToken?: string;
+  };
+  qq: {
+    enabled: boolean;
+    onebotApiUrl: string;
+    accessToken: string;
+    targetType: 'private' | 'group';
+    targetId: string;
+    allowedUserIds: string[];
+  };
+  wechat: {
+    enabled: boolean;
+    mode: 'wecom' | 'gewechat' | 'webhook';
+    webhookUrl: string;
+    token: string;
+    allowedSenders: string[];
+  };
+  openclaw: {
+    enabled: boolean;
+    webhookUrl: string;
+    secret: string;
+  };
+}
+
+export interface ProactiveConfig {
+  enabled: boolean;
+  intervalMinutes: number;
+  watchedTopics: string[];
+  authorizedFolders: string[];
+}
+
+export interface AppConfig {
+  version: number;
+  userName: string;
+  assistantName: string;
+  personaStyle?: string;
+  permissionMode?: PermissionMode;
+  providers: ProviderConfig[];
+  roles: Record<RoleKey, RoleRouteConfig>;
+  budgets: ContextBudgetConfig;
+  proactive: ProactiveConfig;
+  remote: RemoteChannelConfig;
+}
+
+export interface ToolCallRecord {
+  id: string;
+  name: string;
+  arguments: string;
+}
+
+export interface ChatMessage {
+  role: 'system' | 'user' | 'assistant' | 'tool';
+  content: string;
+  name?: string;
+  tool_call_id?: string;
+  tool_calls?: ToolCallRecord[];
+}
+
+export interface SessionTurn {
+  turnId: string;
+  seq: number;
+  timestamp: string;
+  sessionId: string;
+  role: 'user' | 'assistant' | 'tool' | 'system_notice';
+  content: string;
+  reasoning?: string;
+  toolCalls?: ToolCallRecord[];
+  toolCallId?: string;
+  toolName?: string;
+  statusPills?: string[];
+  recalledMemories?: string[];
+  artifacts?: string[];
+  source?: 'web' | 'remote' | 'idea' | 'worker_callback';
+  tokensEstimate: number;
+}
+
+export type VolumeName = 'people' | 'projects' | 'preferences' | 'assets' | 'episodes';
+
+export interface FrasEntry {
+  id: string;
+  volume: VolumeName;
+  f: string;
+  r: string;
+  a: string;
+  s: string;
+  ref: string;
+  replacedBy?: string;
+  updatedAt: string;
+}
+
+export interface HandoverBrief {
+  version: number;
+  timestamp: string;
+  stepAt: number;
+  goalAndConstraints: string;
+  verifiedFacts: string;
+  progressAndSubtasks: string;
+  changedFilesAndArtifacts: string;
+  verificationResults: string;
+  failedApproaches: string;
+  nextAction: string;
+  rawMarkdown: string;
+}
+
+export type TaskStatus = 'queued' | 'running' | 'waiting_approval' | 'paused' | 'completed' | 'failed' | 'cancelled';
+
+export interface TaskRecord {
+  id: string;
+  title: string;
+  goal: string;
+  status: TaskStatus;
+  createdAt: string;
+  updatedAt: string;
+  completedAt?: string;
+  currentStep: number;
+  maxSteps: number;
+  currentAction: string;
+  activeContextTokens: number;
+  peakContextTokens: number;
+  compactionCount: number;
+  tokensSavedEstimate: number;
+  totalPromptTokens: number;
+  totalCompletionTokens: number;
+  latestHandover?: HandoverBrief;
+  handoverHistory: string[];
+  artifacts: ArtifactRecord[];
+  summary?: string;
+  error?: string;
+  source?: 'web' | 'remote' | 'idea';
+}
+
+export interface ArtifactRecord {
+  id: string;
+  taskId?: string;
+  title: string;
+  kind: 'markdown' | 'csv' | 'html' | 'json' | 'image' | 'text';
+  filePath: string;
+  relativePath: string;
+  createdAt: string;
+  previewText?: string;
+}
+
+export type SafetyTier = 'green' | 'yellow' | 'red';
+
+export interface ApprovalRequest {
+  id: string;
+  taskId?: string;
+  taskTitle?: string;
+  toolName: string;
+  tier: SafetyTier;
+  actionSummary: string;
+  args: Record<string, unknown>;
+  status: 'pending' | 'approved' | 'rejected';
+  createdAt: string;
+  resolvedAt?: string;
+  note?: string;
+}
+
+export interface IdeaCard {
+  id: string;
+  title: string;
+  description: string;
+  suggestedGoal: string;
+  reason: string;
+  status: 'active' | 'accepted' | 'dismissed';
+  createdAt: string;
+  taskId?: string;
+}
+
+export interface UsageMetrics {
+  totalRequests: number;
+  totalPromptTokens: number;
+  totalCompletionTokens: number;
+  totalCachedTokens: number;
+  totalCompactions: number;
+  estimatedTokensSaved: number;
+  estimatedCostUsd: number;
+  byRole: Record<RoleKey, {
+    requests: number;
+    promptTokens: number;
+    completionTokens: number;
+    cachedTokens: number;
+  }>;
+  daily: Record<string, {
+    promptTokens: number;
+    completionTokens: number;
+    cachedTokens: number;
+    tokensSaved: number;
+  }>;
+}
+
+export interface ToolDefinition {
+  type: 'function';
+  function: {
+    name: string;
+    description: string;
+    parameters: Record<string, unknown>;
+  };
+}
+
+export interface ToolContext {
+  actor: 'boss' | 'worker';
+  sessionId: string;
+  taskId?: string;
+  step?: number;
+}
