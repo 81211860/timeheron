@@ -163,7 +163,7 @@ const DEFAULT_CONFIG: AppConfig = {
     inboundToken: '',
     publicBaseUrl: '',
     webAccessPin: '',
-    telegram: { enabled: false, botToken: '', chatId: '' },
+    telegram: { enabled: false, transport: 'polling', botToken: '', chatId: '' },
     feishu: {
       enabled: false,
       mode: 'app',
@@ -179,6 +179,7 @@ const DEFAULT_CONFIG: AppConfig = {
     qq: {
       enabled: false,
       mode: 'official',
+      transport: 'websocket',
       appId: '',
       clientSecret: '',
       sandbox: false,
@@ -191,7 +192,12 @@ const DEFAULT_CONFIG: AppConfig = {
     },
     wechat: {
       enabled: false,
-      mode: 'wecom_app',
+      mode: 'clawbot',
+      clawbotBaseUrl: 'https://ilinkai.weixin.qq.com',
+      clawbotToken: '',
+      clawbotBotId: '',
+      clawbotUserId: '',
+      clawbotLastContextToken: '',
       corpId: '',
       corpSecret: '',
       agentId: '',

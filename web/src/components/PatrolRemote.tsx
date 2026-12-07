@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Bell,
   Smartphone,
@@ -12,8 +12,28 @@ import {
   Globe,
   Lock,
   MessageCircle,
+  QrCode,
+  Unlink,
 } from 'lucide-react';
 import type { AppConfig, IdeaCard } from '../types';
+
+interface BridgeStatus {
+  wechatClawbot: {
+    connected: boolean;
+    running: boolean;
+    botId: string;
+    userId: string;
+    lastError: string;
+    qrSession: null | {
+      status: string;
+      message: string;
+      qrcodeUrl: string;
+      qrcodeSvg: string;
+    };
+  };
+  qqWebsocket: { running: boolean; connected: boolean; lastError: string };
+  telegramPolling: { running: boolean; lastError: string };
+}
 
 export function PatrolRemote({
   config,
@@ -36,6 +56,27 @@ export function PatrolRemote({
   const [pushStatus, setPushStatus] = useState<Record<string, string>>({});
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
+  const [bridgeStatus, setBridgeStatus] = useState<BridgeStatus | null>(null);
+  const [qrLoading, setQrLoading] = useState(false);
+  const [qrError, setQrError] = useState('');
+  const [verifyCode, setVerifyCode] = useState('');
+
+  const fetchBridgeStatus = async () => {
+    try {
+      const r = await fetch('/api/remote/bridges/status');
+      const d = await r.json();
+      if (d.ok && d.status) setBridgeStatus(d.status);
+    } catch {
+      // ignore transient network errors
+    }
+  };
+
+  useEffect(() => {
+    void fetchBridgeStatus();
+    const iv = setInterval(() => void fetchBridgeStatus(), 2500);
+    return () => clearInterval(iv);
+  }, []);
+
   if (!config) return <div className="p-6 text-xs text-[var(--text-muted)]">加载配置中…</div>;
 
   const baseOrigin =
@@ -47,6 +88,37 @@ export function PatrolRemote({
       setCopiedKey(key);
       setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1500);
     });
+  };
+
+  const startWechatQr = async () => {
+    setQrLoading(true);
+    setQrError('');
+    try {
+      const r = await fetch('/api/remote/wechat/clawbot/qr-start', { method: 'POST' });
+      const d = await r.json();
+      if (!d.ok) setQrError(d.error || '获取微信二维码失败');
+      await fetchBridgeStatus();
+    } catch (e) {
+      setQrError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setQrLoading(false);
+    }
+  };
+
+  const submitWechatVerify = async () => {
+    if (!verifyCode.trim()) return;
+    await fetch('/api/remote/wechat/clawbot/verify-code', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: verifyCode.trim() }),
+    });
+    setVerifyCode('');
+    await fetchBridgeStatus();
+  };
+
+  const disconnectClawbot = async () => {
+    await fetch('/api/remote/wechat/clawbot/disconnect', { method: 'POST' });
+    await Promise.all([fetchBridgeStatus(), onRefreshAll()]);
   };
 
   const addTopic = async () => {
@@ -147,21 +219,25 @@ export function PatrolRemote({
     </button>
   );
 
+  const claw = bridgeStatus?.wechatClawbot;
+  const qqWs = bridgeStatus?.qqWebsocket;
+  const tgPoll = bridgeStatus?.telegramPolling;
+
   return (
     <div className="flex-1 overflow-y-auto px-6 py-7 muse-scroll">
       <div className="max-w-5xl mx-auto space-y-6">
         <div>
           <h1 className="font-editorial text-2xl font-bold text-[var(--text-main)]">远程派活与主动巡检</h1>
           <p className="text-xs text-[var(--text-muted)] mt-1">
-            严格遵循各平台官方开放文档：支持手机网页穿透直连，以及 QQ 官方机器人、企业微信自建应用、飞书自建应用、Telegram 双向接入
+            极简优先：个人微信 ClawBot 扫码即连、QQ 官方 WebSocket 免穿透直连、Telegram 长轮询免穿透；同时支持飞书自建应用与手机网页穿透
           </p>
         </div>
 
-        {/* Web Remote & Tunnel Access */}
+        {/* Official Multi-Channel Bot Bridges */}
         <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-5 space-y-4 shadow-[var(--shadow-card)]">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 font-semibold text-sm text-[var(--text-main)]">
-              <Globe className="w-4 h-4 text-[var(--accent)]" /> 手机网页远程控制（内网穿透 + 公网 PIN 锁屏）
+              <MessageCircle className="w-4 h-4 text-[var(--sage)]" /> 微信 / QQ / 飞书 / Telegram 官方双向机器人
             </div>
             <label className="inline-flex items-center gap-2 text-xs text-[var(--text-main)] cursor-pointer">
               <input
@@ -176,239 +252,9 @@ export function PatrolRemote({
             </label>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 text-xs">
-            <div className="space-y-1.5">
-              <label className="text-[var(--text-secondary)] font-medium block">
-                你的公网 HTTPS 穿透域名（QQ / 飞书 / 企微官方回调均需 HTTPS）
-              </label>
-              <input
-                value={config.remote.publicBaseUrl || ''}
-                onChange={(e) =>
-                  void onSaveConfig({ remote: { ...config.remote, publicBaseUrl: e.target.value } })
-                }
-                placeholder="例如：https://heron.yourdomain.com"
-                className="w-full h-9 px-3 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <label className="text-[var(--text-secondary)] font-medium inline-flex items-center gap-1">
-                <Lock className="w-3.5 h-3.5 text-[var(--sage)]" /> 远程网页访问口令 PIN（本机免输，外网打开自动锁屏）
-              </label>
-              <input
-                type="password"
-                value={config.remote.webAccessPin || ''}
-                onChange={(e) =>
-                  void onSaveConfig({ remote: { ...config.remote, webAccessPin: e.target.value } })
-                }
-                placeholder="留空则不设口令；建议外网穿透时设置 6 位以上口令"
-                className="w-full h-9 px-3 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
-              />
-            </div>
-          </div>
-
-          <div className="p-3.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-soft)] text-xs space-y-2">
-            <div className="font-medium text-[var(--text-main)]">一键内网穿透命令参考：</div>
-            <div className="flex flex-wrap gap-2 items-center">
-              <span className="text-[var(--text-muted)]">Cloudflare 免费 HTTPS 穿透：</span>
-              {renderCopyBadge('cf', 'cloudflared tunnel --url http://127.0.0.1:3800')}
-            </div>
-            <div className="flex flex-wrap gap-2 items-center">
-              <span className="text-[var(--text-muted)]">Tailscale 私有组网：</span>
-              {renderCopyBadge('ts', 'tailscale serve 3800')}
-            </div>
-            <div className="flex flex-wrap gap-2 items-center pt-1 border-t border-[var(--border-soft)]">
-              <span className="text-[var(--text-muted)]">通用远程鉴权 Token：</span>
-              {renderCopyBadge('token', config.remote.inboundToken)}
-            </div>
-          </div>
-        </div>
-
-        {/* Official Multi-Channel Bot Bridges */}
-        <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-5 space-y-4 shadow-[var(--shadow-card)]">
-          <div className="flex items-center gap-2 font-semibold text-sm text-[var(--text-main)]">
-            <MessageCircle className="w-4 h-4 text-[var(--sage)]" /> 官方机器人开放平台双向接入（QQ / 企业微信 / 飞书 / Telegram）
-          </div>
-
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
-            {/* 1. QQ Official Bot API v2 + Optional OneBot v11 */}
-            <div className="p-4 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <label className="inline-flex items-center gap-2 font-semibold text-[var(--text-main)] cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={config.remote.qq.enabled}
-                    onChange={(e) =>
-                      void onSaveConfig({
-                        remote: { ...config.remote, qq: { ...config.remote.qq, enabled: e.target.checked } },
-                      })
-                    }
-                    className="accent-[var(--accent)] w-3.5 h-3.5 cursor-pointer"
-                  />
-                  QQ 机器人
-                </label>
-                <div className="flex items-center gap-1.5">
-                  <select
-                    value={config.remote.qq.mode}
-                    onChange={(e) =>
-                      void onSaveConfig({
-                        remote: {
-                          ...config.remote,
-                          qq: { ...config.remote.qq, mode: e.target.value as 'official' | 'onebot' },
-                        },
-                      })
-                    }
-                    className="text-[11px] px-2 py-0.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-main)]"
-                  >
-                    <option value="official">QQ 开放平台官方 API v2</option>
-                    <option value="onebot">OneBot v11 (NapCat/Lagrange)</option>
-                  </select>
-                  <button
-                    type="button"
-                    onClick={() => void testPush('qq')}
-                    className="text-[11px] px-2 py-0.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-soft)] hover:border-[var(--accent)] text-[var(--text-secondary)] cursor-pointer"
-                  >
-                    测试推送
-                  </button>
-                </div>
-              </div>
-
-              {config.remote.qq.mode === 'official' ? (
-                <>
-                  <div className="grid grid-cols-2 gap-2">
-                    <input
-                      value={config.remote.qq.appId}
-                      onChange={(e) =>
-                        void onSaveConfig({
-                          remote: { ...config.remote, qq: { ...config.remote.qq, appId: e.target.value } },
-                        })
-                      }
-                      placeholder="AppID (bots.qq.com)"
-                      className="px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-main)]"
-                    />
-                    <input
-                      type="password"
-                      value={config.remote.qq.clientSecret}
-                      onChange={(e) =>
-                        void onSaveConfig({
-                          remote: { ...config.remote, qq: { ...config.remote.qq, clientSecret: e.target.value } },
-                        })
-                      }
-                      placeholder="ClientSecret（用于 Ed25519 验签）"
-                      className="px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-main)]"
-                    />
-                  </div>
-                  <div className="grid grid-cols-2 gap-2">
-                    <input
-                      value={config.remote.qq.defaultOpenid}
-                      onChange={(e) =>
-                        void onSaveConfig({
-                          remote: { ...config.remote, qq: { ...config.remote.qq, defaultOpenid: e.target.value } },
-                        })
-                      }
-                      placeholder="默认推送 OpenID（可选）"
-                      className="px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-main)]"
-                    />
-                    <input
-                      value={config.remote.qq.allowedUserIds.join(',')}
-                      onChange={(e) =>
-                        void onSaveConfig({
-                          remote: {
-                            ...config.remote,
-                            qq: {
-                              ...config.remote.qq,
-                              allowedUserIds: e.target.value.split(',').map((s) => s.trim()).filter(Boolean),
-                            },
-                          },
-                        })
-                      }
-                      placeholder="允许操控的 user_openid 白名单"
-                      className="px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-main)]"
-                    />
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
-                    <span>官方 Webhook（已内置 op:13 Ed25519 自动验证）：</span>
-                    {renderCopyBadge('qq_url', `${baseOrigin}/api/remote/qq/webhook`)}
-                  </div>
-                </>
-              ) : (
-                <>
-                  <div className="grid grid-cols-2 gap-2">
-                    <input
-                      value={config.remote.qq.onebotApiUrl}
-                      onChange={(e) =>
-                        void onSaveConfig({
-                          remote: { ...config.remote, qq: { ...config.remote.qq, onebotApiUrl: e.target.value } },
-                        })
-                      }
-                      placeholder="OneBot API（如 http://127.0.0.1:3000）"
-                      className="px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-main)]"
-                    />
-                    <input
-                      value={config.remote.qq.accessToken}
-                      onChange={(e) =>
-                        void onSaveConfig({
-                          remote: { ...config.remote, qq: { ...config.remote.qq, accessToken: e.target.value } },
-                        })
-                      }
-                      placeholder="Access Token（可选）"
-                      className="px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-main)]"
-                    />
-                  </div>
-                  <div className="grid grid-cols-3 gap-2">
-                    <select
-                      value={config.remote.qq.targetType}
-                      onChange={(e) =>
-                        void onSaveConfig({
-                          remote: {
-                            ...config.remote,
-                            qq: { ...config.remote.qq, targetType: e.target.value as 'private' | 'group' },
-                          },
-                        })
-                      }
-                      className="px-2 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-main)]"
-                    >
-                      <option value="private">私聊推送</option>
-                      <option value="group">群聊推送</option>
-                    </select>
-                    <input
-                      value={config.remote.qq.targetId}
-                      onChange={(e) =>
-                        void onSaveConfig({
-                          remote: { ...config.remote, qq: { ...config.remote.qq, targetId: e.target.value } },
-                        })
-                      }
-                      placeholder="目标 QQ 号 / 群号"
-                      className="px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-main)]"
-                    />
-                    <input
-                      value={config.remote.qq.allowedUserIds.join(',')}
-                      onChange={(e) =>
-                        void onSaveConfig({
-                          remote: {
-                            ...config.remote,
-                            qq: {
-                              ...config.remote.qq,
-                              allowedUserIds: e.target.value.split(',').map((s) => s.trim()).filter(Boolean),
-                            },
-                          },
-                        })
-                      }
-                      placeholder="QQ 白名单"
-                      className="px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-main)]"
-                    />
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
-                    <span>OneBot HTTP 上报地址：</span>
-                    {renderCopyBadge('qq_url', `${baseOrigin}/api/remote/qq/webhook`)}
-                  </div>
-                </>
-              )}
-              {pushStatus.qq && <div className="text-[11px] text-[var(--accent)]">{pushStatus.qq}</div>}
-            </div>
-
-            {/* 2. WeCom Official Self-Built App + Group Webhook + Bridge */}
-            <div className="p-4 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] space-y-2.5">
+            {/* 1. Personal WeChat ClawBot (Default — 1-Click QR Scan, Zero Tunnel!) */}
+            <div className="p-4 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <label className="inline-flex items-center gap-2 font-semibold text-[var(--text-main)] cursor-pointer">
                   <input
@@ -421,7 +267,7 @@ export function PatrolRemote({
                     }
                     className="accent-[var(--accent)] w-3.5 h-3.5 cursor-pointer"
                   />
-                  微信 / 企业微信
+                  微信接入
                 </label>
                 <div className="flex items-center gap-1.5">
                   <select
@@ -432,16 +278,17 @@ export function PatrolRemote({
                           ...config.remote,
                           wechat: {
                             ...config.remote.wechat,
-                            mode: e.target.value as 'wecom_app' | 'wecom_webhook' | 'bridge',
+                            mode: e.target.value as 'clawbot' | 'wecom_app' | 'wecom_webhook' | 'bridge',
                           },
                         },
                       })
                     }
                     className="text-[11px] px-2 py-0.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-main)]"
                   >
-                    <option value="wecom_app">企业微信官方自建应用（双向）</option>
+                    <option value="clawbot">个人微信 ClawBot（扫码直连 · 免穿透）</option>
+                    <option value="wecom_app">企业微信官方自建应用</option>
                     <option value="wecom_webhook">企业微信群机器人（仅推送）</option>
-                    <option value="bridge">个人微信桥接 (Gewechat/Wechaty)</option>
+                    <option value="bridge">第三方微信桥接</option>
                   </select>
                   <button
                     type="button"
@@ -453,7 +300,80 @@ export function PatrolRemote({
                 </div>
               </div>
 
-              {config.remote.wechat.mode === 'wecom_app' ? (
+              {config.remote.wechat.mode === 'clawbot' ? (
+                <div className="space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-soft)]">
+                    <div className="space-y-0.5">
+                      <div className="flex items-center gap-1.5 font-medium text-[var(--text-main)]">
+                        <span
+                          className={`w-2 h-2 rounded-full ${
+                            claw?.running ? 'bg-[var(--sage)] animate-pulse' : claw?.connected ? 'bg-amber-500' : 'bg-[var(--text-muted)]/40'
+                          }`}
+                        />
+                        {claw?.running
+                          ? '已扫码绑定 · 个人微信实时监听中'
+                          : claw?.connected
+                            ? '已保存微信凭证（勾选开启即可监听）'
+                            : '未绑定个人微信'}
+                      </div>
+                      <div className="text-[11px] text-[var(--text-muted)]">
+                        基于腾讯官方 iLink 协议，无需公网 IP / 内网穿透，手机微信扫码即用
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => void startWechatQr()}
+                        disabled={qrLoading}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-[var(--accent)] text-white text-xs font-medium hover:bg-[var(--accent-hover)] cursor-pointer disabled:opacity-50"
+                      >
+                        <QrCode className="w-3.5 h-3.5" />
+                        {qrLoading ? '获取中…' : claw?.connected ? '重新扫码' : '微信扫码登录'}
+                      </button>
+                      {claw?.connected && (
+                        <button
+                          type="button"
+                          onClick={() => void disconnectClawbot()}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-[var(--border-soft)] text-[var(--text-muted)] hover:text-red-500 cursor-pointer"
+                          title="解除微信绑定"
+                        >
+                          <Unlink className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {claw?.qrSession && claw.qrSession.status !== 'confirmed' && (
+                    <div className="p-3.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--accent)]/30 flex flex-col items-center gap-2.5 text-center">
+                      <div
+                        className="w-44 h-44 rounded-xl overflow-hidden bg-white p-2 border border-black/5"
+                        dangerouslySetInnerHTML={{ __html: claw.qrSession.qrcodeSvg }}
+                      />
+                      <div className="text-xs font-medium text-[var(--text-main)]">{claw.qrSession.message}</div>
+                      {claw.qrSession.status === 'need_verifycode' && (
+                        <div className="flex gap-2 w-full max-w-xs">
+                          <input
+                            value={verifyCode}
+                            onChange={(e) => setVerifyCode(e.target.value)}
+                            placeholder="输入微信安全验证码"
+                            className="flex-1 px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => void submitWechatVerify()}
+                            className="px-3 py-1.5 rounded-lg bg-[var(--accent)] text-white cursor-pointer"
+                          >
+                            提交
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {qrError && <div className="text-[11px] text-red-500">{qrError}</div>}
+                  {claw?.lastError && <div className="text-[11px] text-amber-600 dark:text-amber-400">{claw.lastError}</div>}
+                </div>
+              ) : config.remote.wechat.mode === 'wecom_app' ? (
                 <>
                   <div className="grid grid-cols-3 gap-2">
                     <input
@@ -531,7 +451,7 @@ export function PatrolRemote({
                     />
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
-                    <span>官方回调 URL（内置 WXBizMsgCrypt XML+AES）：</span>
+                    <span>官方回调 URL（WXBizMsgCrypt XML+AES）：</span>
                     {renderCopyBadge('wx_url', `${baseOrigin}/api/remote/wechat/webhook`)}
                   </div>
                 </>
@@ -547,34 +467,6 @@ export function PatrolRemote({
                     placeholder="外发 Webhook URL"
                     className="w-full px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-main)]"
                   />
-                  <div className="grid grid-cols-2 gap-2">
-                    <input
-                      value={config.remote.wechat.token}
-                      onChange={(e) =>
-                        void onSaveConfig({
-                          remote: { ...config.remote, wechat: { ...config.remote.wechat, token: e.target.value } },
-                        })
-                      }
-                      placeholder="桥接 Token（可选）"
-                      className="px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-main)]"
-                    />
-                    <input
-                      value={config.remote.wechat.allowedSenders.join(',')}
-                      onChange={(e) =>
-                        void onSaveConfig({
-                          remote: {
-                            ...config.remote,
-                            wechat: {
-                              ...config.remote.wechat,
-                              allowedSenders: e.target.value.split(',').map((s) => s.trim()).filter(Boolean),
-                            },
-                          },
-                        })
-                      }
-                      placeholder="发送者白名单（逗号分隔）"
-                      className="px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-main)]"
-                    />
-                  </div>
                   <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
                     <span>桥接入站回调：</span>
                     {renderCopyBadge('wx_url', `${baseOrigin}/api/remote/wechat/webhook`)}
@@ -582,6 +474,163 @@ export function PatrolRemote({
                 </>
               )}
               {pushStatus.wechat && <div className="text-[11px] text-[var(--accent)]">{pushStatus.wechat}</div>}
+            </div>
+
+            {/* 2. QQ Official Bot (Default: Zero-Tunnel Official WebSocket Gateway!) */}
+            <div className="p-4 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <label className="inline-flex items-center gap-2 font-semibold text-[var(--text-main)] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={config.remote.qq.enabled}
+                    onChange={(e) =>
+                      void onSaveConfig({
+                        remote: { ...config.remote, qq: { ...config.remote.qq, enabled: e.target.checked } },
+                      })
+                    }
+                    className="accent-[var(--accent)] w-3.5 h-3.5 cursor-pointer"
+                  />
+                  QQ 官方机器人
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <select
+                    value={config.remote.qq.mode === 'onebot' ? 'onebot' : (config.remote.qq.transport ?? 'websocket')}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      if (v === 'onebot') {
+                        void onSaveConfig({ remote: { ...config.remote, qq: { ...config.remote.qq, mode: 'onebot' } } });
+                      } else {
+                        void onSaveConfig({
+                          remote: {
+                            ...config.remote,
+                            qq: { ...config.remote.qq, mode: 'official', transport: v as 'websocket' | 'webhook' },
+                          },
+                        });
+                      }
+                    }}
+                    className="text-[11px] px-2 py-0.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-main)]"
+                  >
+                    <option value="websocket">官方 WebSocket（免穿透 · 填 AppID 直连）</option>
+                    <option value="webhook">官方 Webhook（Ed25519 · 需公网 HTTPS）</option>
+                    <option value="onebot">OneBot v11 (NapCat/Lagrange)</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => void testPush('qq')}
+                    className="text-[11px] px-2 py-0.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-soft)] hover:border-[var(--accent)] text-[var(--text-secondary)] cursor-pointer"
+                  >
+                    测试推送
+                  </button>
+                </div>
+              </div>
+
+              {config.remote.qq.mode === 'official' ? (
+                <>
+                  <div className="grid grid-cols-2 gap-2">
+                    <input
+                      value={config.remote.qq.appId}
+                      onChange={(e) =>
+                        void onSaveConfig({
+                          remote: { ...config.remote, qq: { ...config.remote.qq, appId: e.target.value } },
+                        })
+                      }
+                      placeholder="AppID (bots.qq.com)"
+                      className="px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-main)]"
+                    />
+                    <input
+                      type="password"
+                      value={config.remote.qq.clientSecret}
+                      onChange={(e) =>
+                        void onSaveConfig({
+                          remote: { ...config.remote, qq: { ...config.remote.qq, clientSecret: e.target.value } },
+                        })
+                      }
+                      placeholder="ClientSecret"
+                      className="px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-main)]"
+                    />
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <input
+                      value={config.remote.qq.defaultOpenid}
+                      onChange={(e) =>
+                        void onSaveConfig({
+                          remote: { ...config.remote, qq: { ...config.remote.qq, defaultOpenid: e.target.value } },
+                        })
+                      }
+                      placeholder="默认推送 OpenID（可选）"
+                      className="px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-main)]"
+                    />
+                    <input
+                      value={config.remote.qq.allowedUserIds.join(',')}
+                      onChange={(e) =>
+                        void onSaveConfig({
+                          remote: {
+                            ...config.remote,
+                            qq: {
+                              ...config.remote.qq,
+                              allowedUserIds: e.target.value.split(',').map((s) => s.trim()).filter(Boolean),
+                            },
+                          },
+                        })
+                      }
+                      placeholder="允许操控的 user_openid 白名单"
+                      className="px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-main)]"
+                    />
+                  </div>
+                  {(config.remote.qq.transport ?? 'websocket') === 'websocket' ? (
+                    <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                      <span
+                        className={`w-2 h-2 rounded-full ${
+                          qqWs?.connected ? 'bg-[var(--sage)] animate-pulse' : qqWs?.running ? 'bg-amber-500' : 'bg-[var(--text-muted)]/40'
+                        }`}
+                      />
+                      <span>
+                        {qqWs?.connected
+                          ? 'QQ 官方 WebSocket 已在线（免公网穿透，直接私聊/@机器人即可）'
+                          : qqWs?.running
+                            ? '正在连接 QQ 官方 WebSocket 网关…'
+                            : '填好 AppID + ClientSecret 并勾选开启，无需公网 IP 自动直连'}
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                      <span>官方 Webhook（内置 op:13 Ed25519 验签）：</span>
+                      {renderCopyBadge('qq_url', `${baseOrigin}/api/remote/qq/webhook`)}
+                    </div>
+                  )}
+                  {qqWs?.lastError && <div className="text-[11px] text-amber-600 dark:text-amber-400">{qqWs.lastError}</div>}
+                </>
+              ) : (
+                <>
+                  <div className="grid grid-cols-2 gap-2">
+                    <input
+                      value={config.remote.qq.onebotApiUrl}
+                      onChange={(e) =>
+                        void onSaveConfig({
+                          remote: { ...config.remote, qq: { ...config.remote.qq, onebotApiUrl: e.target.value } },
+                        })
+                      }
+                      placeholder="OneBot API（如 http://127.0.0.1:3000）"
+                      className="px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-main)]"
+                    />
+                    <input
+                      value={config.remote.qq.targetId}
+                      onChange={(e) =>
+                        void onSaveConfig({
+                          remote: { ...config.remote, qq: { ...config.remote.qq, targetId: e.target.value } },
+                        })
+                      }
+                      placeholder="目标 QQ 号 / 群号"
+                      className="px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-main)]"
+                    />
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                    <span>OneBot 上报地址：</span>
+                    {renderCopyBadge('qq_url', `${baseOrigin}/api/remote/qq/webhook`)}
+                  </div>
+                </>
+              )}
+              {pushStatus.qq && <div className="text-[11px] text-[var(--accent)]">{pushStatus.qq}</div>}
             </div>
 
             {/* 3. Feishu Official Self-Built App + Custom Group Webhook */}
@@ -673,7 +722,7 @@ export function PatrolRemote({
                           remote: { ...config.remote, feishu: { ...config.remote.feishu, encryptKey: e.target.value } },
                         })
                       }
-                      placeholder="Encrypt Key（可选 AES 解密）"
+                      placeholder="Encrypt Key（可选）"
                       className="px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-main)]"
                     />
                     <input
@@ -686,12 +735,12 @@ export function PatrolRemote({
                           },
                         })
                       }
-                      placeholder="主动推送 open_id（可选）"
+                      placeholder="主动推送 open_id"
                       className="px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-main)]"
                     />
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
-                    <span>事件订阅地址（自动过 Challenge + Encrypt Key）：</span>
+                    <span>事件订阅地址（自动过 Challenge + AES）：</span>
                     {renderCopyBadge('fs_url', `${baseOrigin}/api/remote/feishu/events`)}
                   </div>
                 </>
@@ -723,7 +772,7 @@ export function PatrolRemote({
               {pushStatus.feishu && <div className="text-[11px] text-[var(--accent)]">{pushStatus.feishu}</div>}
             </div>
 
-            {/* 4. Telegram Official Bot API + OpenClaw / Shortcuts */}
+            {/* 4. Telegram Official Bot API (Default: Zero-Tunnel Long Polling!) */}
             <div className="p-4 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] space-y-2.5">
               <div className="flex items-center justify-between gap-2">
                 <label className="inline-flex items-center gap-2 font-semibold text-[var(--text-main)] cursor-pointer">
@@ -737,15 +786,32 @@ export function PatrolRemote({
                     }
                     className="accent-[var(--accent)] w-3.5 h-3.5 cursor-pointer"
                   />
-                  Telegram 官方机器人（双向）
+                  Telegram 官方机器人
                 </label>
-                <button
-                  type="button"
-                  onClick={() => void testPush('telegram')}
-                  className="text-[11px] px-2 py-0.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-soft)] hover:border-[var(--accent)] text-[var(--text-secondary)] cursor-pointer"
-                >
-                  测试推送
-                </button>
+                <div className="flex items-center gap-1.5">
+                  <select
+                    value={config.remote.telegram.transport ?? 'polling'}
+                    onChange={(e) =>
+                      void onSaveConfig({
+                        remote: {
+                          ...config.remote,
+                          telegram: { ...config.remote.telegram, transport: e.target.value as 'polling' | 'webhook' },
+                        },
+                      })
+                    }
+                    className="text-[11px] px-2 py-0.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-main)]"
+                  >
+                    <option value="polling">长轮询（免穿透 · 推荐）</option>
+                    <option value="webhook">Webhook（需 HTTPS）</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => void testPush('telegram')}
+                    className="text-[11px] px-2 py-0.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-soft)] hover:border-[var(--accent)] text-[var(--text-secondary)] cursor-pointer"
+                  >
+                    测试推送
+                  </button>
+                </div>
               </div>
               <div className="grid grid-cols-2 gap-2">
                 <input
@@ -770,10 +836,22 @@ export function PatrolRemote({
                   className="px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-main)]"
                 />
               </div>
-              <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
-                <span>setWebhook 地址：</span>
-                {renderCopyBadge('tg_url', `${baseOrigin}/api/remote/telegram/webhook?token=${config.remote.inboundToken}`)}
-              </div>
+              {(config.remote.telegram.transport ?? 'polling') === 'polling' ? (
+                <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                  <span
+                    className={`w-2 h-2 rounded-full ${
+                      tgPoll?.running ? 'bg-[var(--sage)] animate-pulse' : 'bg-[var(--text-muted)]/40'
+                    }`}
+                  />
+                  <span>{tgPoll?.running ? 'Telegram 长轮询已在线（免公网穿透）' : '填好 Bot Token 并勾选开启，自动长轮询收发'}</span>
+                </div>
+              ) : (
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                  <span>setWebhook 地址：</span>
+                  {renderCopyBadge('tg_url', `${baseOrigin}/api/remote/telegram/webhook?token=${config.remote.inboundToken}`)}
+                </div>
+              )}
+              {tgPoll?.lastError && <div className="text-[11px] text-amber-600 dark:text-amber-400">{tgPoll.lastError}</div>}
               {pushStatus.telegram && <div className="text-[11px] text-[var(--accent)]">{pushStatus.telegram}</div>}
 
               <div className="pt-2 border-t border-[var(--border-soft)] space-y-2">
@@ -790,16 +868,6 @@ export function PatrolRemote({
                   />
                   OpenClaw / iOS 快捷指令通用桥接
                 </label>
-                <input
-                  value={config.remote.openclaw.webhookUrl}
-                  onChange={(e) =>
-                    void onSaveConfig({
-                      remote: { ...config.remote, openclaw: { ...config.remote.openclaw, webhookUrl: e.target.value } },
-                    })
-                  }
-                  placeholder="OpenClaw / 自定义外发回调 URL（可选）"
-                  className="w-full px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-main)]"
-                />
                 <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
                   <span>通用入站：</span>
                   {renderCopyBadge('gen_url', `${baseOrigin}/api/remote/inbound`)}
@@ -846,6 +914,60 @@ export function PatrolRemote({
                 远程回执：{simReply}
               </div>
             )}
+          </div>
+        </div>
+
+        {/* Web Remote & Tunnel Access */}
+        <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-5 space-y-4 shadow-[var(--shadow-card)]">
+          <div className="flex items-center gap-2 font-semibold text-sm text-[var(--text-main)]">
+            <Globe className="w-4 h-4 text-[var(--accent)]" /> 手机网页远程控制（可选内网穿透 + 公网 PIN 锁屏）
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 text-xs">
+            <div className="space-y-1.5">
+              <label className="text-[var(--text-secondary)] font-medium block">
+                你的公网 HTTPS 穿透域名（仅使用网页远控或 Webhook 模式时需要）
+              </label>
+              <input
+                value={config.remote.publicBaseUrl || ''}
+                onChange={(e) =>
+                  void onSaveConfig({ remote: { ...config.remote, publicBaseUrl: e.target.value } })
+                }
+                placeholder="例如：https://heron.yourdomain.com"
+                className="w-full h-9 px-3 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-[var(--text-secondary)] font-medium inline-flex items-center gap-1">
+                <Lock className="w-3.5 h-3.5 text-[var(--sage)]" /> 远程网页访问口令 PIN（本机免输，外网打开自动锁屏）
+              </label>
+              <input
+                type="password"
+                value={config.remote.webAccessPin || ''}
+                onChange={(e) =>
+                  void onSaveConfig({ remote: { ...config.remote, webAccessPin: e.target.value } })
+                }
+                placeholder="留空则不设口令；建议外网穿透时设置 6 位以上口令"
+                className="w-full h-9 px-3 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
+              />
+            </div>
+          </div>
+
+          <div className="p-3.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-soft)] text-xs space-y-2">
+            <div className="font-medium text-[var(--text-main)]">一键内网穿透命令参考：</div>
+            <div className="flex flex-wrap gap-2 items-center">
+              <span className="text-[var(--text-muted)]">Cloudflare 免费 HTTPS 穿透：</span>
+              {renderCopyBadge('cf', 'cloudflared tunnel --url http://127.0.0.1:3800')}
+            </div>
+            <div className="flex flex-wrap gap-2 items-center">
+              <span className="text-[var(--text-muted)]">Tailscale 私有组网：</span>
+              {renderCopyBadge('ts', 'tailscale serve 3800')}
+            </div>
+            <div className="flex flex-wrap gap-2 items-center pt-1 border-t border-[var(--border-soft)]">
+              <span className="text-[var(--text-muted)]">通用远程鉴权 Token：</span>
+              {renderCopyBadge('token', config.remote.inboundToken)}
+            </div>
           </div>
         </div>
 

@@ -358,6 +358,7 @@ async function main() {
   app.put('/api/config', (req, res) => {
     ctx.llm.updateConfig(req.body || {});
     ctx.ideas.startScheduler();
+    ctx.bridges.syncBridges();
     res.json({ config: ctx.llm.getSanitizedConfig() });
   });
 
@@ -870,6 +871,34 @@ async function main() {
     const result = await ctx.tools.sendRemoteNotification(channel, text);
     res.json({ ok: true, result });
   });
+
+  // 7. Zero-Tunnel Live Bot Bridges (WeChat ClawBot Official iLink QR Login + QQ Official WS + Telegram Polling)
+  app.get('/api/remote/bridges/status', (_req, res) => {
+    res.json({ ok: true, status: ctx.bridges.getStatus() });
+  });
+
+  app.post('/api/remote/wechat/clawbot/qr-start', async (_req, res) => {
+    const out = await ctx.bridges.startWechatQrLogin();
+    res.json(out);
+  });
+
+  app.post('/api/remote/wechat/clawbot/verify-code', (req, res) => {
+    const code = String(req.body?.code || '').trim();
+    if (!code) {
+      res.status(400).json({ ok: false, error: '验证码不能为空' });
+      return;
+    }
+    const ok = ctx.bridges.submitWechatVerifyCode(code);
+    res.json({ ok });
+  });
+
+  app.post('/api/remote/wechat/clawbot/disconnect', (_req, res) => {
+    ctx.bridges.disconnectWechatClawbot();
+    res.json({ ok: true, config: ctx.llm.getSanitizedConfig() });
+  });
+
+  // Auto-start any configured zero-tunnel bot bridges (WeChat ClawBot / QQ WS / Telegram Polling)
+  ctx.bridges.syncBridges();
 
   // Serve built React frontend in production
   const webDist = path.join(ROOT_DIR, 'web', 'dist');

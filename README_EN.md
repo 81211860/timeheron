@@ -54,15 +54,14 @@ node benchmarks/haystack-1m.mjs
 
 ---
 
-## Remote Dispatch
+## Remote Dispatch (Zero-Tunnel First)
 
-Configure remote access inside the **Remote & Patrol** tab (strictly following official platform specs with zero external crypto dependencies):
-- **Public Tunnel Web Access**: Set a `webAccessPin` (bypassed on `127.0.0.1`, enforced automatically over Cloudflare Tunnel / Tailscale / frp).
-- **QQ Official Bot API v2** (`bots.qq.com`, Ed25519 `op: 13` validation + `X-Signature-Ed25519` + `getAppAccessToken` + `/v2/users|groups/.../messages`, plus optional OneBot v11): `POST /api/remote/qq/webhook`
-- **WeCom Official Self-Built App** (`qyapi.weixin.qq.com`, `WXBizMsgCrypt` `GET` URL verify + `POST` XML AES-256-CBC decrypt + `cgi-bin/message/send`, plus group webhook & bridge): `GET/POST /api/remote/wechat/webhook`
-- **Feishu / Lark Self-Built App** (`open.feishu.cn`, `Encrypt Key` AES-256-CBC decrypt + `url_verification` + `tenant_access_token` + `im/v1/messages/:id/reply`, plus HMAC-SHA256 group webhook): `POST /api/remote/feishu/events`
-- **Telegram Official Bot API**: `POST /api/remote/telegram/webhook`
-- **Generic / iOS Shortcuts / OpenClaw**: `POST /api/remote/inbound` (`x-timeheron-token`)
+Configure remote access inside the **Remote & Patrol** tab (strictly following official platform specs):
+- **Personal WeChat ClawBot (Zero-Tunnel QR Login)**: 1-click QR scan right inside the web UI via Tencent's official iLink Bot protocol (`ilinkai.weixin.qq.com`, matching `@tencent-weixin/openclaw-weixin` — `get_bot_qrcode` + `getupdates` long-polling + `sendmessage` with `context_token`). Also supports WeCom Official Self-Built App (`WXBizMsgCrypt` XML+AES).
+- **QQ Official Bot API v2 (Zero-Tunnel WebSocket + Webhook)**: Paste `AppID` & `ClientSecret` to connect directly via official `/gateway/bot` WebSocket (no public IP needed), or switch to official Ed25519 `op: 13` Webhook / OneBot v11.
+- **Telegram Official Bot API (Zero-Tunnel Long Polling)**: Paste BotFather token to start `getUpdates` long-polling immediately, or use `setWebhook`.
+- **Feishu / Lark Self-Built App**: Official `Encrypt Key` AES-256-CBC decryption + `url_verification` + `tenant_access_token` + `im/v1/messages/:id/reply` + HMAC-SHA256 group webhook.
+- **Mobile Web Remote + PIN Lock**: Expose `http://127.0.0.1:3800` via Cloudflare Tunnel / Tailscale / frp with automatic PIN lock screen over public tunnels.
 
 ## License
 

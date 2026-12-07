@@ -9,6 +9,7 @@ import { ToolboxService } from './plugins/toolbox.js';
 import { SssmLoopService } from './plugins/sssm-loop.js';
 import { BossOrchestratorService } from './plugins/boss-orchestrator.js';
 import { ProactiveIdeasService } from './plugins/proactive-ideas.js';
+import { BotBridgesService } from './plugins/bot-bridges.js';
 
 export interface MuseKernel {
   ctx: Context;
@@ -33,11 +34,12 @@ export async function bootMuseKernel(dataDir?: string): Promise<MuseKernel> {
   fibers.push(await ctx.plugin(SssmLoopService));
   fibers.push(await ctx.plugin(BossOrchestratorService, { dataDir: resolvedDataDir }));
   fibers.push(await ctx.plugin(ProactiveIdeasService, { dataDir: resolvedDataDir }));
+  fibers.push(await ctx.plugin(BotBridgesService, { dataDir: resolvedDataDir }));
 
   // Flush microtasks so dependent Cordis services finish mounting
   await new Promise((r) => setTimeout(r, 50));
 
-  const requiredServices = ['llm', 'docs', 'sessions', 'memory', 'sentinel', 'tools', 'sssm', 'orchestrator', 'ideas'] as const;
+  const requiredServices = ['llm', 'docs', 'sessions', 'memory', 'sentinel', 'tools', 'sssm', 'orchestrator', 'ideas', 'bridges'] as const;
   for (const svc of requiredServices) {
     if (!(ctx as any)[svc]) {
       throw new Error(`Cordis 服务挂载失败: ctx.${svc} 未就绪`);
@@ -48,6 +50,7 @@ export async function bootMuseKernel(dataDir?: string): Promise<MuseKernel> {
     ctx,
     dataDir: resolvedDataDir,
     stop: async () => {
+      ctx.bridges?.stopAll();
       ctx.orchestrator?.cancelAllTasks();
       await ctx.memory?.cancelPendingTimers();
       ctx.docs?.close();

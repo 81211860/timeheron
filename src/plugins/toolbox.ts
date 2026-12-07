@@ -1396,7 +1396,10 @@ export class ToolboxService extends Service {
 
     if ((channel === 'all' || channel === 'wechat') && cfg.wechat?.enabled) {
       try {
-        if (cfg.wechat.mode === 'wecom_app' && cfg.wechat.corpId && cfg.wechat.corpSecret && cfg.wechat.agentId) {
+        if (cfg.wechat.mode === 'clawbot') {
+          const r = await (this.ctx as any).bridges?.sendWechatClawbotText(text);
+          out.wechat = r?.ok ? 'sent' : r?.detail || 'clawbot_not_connected';
+        } else if (cfg.wechat.mode === 'wecom_app' && cfg.wechat.corpId && cfg.wechat.corpSecret && cfg.wechat.agentId) {
           const r = await sendWeComAppMessage({
             corpId: cfg.wechat.corpId,
             corpSecret: cfg.wechat.corpSecret,

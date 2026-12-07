@@ -40,6 +40,7 @@ export interface RemoteChannelConfig {
   webAccessPin?: string;
   telegram: {
     enabled: boolean;
+    transport?: 'polling' | 'webhook';
     botToken: string;
     chatId: string;
   };
@@ -58,6 +59,7 @@ export interface RemoteChannelConfig {
   qq: {
     enabled: boolean;
     mode: 'official' | 'onebot';
+    transport?: 'websocket' | 'webhook';
     appId: string;
     clientSecret: string;
     sandbox?: boolean;
@@ -70,7 +72,12 @@ export interface RemoteChannelConfig {
   };
   wechat: {
     enabled: boolean;
-    mode: 'wecom_app' | 'wecom_webhook' | 'bridge';
+    mode: 'clawbot' | 'wecom_app' | 'wecom_webhook' | 'bridge';
+    clawbotBaseUrl?: string;
+    clawbotToken?: string;
+    clawbotBotId?: string;
+    clawbotUserId?: string;
+    clawbotLastContextToken?: string;
     corpId: string;
     corpSecret: string;
     agentId: string;

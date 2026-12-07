@@ -48,7 +48,7 @@ export interface AppConfig {
     inboundToken: string;
     publicBaseUrl?: string;
     webAccessPin?: string;
-    telegram: { enabled: boolean; botToken: string; chatId: string };
+    telegram: { enabled: boolean; transport?: 'polling' | 'webhook'; botToken: string; chatId: string };
     feishu: {
       enabled: boolean;
       mode: 'app' | 'webhook';
@@ -64,6 +64,7 @@ export interface AppConfig {
     qq: {
       enabled: boolean;
       mode: 'official' | 'onebot';
+      transport?: 'websocket' | 'webhook';
       appId: string;
       clientSecret: string;
       sandbox?: boolean;
@@ -76,7 +77,12 @@ export interface AppConfig {
     };
     wechat: {
       enabled: boolean;
-      mode: 'wecom_app' | 'wecom_webhook' | 'bridge';
+      mode: 'clawbot' | 'wecom_app' | 'wecom_webhook' | 'bridge';
+      clawbotBaseUrl?: string;
+      clawbotToken?: string;
+      clawbotBotId?: string;
+      clawbotUserId?: string;
+      clawbotLastContextToken?: string;
       corpId: string;
       corpSecret: string;
       agentId: string;
