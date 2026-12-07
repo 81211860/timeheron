@@ -247,6 +247,14 @@ export function App() {
     await fetch(`/api/tasks/${id}/cancel`, { method: 'POST' });
   };
 
+  const handleSteerTask = async (id: string, instruction: string) => {
+    await fetch(`/api/tasks/${id}/steer`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ instruction }),
+    });
+  };
+
   const handleAcceptIdea = async (id: string) => {
     await fetch(`/api/ideas/${id}/accept`, { method: 'POST' });
   };
@@ -512,6 +520,7 @@ export function App() {
                   onApprove={handleApprove}
                   onReject={handleReject}
                   onCancelTask={handleCancelTask}
+                  onSteerTask={handleSteerTask}
                   onOpenArtifact={setModalArtifact}
                 />
               </>

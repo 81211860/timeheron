@@ -15,11 +15,15 @@ import {
   Trash2,
   Plug,
   BookOpen,
+  Puzzle,
+  Code2,
+  Sparkles,
 } from 'lucide-react';
 import type {
   AppConfig,
   DiscoveredExternalAgent,
   ExternalAgentConfig,
+  LocalPluginInfo,
   McpServerRuntimeStatus,
   PermissionMode,
   ProviderConfig,
@@ -119,9 +123,94 @@ export function SettingsCenter({
     }
   };
 
+  const [localPlugins, setLocalPlugins] = useState<LocalPluginInfo[]>([]);
+  const [pluginsDir, setPluginsDir] = useState('');
+  const [pluginBusy, setPluginBusy] = useState(false);
+  const [viewingSource, setViewingSource] = useState<{ id: string; code: string } | null>(null);
+
+  const loadLocalPlugins = async () => {
+    try {
+      const r = await fetch('/api/plugins');
+      const d = await r.json();
+      if (Array.isArray(d.plugins)) setLocalPlugins(d.plugins);
+      if (d.pluginsDir) setPluginsDir(d.pluginsDir);
+    } catch {
+      // ignore
+    }
+  };
+
+  const syncLocalPlugins = async () => {
+    setPluginBusy(true);
+    try {
+      const r = await fetch('/api/plugins/sync', { method: 'POST' });
+      const d = await r.json();
+      if (Array.isArray(d.plugins)) setLocalPlugins(d.plugins);
+    } finally {
+      setPluginBusy(false);
+    }
+  };
+
+  const installStarterPlugin = async () => {
+    setPluginBusy(true);
+    try {
+      const r = await fetch('/api/plugins/starter', { method: 'POST' });
+      const d = await r.json();
+      if (Array.isArray(d.plugins)) setLocalPlugins(d.plugins);
+    } finally {
+      setPluginBusy(false);
+    }
+  };
+
+  const toggleLocalPlugin = async (id: string, enabled: boolean) => {
+    setPluginBusy(true);
+    try {
+      const r = await fetch(`/api/plugins/${id}/toggle`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled }),
+      });
+      const d = await r.json();
+      if (Array.isArray(d.plugins)) setLocalPlugins(d.plugins);
+    } finally {
+      setPluginBusy(false);
+    }
+  };
+
+  const reloadLocalPlugin = async (id: string) => {
+    setPluginBusy(true);
+    try {
+      const r = await fetch(`/api/plugins/${id}/reload`, { method: 'POST' });
+      const d = await r.json();
+      if (Array.isArray(d.plugins)) setLocalPlugins(d.plugins);
+    } finally {
+      setPluginBusy(false);
+    }
+  };
+
+  const removeLocalPlugin = async (id: string) => {
+    setPluginBusy(true);
+    try {
+      const r = await fetch(`/api/plugins/${id}`, { method: 'DELETE' });
+      const d = await r.json();
+      if (Array.isArray(d.plugins)) setLocalPlugins(d.plugins);
+      if (viewingSource?.id === id) setViewingSource(null);
+    } finally {
+      setPluginBusy(false);
+    }
+  };
+
+  const viewPluginSource = async (id: string) => {
+    const r = await fetch(`/api/plugins/${id}/source`);
+    const d = await r.json();
+    if (d.ok && typeof d.code === 'string') {
+      setViewingSource({ id, code: d.code });
+    }
+  };
+
   useEffect(() => {
     void scanExternalAgents();
     void loadMcpAndSkills();
+    void loadLocalPlugins();
   }, []);
 
   if (!config) return <div className="p-6 text-xs text-[var(--text-muted)]">加载设置中…</div>;
@@ -849,6 +938,139 @@ export function SettingsCenter({
               将任意兼容的 <code>SKILL.md</code> 技能文件夹放入本地 <code>data/skills/</code> 或 <code>skills/</code> 目录即可自动发现，采用按需渐进加载，不占基础上下文。
             </div>
           </div>
+        </div>
+
+        {/* Cordis Hot-Plug Local Plugin Manager & Creator Mode */}
+        <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-5 space-y-4 shadow-[var(--shadow-card)]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-sm font-semibold text-[var(--text-main)] flex items-center gap-2">
+                <Puzzle className="w-4 h-4 text-[var(--accent)]" /> 本地热插拔插件（Cordis · 轻量 Creator Mode）
+              </div>
+              <p className="text-xs text-[var(--text-muted)] mt-0.5">
+                基于 DeepSeek Cordis 可逆插件内核：支持对话中让时间鹤自己写新工具/技能并免重启热挂载，停用或卸载零残留
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void installStarterPlugin()}
+                disabled={pluginBusy}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--accent-soft)] text-[var(--accent)] hover:opacity-90 text-xs font-medium cursor-pointer disabled:opacity-40"
+              >
+                <Sparkles className="w-3.5 h-3.5" /> 生成示例插件
+              </button>
+              <button
+                type="button"
+                onClick={() => void syncLocalPlugins()}
+                disabled={pluginBusy}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-subtle)] text-xs text-[var(--text-main)] cursor-pointer disabled:opacity-40"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${pluginBusy ? 'animate-spin' : ''}`} /> 扫描重载
+              </button>
+            </div>
+          </div>
+
+          {localPlugins.length === 0 ? (
+            <div className="p-4 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-soft)] text-xs text-[var(--text-muted)] leading-relaxed">
+              当前还没有安装本地插件。你可以点右上角「生成示例插件」体验免重启热插拔，或者直接在聊天框对时间鹤说：
+              <span className="text-[var(--text-main)] font-medium">「帮我写一个查汇率/算复利的插件并马上加载」</span>。
+              {pluginsDir && <div className="mt-1 font-mono text-[11px] opacity-80">插件目录：{pluginsDir}</div>}
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {localPlugins.map((pl) => (
+                <div
+                  key={pl.id}
+                  className="p-3.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-soft)] flex flex-wrap items-center justify-between gap-3 text-xs"
+                >
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="font-semibold text-[var(--text-main)]">{pl.name}</span>
+                      <span className="text-[10px] font-mono text-[var(--text-muted)]">v{pl.version}</span>
+                      <span
+                        className={`text-[10px] px-2 py-0.5 rounded-full font-medium ${
+                          pl.loaded
+                            ? 'bg-[var(--sage-soft)] text-[var(--sage)]'
+                            : pl.lastError
+                              ? 'bg-red-500/12 text-red-500'
+                              : 'bg-[var(--bg-subtle)] text-[var(--text-muted)]'
+                        }`}
+                      >
+                        {pl.loaded ? `已热挂载 · ${pl.toolNames.length} 个工具` : pl.lastError ? '加载出错' : '已停用'}
+                      </span>
+                    </div>
+                    <div className="text-[var(--text-secondary)]">{pl.description}</div>
+                    {pl.toolNames.length > 0 && (
+                      <div className="flex flex-wrap gap-1 pt-0.5">
+                        {pl.toolNames.map((tn) => (
+                          <span
+                            key={tn}
+                            className="px-1.5 py-0.5 rounded bg-[var(--bg-surface)] border border-[var(--border-soft)] font-mono text-[10px] text-[var(--text-muted)]"
+                          >
+                            {tn}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {pl.lastError && <div className="text-[11px] text-red-500 break-all">{pl.lastError}</div>}
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void viewPluginSource(pl.id)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-soft)] hover:bg-[var(--bg-subtle)] text-[11px] text-[var(--text-secondary)] cursor-pointer"
+                    >
+                      <Code2 className="w-3 h-3" /> 源码
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void reloadLocalPlugin(pl.id)}
+                      disabled={pluginBusy}
+                      className="px-2.5 py-1 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-soft)] hover:bg-[var(--bg-subtle)] text-[11px] text-[var(--text-secondary)] cursor-pointer"
+                    >
+                      热重载
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void toggleLocalPlugin(pl.id, !pl.enabled)}
+                      disabled={pluginBusy}
+                      className="px-2.5 py-1 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-soft)] hover:border-[var(--accent)] text-[11px] text-[var(--text-main)] cursor-pointer"
+                    >
+                      {pl.enabled ? '停用' : '启用'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void removeLocalPlugin(pl.id)}
+                      disabled={pluginBusy}
+                      className="p-1.5 text-[var(--text-muted)] hover:text-red-500 cursor-pointer"
+                      title="卸载并删除插件文件"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {viewingSource && (
+            <div className="p-3.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-soft)] space-y-2">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-mono font-medium text-[var(--text-main)]">{viewingSource.id}.mjs</span>
+                <button
+                  type="button"
+                  onClick={() => setViewingSource(null)}
+                  className="text-[11px] text-[var(--text-muted)] hover:text-[var(--text-main)] cursor-pointer"
+                >
+                  收起源码
+                </button>
+              </div>
+              <pre className="text-[11px] font-mono text-[var(--text-secondary)] overflow-x-auto max-h-60 overflow-y-auto muse-scroll whitespace-pre-wrap">
+                {viewingSource.code}
+              </pre>
+            </div>
+          )}
         </div>
       </div>
     </div>

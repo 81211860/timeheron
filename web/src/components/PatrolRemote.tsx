@@ -14,8 +14,11 @@ import {
   MessageCircle,
   QrCode,
   Unlink,
+  AlarmClock,
+  Play,
+  Trash2,
 } from 'lucide-react';
-import type { AppConfig, IdeaCard } from '../types';
+import type { AppConfig, IdeaCard, ScheduleJob } from '../types';
 
 interface BridgeStatus {
   wechatClawbot: {
@@ -61,6 +64,80 @@ export function PatrolRemote({
   const [qrError, setQrError] = useState('');
   const [verifyCode, setVerifyCode] = useState('');
 
+  // Natural Language Scheduler state
+  const [schedules, setSchedules] = useState<ScheduleJob[]>([]);
+  const [schTitle, setSchTitle] = useState('');
+  const [schKind, setSchKind] = useState<'once' | 'cron'>('cron');
+  const [schCron, setSchCron] = useState('30 8 * * *');
+  const [schDelayMin, setSchDelayMin] = useState(20);
+  const [schAction, setSchAction] = useState<'reminder' | 'agent_task'>('agent_task');
+  const [schPrompt, setSchPrompt] = useState('');
+  const [schError, setSchError] = useState('');
+  const [schRunningId, setSchRunningId] = useState<string | null>(null);
+
+  const fetchSchedules = async () => {
+    try {
+      const r = await fetch('/api/schedules');
+      const d = await r.json();
+      if (Array.isArray(d.jobs)) setSchedules(d.jobs);
+    } catch {
+      // ignore
+    }
+  };
+
+  const createSchedule = async () => {
+    setSchError('');
+    if (!schPrompt.trim()) {
+      setSchError('请填写提醒文案或到点要执行的任务内容');
+      return;
+    }
+    const r = await fetch('/api/schedules', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: schTitle.trim() || (schAction === 'reminder' ? '定时提醒' : '定时自动任务'),
+        kind: schKind,
+        cron: schKind === 'cron' ? schCron.trim() : undefined,
+        delayMinutes: schKind === 'once' ? Number(schDelayMin) || 10 : undefined,
+        action: schAction,
+        prompt: schPrompt.trim(),
+        pushRemote: true,
+      }),
+    });
+    const d = await r.json();
+    if (!d.ok) {
+      setSchError(d.error || '创建失败');
+      return;
+    }
+    setSchTitle('');
+    setSchPrompt('');
+    await fetchSchedules();
+  };
+
+  const toggleSchedule = async (id: string, enabled: boolean) => {
+    await fetch(`/api/schedules/${id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled }),
+    });
+    await fetchSchedules();
+  };
+
+  const runScheduleNow = async (id: string) => {
+    setSchRunningId(id);
+    try {
+      await fetch(`/api/schedules/${id}/run`, { method: 'POST' });
+      await fetchSchedules();
+    } finally {
+      setSchRunningId(null);
+    }
+  };
+
+  const deleteSchedule = async (id: string) => {
+    await fetch(`/api/schedules/${id}`, { method: 'DELETE' });
+    await fetchSchedules();
+  };
+
   const fetchBridgeStatus = async () => {
     try {
       const r = await fetch('/api/remote/bridges/status');
@@ -73,6 +150,7 @@ export function PatrolRemote({
 
   useEffect(() => {
     void fetchBridgeStatus();
+    void fetchSchedules();
     const iv = setInterval(() => void fetchBridgeStatus(), 2500);
     return () => clearInterval(iv);
   }, []);
@@ -227,10 +305,148 @@ export function PatrolRemote({
     <div className="flex-1 overflow-y-auto px-6 py-7 muse-scroll">
       <div className="max-w-5xl mx-auto space-y-6">
         <div>
-          <h1 className="font-editorial text-2xl font-bold text-[var(--text-main)]">远程派活与主动巡检</h1>
+          <h1 className="font-editorial text-2xl font-bold text-[var(--text-main)]">远程派活、定时闹钟与主动巡检</h1>
           <p className="text-xs text-[var(--text-muted)] mt-1">
-            极简优先：个人微信 ClawBot 扫码即连、QQ 官方 WebSocket 免穿透直连、Telegram 长轮询免穿透；同时支持飞书自建应用与手机网页穿透
+            一句话设定定时提醒与周期任务，到点自动推送到网页和微信；同时支持个人微信扫码直连、QQ WebSocket、Telegram 与飞书
           </p>
+        </div>
+
+        {/* Natural Language Cron & Reminder Scheduler */}
+        <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-5 space-y-4 shadow-[var(--shadow-card)]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 font-semibold text-sm text-[var(--text-main)]">
+              <AlarmClock className="w-4 h-4 text-[var(--accent)]" /> 定时提醒与周期自动任务（Cron / 闹钟）
+            </div>
+            <span className="text-[11px] text-[var(--text-muted)]">
+              也可以直接在聊天框或微信说：“每天早上 8:30 总结 AI 新闻发我微信”
+            </span>
+          </div>
+
+          {schedules.length === 0 ? (
+            <div className="p-4 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-soft)] text-xs text-[var(--text-muted)]">
+              暂无定时任务。你可以直接跟时间鹤口头定闹钟，或在下方快速添加一条周期例行任务。
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {schedules.map((job) => (
+                <div
+                  key={job.id}
+                  className="p-3.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-soft)] flex flex-wrap items-center justify-between gap-3 text-xs"
+                >
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="font-semibold text-[var(--text-main)]">{job.title}</span>
+                      <span className="px-2 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-[10.5px] font-medium">
+                        {job.humanSchedule || job.cron || job.runAt}
+                      </span>
+                      <span className="px-2 py-0.5 rounded-full bg-[var(--bg-subtle)] text-[var(--text-secondary)] text-[10.5px]">
+                        {job.action === 'agent_task' ? '自动干活并汇报' : '定时提醒'}
+                      </span>
+                      {!job.enabled && (
+                        <span className="px-2 py-0.5 rounded-full bg-[var(--bg-subtle)] text-[var(--text-muted)] text-[10.5px]">
+                          已暂停/完成
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[var(--text-secondary)] truncate">{job.prompt}</div>
+                    {job.lastRunAt && (
+                      <div className="text-[10.5px] text-[var(--text-muted)]">
+                        已触发 {job.runCount} 次 · 最近：{new Date(job.lastRunAt).toLocaleString('zh-CN')}
+                      </div>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void runScheduleNow(job.id)}
+                      disabled={schRunningId === job.id}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-soft)] hover:border-[var(--accent)] text-[11px] text-[var(--text-main)] cursor-pointer disabled:opacity-40"
+                      title="立即测试触发一次"
+                    >
+                      <Play className="w-3 h-3" /> {schRunningId === job.id ? '执行中…' : '试跑'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void toggleSchedule(job.id, !job.enabled)}
+                      className="px-2.5 py-1 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-soft)] hover:bg-[var(--bg-subtle)] text-[11px] text-[var(--text-secondary)] cursor-pointer"
+                    >
+                      {job.enabled ? '暂停' : '启用'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void deleteSchedule(job.id)}
+                      className="p-1.5 rounded-lg text-[var(--text-muted)] hover:text-red-500 cursor-pointer"
+                      title="删除"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div className="p-3.5 rounded-xl border border-dashed border-[var(--border-strong)] space-y-2.5 text-xs">
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+              <input
+                value={schTitle}
+                onChange={(e) => setSchTitle(e.target.value)}
+                placeholder="任务标题（如：晨间 AI 简报）"
+                className="px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
+              />
+              <select
+                value={schKind}
+                onChange={(e) => setSchKind(e.target.value as 'once' | 'cron')}
+                className="px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
+              >
+                <option value="cron">周期循环 (Cron)</option>
+                <option value="once">一次性倒计时</option>
+              </select>
+              {schKind === 'cron' ? (
+                <input
+                  value={schCron}
+                  onChange={(e) => setSchCron(e.target.value)}
+                  placeholder="分 时 日 月 周 (如 30 8 * * *)"
+                  className="px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)] font-mono"
+                />
+              ) : (
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="number"
+                    min={1}
+                    value={schDelayMin}
+                    onChange={(e) => setSchDelayMin(Number(e.target.value))}
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
+                  />
+                  <span className="text-[var(--text-muted)] whitespace-nowrap">分钟后</span>
+                </div>
+              )}
+              <select
+                value={schAction}
+                onChange={(e) => setSchAction(e.target.value as 'reminder' | 'agent_task')}
+                className="px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
+              >
+                <option value="agent_task">自动干活并推送</option>
+                <option value="reminder">纯文字提醒</option>
+              </select>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                value={schPrompt}
+                onChange={(e) => setSchPrompt(e.target.value)}
+                placeholder="到点提醒什么或让助理自动做什么（如：总结今天最值得看的 3 条 AI 动态）"
+                className="flex-1 min-w-[220px] px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
+              />
+              <button
+                type="button"
+                onClick={() => void createSchedule()}
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" /> 添加定时
+              </button>
+            </div>
+            {schError && <div className="text-red-500 text-[11px]">{schError}</div>}
+          </div>
         </div>
 
         {/* Official Multi-Channel Bot Bridges */}

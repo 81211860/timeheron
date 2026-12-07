@@ -58,11 +58,12 @@ ${safetyRule}
 }
 
 export class BossOrchestratorService extends Service {
-  static inject = ['llm', 'memory', 'sessions', 'sentinel', 'tools', 'sssm', 'externalAgents', 'mcpSkills'];
+  static inject = ['llm', 'memory', 'sessions', 'sentinel', 'tools', 'sssm', 'externalAgents', 'mcpSkills', 'creator'];
 
   private tasksPath: string;
   private tasks: TaskRecord[] = [];
   private taskAborts = new Map<string, AbortController>();
+  private taskSteerQueues = new Map<string, string[]>();
   private activeBossAbort: AbortController | null = null;
   private bossChatLock: Promise<void> = Promise.resolve();
   private pendingEvents: PendingTaskEvent[] = [];
@@ -208,6 +209,121 @@ export class BossOrchestratorService extends Service {
               action: { type: 'string', enum: ['cancel'] },
             },
             required: ['taskId', 'action'],
+          },
+        },
+      },
+      {
+        type: 'function',
+        function: {
+          name: 'steer_task',
+          description: '给正在运行的后台任务中途“插嘴纠偏”或补充新要求（无需取消重跑，下一思考步骤立刻生效）',
+          parameters: {
+            type: 'object',
+            properties: {
+              taskId: { type: 'string', description: '任务 ID 或标题关键字（留空则默认发给最近一个运行中的任务）' },
+              instruction: { type: 'string', description: '补充或纠偏的具体指示' },
+            },
+            required: ['instruction'],
+          },
+        },
+      },
+      {
+        type: 'function',
+        function: {
+          name: 'schedule_create',
+          description:
+            '创建自然语言定时提醒或周期性自动任务（如“20分钟后提醒我”“每天早上8:30总结AI新闻发我微信”“每周五17:00提醒写周报”）。到点自动推送到网页和已绑定的微信/Telegram等远程渠道。',
+          parameters: {
+            type: 'object',
+            properties: {
+              title: { type: 'string', description: '简短标题，如“晨间AI简报”或“关火提醒”' },
+              kind: { type: 'string', enum: ['once', 'cron'], description: 'once=一次性提醒/任务，cron=周期循环' },
+              delayMinutes: { type: 'number', description: '仅 once 使用：多少分钟后触发（如 20）' },
+              runAt: { type: 'string', description: '仅 once 使用：绝对触发时间 ISO 字符串（如 2026-12-08T08:30:00+08:00）' },
+              cron: { type: 'string', description: '仅 cron 使用：标准 5 位 Cron（分 时 日 月 周），如 "30 8 * * *" 代表每天 08:30，"0 17 * * 5" 代表每周五 17:00' },
+              action: { type: 'string', enum: ['reminder', 'agent_task'], description: 'reminder=直接发提醒，agent_task=到点让助理自动查资料/干活并汇报' },
+              prompt: { type: 'string', description: '提醒文案或到点要执行的具体任务指令' },
+              pushRemote: { type: 'boolean', description: '是否同步推送到已绑定的微信/Telegram等手机通道，默认 true' },
+            },
+            required: ['title', 'kind', 'prompt'],
+          },
+        },
+      },
+      {
+        type: 'function',
+        function: {
+          name: 'schedule_list',
+          description: '查看当前所有已设定的定时提醒与周期任务',
+          parameters: { type: 'object', properties: {} },
+        },
+      },
+      {
+        type: 'function',
+        function: {
+          name: 'schedule_manage',
+          description: '暂停、启用、删除或立即执行某个定时提醒/周期任务',
+          parameters: {
+            type: 'object',
+            properties: {
+              jobId: { type: 'string', description: '任务 ID 或标题关键字' },
+              action: { type: 'string', enum: ['enable', 'disable', 'delete', 'run_now'] },
+            },
+            required: ['jobId', 'action'],
+          },
+        },
+      },
+      {
+        type: 'function',
+        function: {
+          name: 'create_skill',
+          description: '【轻量 Creator Mode】把用户提出的工作流规则、习惯或模板直接沉淀为一个永久渐进式 SKILL.md 技能，免重启立即生效',
+          parameters: {
+            type: 'object',
+            properties: {
+              name: { type: 'string', description: '英文短横线技能名，如 invoice-organizer' },
+              description: { type: 'string', description: '一句话触发说明，描述何时该启用该技能' },
+              instructions: { type: 'string', description: '完整的 Markdown 操作步骤、输出格式与注意事项' },
+            },
+            required: ['name', 'description', 'instructions'],
+          },
+        },
+      },
+      {
+        type: 'function',
+        function: {
+          name: 'create_plugin',
+          description:
+            '【轻量 Creator Mode · Cordis 热插拔】当用户想给助理新增一个全新的本地工具（如查汇率、算复利、调特定 API、文件批处理）时，直接编写标准 ES Module (.mjs) 插件并免重启热挂载（export default { id, name, description, version, tools: [{ name, description, parameters, async execute(args, ctx) { return "..."; } }] }）。',
+          parameters: {
+            type: 'object',
+            properties: {
+              id: { type: 'string', description: '英文下划线插件 ID，如 gold_price' },
+              code: { type: 'string', description: '完整的 .mjs 插件代码，必须 export default 包含 name/description/tools 数组（或 apply(ctx)）' },
+            },
+            required: ['id', 'code'],
+          },
+        },
+      },
+      {
+        type: 'function',
+        function: {
+          name: 'list_plugins',
+          description: '查看所有已安装的本地热插拔 Cordis 插件状态与工具列表',
+          parameters: { type: 'object', properties: {} },
+        },
+      },
+      {
+        type: 'function',
+        function: {
+          name: 'manage_plugin',
+          description: '启用、停用、热重载或卸载某个本地 Cordis 插件（停用/卸载会自动清理所有资源零残留）',
+          parameters: {
+            type: 'object',
+            properties: {
+              pluginId: { type: 'string', description: '插件 ID' },
+              action: { type: 'string', enum: ['enable', 'disable', 'reload', 'remove'] },
+            },
+            required: ['pluginId', 'action'],
           },
         },
       },
@@ -431,6 +547,74 @@ export class BossOrchestratorService extends Service {
               const target = this.findTaskByIdOrTitle(String(args.taskId || ''));
               const ok = target ? this.cancelTask(target.id) : false;
               output = ok ? '已停止该后台任务' : '未找到运行中的对应任务';
+            } else if (tc.name === 'steer_task') {
+              statusPills.push('给后台任务发送中途纠偏');
+              this.emit('boss:pill', { label: '给后台任务发送中途纠偏', runId });
+              const resSteer = this.steerTask(String(args.taskId || ''), String(args.instruction || ''));
+              output = JSON.stringify(resSteer);
+            } else if (tc.name === 'schedule_create') {
+              statusPills.push('设定定时提醒/周期任务');
+              this.emit('boss:pill', { label: '设定定时提醒/周期任务', runId });
+              const resSch = this.ctx.scheduler
+                ? this.ctx.scheduler.createJob({
+                    title: String(args.title || '定时任务'),
+                    kind: args.kind === 'cron' ? 'cron' : 'once',
+                    delayMinutes: args.delayMinutes !== undefined ? Number(args.delayMinutes) : undefined,
+                    runAt: args.runAt ? String(args.runAt) : undefined,
+                    cron: args.cron ? String(args.cron) : undefined,
+                    action: args.action === 'agent_task' ? 'agent_task' : 'reminder',
+                    prompt: String(args.prompt || ''),
+                    pushRemote: args.pushRemote !== false,
+                  })
+                : { ok: false, error: '调度服务尚未就绪' };
+              output = JSON.stringify(resSch);
+            } else if (tc.name === 'schedule_list') {
+              const jobs = this.ctx.scheduler ? this.ctx.scheduler.listJobs() : [];
+              output = JSON.stringify({ jobs }, null, 2);
+            } else if (tc.name === 'schedule_manage') {
+              const jid = String(args.jobId || '');
+              const act = String(args.action || '');
+              if (!this.ctx.scheduler) {
+                output = JSON.stringify({ ok: false, error: '调度服务尚未就绪' });
+              } else if (act === 'enable') {
+                output = JSON.stringify(this.ctx.scheduler.toggleJob(jid, true));
+              } else if (act === 'disable') {
+                output = JSON.stringify(this.ctx.scheduler.toggleJob(jid, false));
+              } else if (act === 'delete') {
+                output = JSON.stringify(this.ctx.scheduler.deleteJob(jid));
+              } else if (act === 'run_now') {
+                output = JSON.stringify(await this.ctx.scheduler.runJobNow(jid));
+              } else {
+                output = JSON.stringify({ ok: false, error: '不支持的操作' });
+              }
+            } else if (tc.name === 'create_skill') {
+              statusPills.push('沉淀新技能 (SKILL.md)');
+              this.emit('boss:pill', { label: '沉淀新技能 (SKILL.md)', runId });
+              const resSk = this.ctx.creator.createOrUpdateSkill({
+                name: String(args.name || ''),
+                description: String(args.description || ''),
+                instructions: String(args.instructions || ''),
+              });
+              output = JSON.stringify(resSk);
+            } else if (tc.name === 'create_plugin') {
+              statusPills.push('编写并热加载 Cordis 插件');
+              this.emit('boss:pill', { label: '编写并热加载 Cordis 插件', runId });
+              const resPl = await this.ctx.creator.createOrUpdatePlugin({
+                id: String(args.id || ''),
+                code: String(args.code || ''),
+                enableNow: true,
+              });
+              output = JSON.stringify(resPl);
+            } else if (tc.name === 'list_plugins') {
+              output = JSON.stringify({ plugins: this.ctx.creator.listPlugins() }, null, 2);
+            } else if (tc.name === 'manage_plugin') {
+              const pid = String(args.pluginId || '');
+              const act = String(args.action || '');
+              if (act === 'enable') output = JSON.stringify(await this.ctx.creator.setPluginEnabled(pid, true));
+              else if (act === 'disable') output = JSON.stringify(await this.ctx.creator.setPluginEnabled(pid, false));
+              else if (act === 'reload') output = JSON.stringify(await this.ctx.creator.reloadPlugin(pid));
+              else if (act === 'remove') output = JSON.stringify(this.ctx.creator.removePlugin(pid));
+              else output = JSON.stringify({ ok: false, error: '不支持的插件操作' });
             } else {
               const pillName = tc.name.startsWith('memory_')
                 ? '翻阅过往细节'
@@ -752,6 +936,48 @@ export class BossOrchestratorService extends Service {
     return task;
   }
 
+  /**
+   * Append a proactive assistant turn directly into the Boss timeline (e.g. scheduled reminders).
+   */
+  async postProactiveAssistantMessage(content: string, statusPills?: string[]): Promise<SessionTurn> {
+    const turn = await this.ctx.sessions.appendTurn('boss', {
+      role: 'assistant',
+      content,
+      statusPills,
+      source: 'idea',
+    });
+    this.emit('boss:turn', turn);
+    return turn;
+  }
+
+  /**
+   * Live Steering: inject mid-flight correction/supplement into a running Worker task without cancelling!
+   */
+  steerTask(idOrTitle: string, instruction: string): { ok: boolean; task?: TaskRecord; error?: string } {
+    const clean = instruction.trim();
+    if (!clean) return { ok: false, error: '纠偏指示不能为空' };
+    const activeStatuses = new Set(['running', 'waiting_approval', 'queued']);
+    let target = idOrTitle.trim() ? this.findTaskByIdOrTitle(idOrTitle) : undefined;
+    if (!target || !activeStatuses.has(target.status)) {
+      target = [...this.tasks].reverse().find((t) => activeStatuses.has(t.status));
+    }
+    if (!target) {
+      return { ok: false, error: '当前没有正在运行的后台任务可接收中途纠偏' };
+    }
+    const queue = this.taskSteerQueues.get(target.id) || [];
+    queue.push(clean);
+    this.taskSteerQueues.set(target.id, queue);
+
+    const log = target.steeringLog ? [...target.steeringLog] : [];
+    log.push({ text: clean, timestamp: new Date().toISOString(), delivered: false });
+    target.steeringLog = log;
+    target.currentAction = `收到补充指示，将在下一步生效：${clean.slice(0, 42)}`;
+    target.updatedAt = new Date().toISOString();
+    this.saveTasks();
+    this.emit('task:updated', target);
+    return { ok: true, task: target };
+  }
+
   private async executeWorkerBackground(task: TaskRecord, signal: AbortSignal): Promise<void> {
     const update = (patch: Partial<TaskRecord>) => {
       if (this.disposed) return;
@@ -765,6 +991,17 @@ export class BossOrchestratorService extends Service {
       const outcome = await this.ctx.sssm.runWorkerTask(task, {
         signal,
         onUpdate: update,
+        consumeSteerMessages: () => {
+          const queued = this.taskSteerQueues.get(task.id);
+          if (!queued || queued.length === 0) return [];
+          const drained = queued.splice(0, queued.length);
+          if (task.steeringLog) {
+            task.steeringLog = task.steeringLog.map((entry) => ({ ...entry, delivered: true }));
+            this.saveTasks();
+            this.emit('task:updated', task);
+          }
+          return drained;
+        },
         onApprovalRequested: (req) => {
           this.enqueueTaskEvent({
             id: shortId('evt'),

@@ -41,11 +41,20 @@ const TOOL_TIERS: Record<string, SafetyTier> = {
   spawn_task: 'green',
   get_task_detail: 'green',
   control_task: 'green',
-  // Yellow: external writes / user folder modifications / remote messages
+  steer_task: 'green',
+  schedule_create: 'green',
+  schedule_list: 'green',
+  schedule_manage: 'green',
+  create_skill: 'green',
+  list_plugins: 'green',
+  read_skill: 'green',
+  // Yellow: external writes / user folder modifications / remote messages / dynamic plugin code
   fs_write_user: 'yellow',
   fs_move_rename: 'yellow',
   browser_interact: 'yellow',
   remote_send_message: 'yellow',
+  create_plugin: 'yellow',
+  manage_plugin: 'yellow',
   // Red: irreversible destructive actions
   fs_delete_permanent: 'red',
   payment_checkout: 'red',

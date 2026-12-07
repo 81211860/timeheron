@@ -9,6 +9,8 @@ import {
   ChevronUp,
   Ban,
   Activity,
+  Send,
+  CornerDownRight,
 } from 'lucide-react';
 import type { ApprovalRequest, ArtifactRecord, TaskRecord } from '../types';
 
@@ -38,6 +40,7 @@ export function TaskDrawer({
   onApprove,
   onReject,
   onCancelTask,
+  onSteerTask,
   onOpenArtifact,
 }: {
   tasks: TaskRecord[];
@@ -47,10 +50,25 @@ export function TaskDrawer({
   onApprove: (id: string) => void;
   onReject: (id: string) => void;
   onCancelTask: (id: string) => void;
+  onSteerTask: (id: string, instruction: string) => Promise<void>;
   onOpenArtifact: (art: ArtifactRecord) => void;
 }) {
   const [expandedTask, setExpandedTask] = useState<string | null>(null);
+  const [steerInputs, setSteerInputs] = useState<Record<string, string>>({});
+  const [steeringId, setSteeringId] = useState<string | null>(null);
   const pendingApprovals = approvals.filter((a) => a.status === 'pending');
+
+  const submitSteer = async (taskId: string) => {
+    const text = (steerInputs[taskId] || '').trim();
+    if (!text) return;
+    setSteeringId(taskId);
+    try {
+      await onSteerTask(taskId, text);
+      setSteerInputs((prev) => ({ ...prev, [taskId]: '' }));
+    } finally {
+      setSteeringId(null);
+    }
+  };
 
   return (
     <aside className="absolute right-3 top-3 bottom-3 w-[348px] max-w-[calc(100vw-88px)] rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-surface)] shadow-[var(--shadow-float)] flex flex-col z-30 overflow-hidden">
@@ -163,6 +181,48 @@ export function TaskDrawer({
                     />
                   </div>
                 </div>
+
+                {t.steeringLog && t.steeringLog.length > 0 && (
+                  <div className="space-y-1 pt-0.5">
+                    {t.steeringLog.slice(-3).map((st, idx) => (
+                      <div
+                        key={`${st.timestamp}_${idx}`}
+                        className="flex items-start gap-1.5 px-2 py-1 rounded-lg bg-[var(--accent-soft)]/60 text-[11px] text-[var(--text-main)]"
+                      >
+                        <CornerDownRight className="w-3 h-3 text-[var(--accent)] mt-0.5 shrink-0" />
+                        <span className="flex-1 break-words">{st.text}</span>
+                        <span className="text-[10px] text-[var(--text-muted)] shrink-0">
+                          {st.delivered ? '已生效' : '下一步生效'}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {(t.status === 'running' || t.status === 'waiting_approval' || t.status === 'queued') && (
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void submitSteer(t.id);
+                    }}
+                    className="flex items-center gap-1.5 pt-1"
+                  >
+                    <input
+                      value={steerInputs[t.id] || ''}
+                      onChange={(e) => setSteerInputs((prev) => ({ ...prev, [t.id]: e.target.value }))}
+                      placeholder="中途插嘴纠偏，下一步立刻生效…"
+                      className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] text-[11.5px] text-[var(--text-main)] placeholder:text-[var(--text-muted)]/75 outline-none focus:border-[var(--accent)]"
+                    />
+                    <button
+                      type="submit"
+                      disabled={steeringId === t.id || !(steerInputs[t.id] || '').trim()}
+                      className="h-7 px-2 rounded-lg bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] disabled:opacity-35 inline-flex items-center justify-center cursor-pointer shrink-0"
+                      title="发送中途纠偏指示"
+                    >
+                      <Send className="w-3 h-3" />
+                    </button>
+                  </form>
+                )}
 
                 {t.artifacts.length > 0 && (
                   <div className="flex flex-wrap gap-1.5 pt-0.5">

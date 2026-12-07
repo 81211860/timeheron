@@ -12,6 +12,8 @@ import { ProactiveIdeasService } from './plugins/proactive-ideas.js';
 import { BotBridgesService } from './plugins/bot-bridges.js';
 import { ExternalAgentsService } from './plugins/acp-agents.js';
 import { McpSkillsService } from './plugins/mcp-skills.js';
+import { PluginCreatorService } from './plugins/plugin-creator.js';
+import { SchedulerService } from './plugins/scheduler.js';
 
 export interface MuseKernel {
   ctx: Context;
@@ -33,28 +35,34 @@ export async function bootMuseKernel(dataDir?: string): Promise<MuseKernel> {
   fibers.push(await ctx.plugin(AociMemoryService, { dataDir: resolvedDataDir }));
   fibers.push(await ctx.plugin(SentinelGateService, { dataDir: resolvedDataDir }));
   fibers.push(await ctx.plugin(McpSkillsService, { dataDir: resolvedDataDir }));
+  fibers.push(await ctx.plugin(PluginCreatorService, { dataDir: resolvedDataDir }));
   fibers.push(await ctx.plugin(ExternalAgentsService));
   fibers.push(await ctx.plugin(ToolboxService, { dataDir: resolvedDataDir }));
   fibers.push(await ctx.plugin(SssmLoopService));
   fibers.push(await ctx.plugin(BossOrchestratorService, { dataDir: resolvedDataDir }));
+  fibers.push(await ctx.plugin(SchedulerService, { dataDir: resolvedDataDir }));
   fibers.push(await ctx.plugin(ProactiveIdeasService, { dataDir: resolvedDataDir }));
   fibers.push(await ctx.plugin(BotBridgesService, { dataDir: resolvedDataDir }));
 
   // Flush microtasks so dependent Cordis services finish mounting
   await new Promise((r) => setTimeout(r, 50));
 
-  const requiredServices = ['llm', 'docs', 'sessions', 'memory', 'sentinel', 'mcpSkills', 'externalAgents', 'tools', 'sssm', 'orchestrator', 'ideas', 'bridges'] as const;
+  const requiredServices = ['llm', 'docs', 'sessions', 'memory', 'sentinel', 'mcpSkills', 'creator', 'externalAgents', 'tools', 'sssm', 'orchestrator', 'scheduler', 'ideas', 'bridges'] as const;
   for (const svc of requiredServices) {
     if (!(ctx as any)[svc]) {
       throw new Error(`Cordis 服务挂载失败: ctx.${svc} 未就绪`);
     }
   }
 
+  // Hot-load enabled local Cordis plugins from <dataDir>/plugins/*.mjs
+  await ctx.creator.syncAllPlugins();
+
   return {
     ctx,
     dataDir: resolvedDataDir,
     stop: async () => {
       ctx.bridges?.stopAll();
+      ctx.creator?.unloadAll();
       await ctx.mcpSkills?.disconnectAll();
       ctx.orchestrator?.cancelAllTasks();
       await ctx.memory?.cancelPendingTimers();

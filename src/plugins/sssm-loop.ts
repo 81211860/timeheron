@@ -30,6 +30,7 @@ export interface BossContextBuildResult {
 export interface WorkerLoopHooks {
   onUpdate: (patch: Partial<TaskRecord>) => void;
   onApprovalRequested: (req: ApprovalRequest) => void;
+  consumeSteerMessages?: () => string[];
   signal: AbortSignal;
 }
 
@@ -564,6 +565,22 @@ ${snippetText.slice(-9000)}`;
        *   compact earlier turns into a Handover Brief, archive L2 details, and keep only the latest assistant+tool pair intact.
        */
       transformContext: async (messages) => {
+        // Live Steering: inject any mid-flight user corrections before the next LLM step!
+        const steers = hooks.consumeSteerMessages?.() || [];
+        if (steers.length > 0) {
+          const steerBlock = `[用户中途补充/纠偏指示 — 请立即优先遵循并调整接下来的步骤方向]\n${steers.map((s, idx) => `${idx + 1}. ${s}`).join('\n')}`;
+          messages.push({
+            role: 'user',
+            content: [{ type: 'text', text: steerBlock }],
+            timestamp: Date.now(),
+          } as PiMessage);
+          void this.ctx.sessions.appendTurn(task.id, {
+            role: 'user',
+            content: `[中途纠偏] ${steers.join(' / ')}`,
+          });
+          hooks.onUpdate({ currentAction: `已收到中途纠偏：${steers[steers.length - 1].slice(0, 40)}` });
+        }
+
         const est = estimatePiMessagesTokens(messages);
         peakTokens = Math.max(peakTokens, est);
         hooks.onUpdate({ activeContextTokens: est, peakContextTokens: peakTokens });

@@ -39,7 +39,7 @@ export interface ToolboxConfig {
 const SYSTEM_CHROME_PATH = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 
 export class ToolboxService extends Service {
-  static inject = ['memory', 'sessions', 'sentinel', 'llm', 'docs', 'mcpSkills'];
+  static inject = ['memory', 'sessions', 'sentinel', 'llm', 'docs', 'mcpSkills', 'creator'];
 
   private artifactsDir: string;
   private artifactsIndexPath: string;
@@ -489,7 +489,11 @@ export class ToolboxService extends Service {
       allowed.add('fs_delete_permanent');
     }
     const base = this.getWorkerToolDefinitions().filter((t) => allowed.has(t.function.name));
-    return [...base, ...this.ctx.mcpSkills.getMcpToolDefinitions()];
+    return [
+      ...base,
+      ...this.ctx.mcpSkills.getMcpToolDefinitions(),
+      ...this.ctx.creator.getDynamicToolDefinitions(),
+    ];
   }
 
   /**
@@ -748,6 +752,14 @@ export class ToolboxService extends Service {
           mcpDef.function.parameters as any
         )
       ),
+      ...this.ctx.creator.getDynamicToolDefinitions().map((plugDef) =>
+        makeCustomTool(
+          plugDef.function.name,
+          plugDef.function.name,
+          plugDef.function.description,
+          plugDef.function.parameters as any
+        )
+      ),
     ];
   }
 
@@ -776,6 +788,12 @@ export class ToolboxService extends Service {
     try {
       if (this.ctx.mcpSkills.isMcpTool(toolName)) {
         return await this.ctx.mcpSkills.callMcpTool(toolName, args, {
+          taskId: tctx.taskId,
+          taskTitle: hooks?.taskTitle,
+        });
+      }
+      if (this.ctx.creator.isDynamicPluginTool(toolName)) {
+        return await this.ctx.creator.executeDynamicTool(toolName, args, {
           taskId: tctx.taskId,
           taskTitle: hooks?.taskTitle,
         });

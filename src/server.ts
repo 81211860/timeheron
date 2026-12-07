@@ -122,6 +122,8 @@ async function main() {
   ctx.memory.subscribe(broadcast);
   ctx.tools.subscribe(broadcast);
   ctx.ideas.subscribe(broadcast);
+  ctx.scheduler.subscribe(broadcast);
+  ctx.creator.subscribe((plugins) => broadcast({ type: 'plugins:updated', data: plugins }));
 
   app.get('/api/events', (req, res) => {
     res.setHeader('Content-Type', 'text/event-stream');
@@ -260,6 +262,16 @@ async function main() {
   app.post('/api/tasks/:id/cancel', (req, res) => {
     const ok = ctx.orchestrator.cancelTask(req.params.id);
     res.json({ ok });
+  });
+
+  app.post('/api/tasks/:id/steer', (req, res) => {
+    const instruction = String(req.body?.instruction || '').trim();
+    if (!instruction) {
+      res.status(400).json({ ok: false, error: '纠偏指示不能为空' });
+      return;
+    }
+    const out = ctx.orchestrator.steerTask(req.params.id, instruction);
+    res.status(out.ok ? 200 : 400).json(out);
   });
 
   // Artifacts
@@ -1005,6 +1017,78 @@ async function main() {
     }
     const servers = await ctx.mcpSkills.syncServers();
     res.json({ ok: true, imported: result.imported, servers, config: ctx.llm.getSanitizedConfig() });
+  });
+
+  // Natural Language Scheduler (One-shot Reminders + Local Cron Automation)
+  app.get('/api/schedules', (_req, res) => {
+    res.json({ jobs: ctx.scheduler.listJobs() });
+  });
+
+  app.post('/api/schedules', (req, res) => {
+    const out = ctx.scheduler.createJob({
+      title: String(req.body?.title || '定时任务'),
+      kind: req.body?.kind === 'cron' ? 'cron' : 'once',
+      delayMinutes: req.body?.delayMinutes !== undefined ? Number(req.body.delayMinutes) : undefined,
+      runAt: req.body?.runAt ? String(req.body.runAt) : undefined,
+      cron: req.body?.cron ? String(req.body.cron) : undefined,
+      action: req.body?.action === 'agent_task' ? 'agent_task' : 'reminder',
+      prompt: String(req.body?.prompt || ''),
+      pushRemote: req.body?.pushRemote !== false,
+    });
+    res.status(out.ok ? 200 : 400).json(out);
+  });
+
+  app.patch('/api/schedules/:id', (req, res) => {
+    const out = ctx.scheduler.toggleJob(req.params.id, Boolean(req.body?.enabled));
+    res.status(out.ok ? 200 : 404).json(out);
+  });
+
+  app.post('/api/schedules/:id/run', async (req, res) => {
+    const out = await ctx.scheduler.runJobNow(req.params.id);
+    res.status(out.ok ? 200 : 400).json(out);
+  });
+
+  app.delete('/api/schedules/:id', (req, res) => {
+    const out = ctx.scheduler.deleteJob(req.params.id);
+    res.status(out.ok ? 200 : 404).json(out);
+  });
+
+  // Cordis Hot-Plug Local Plugin Manager & Creator Mode
+  app.get('/api/plugins', (_req, res) => {
+    res.json({
+      plugins: ctx.creator.listPlugins(),
+      pluginsDir: ctx.creator.getPluginsDir(),
+    });
+  });
+
+  app.post('/api/plugins/sync', async (_req, res) => {
+    const plugins = await ctx.creator.syncAllPlugins();
+    res.json({ ok: true, plugins });
+  });
+
+  app.post('/api/plugins/starter', async (_req, res) => {
+    const out = await ctx.creator.createStarterPlugin();
+    res.status(out.ok ? 200 : 400).json({ ...out, plugins: ctx.creator.listPlugins() });
+  });
+
+  app.get('/api/plugins/:id/source', (req, res) => {
+    const out = ctx.creator.getPluginSource(req.params.id);
+    res.status(out.ok ? 200 : 404).json(out);
+  });
+
+  app.post('/api/plugins/:id/toggle', async (req, res) => {
+    const out = await ctx.creator.setPluginEnabled(req.params.id, Boolean(req.body?.enabled));
+    res.status(out.ok ? 200 : 400).json({ ...out, plugins: ctx.creator.listPlugins() });
+  });
+
+  app.post('/api/plugins/:id/reload', async (req, res) => {
+    const out = await ctx.creator.reloadPlugin(req.params.id);
+    res.status(out.ok ? 200 : 400).json({ ...out, plugins: ctx.creator.listPlugins() });
+  });
+
+  app.delete('/api/plugins/:id', (req, res) => {
+    const out = ctx.creator.removePlugin(req.params.id);
+    res.json({ ...out, plugins: ctx.creator.listPlugins() });
   });
 
   // Auto-start any configured zero-tunnel bot bridges & enabled MCP servers

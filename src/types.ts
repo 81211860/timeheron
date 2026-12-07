@@ -216,6 +216,42 @@ export interface HandoverBrief {
   rawMarkdown: string;
 }
 
+export interface LocalPluginInfo {
+  id: string;
+  name: string;
+  description: string;
+  version: string;
+  filePath: string;
+  enabled: boolean;
+  loaded: boolean;
+  toolNames: string[];
+  lastError?: string;
+  updatedAt: string;
+}
+
+export interface ScheduleJob {
+  id: string;
+  title: string;
+  kind: 'once' | 'cron';
+  cron?: string;
+  runAt?: string;
+  action: 'reminder' | 'agent_task';
+  prompt: string;
+  pushRemote: boolean;
+  enabled: boolean;
+  createdAt: string;
+  lastRunAt?: string;
+  lastRunSummary?: string;
+  runCount: number;
+  humanSchedule?: string;
+}
+
+export interface TaskSteeringEntry {
+  text: string;
+  timestamp: string;
+  delivered: boolean;
+}
+
 export type TaskStatus = 'queued' | 'running' | 'waiting_approval' | 'paused' | 'completed' | 'failed' | 'cancelled';
 
 export interface TaskRecord {
@@ -238,6 +274,7 @@ export interface TaskRecord {
   latestHandover?: HandoverBrief;
   handoverHistory: string[];
   artifacts: ArtifactRecord[];
+  steeringLog?: TaskSteeringEntry[];
   summary?: string;
   error?: string;
   source?: 'web' | 'remote' | 'idea';
