@@ -21,6 +21,23 @@ export interface RoleRouteConfig {
   thinkingLevel?: ThinkingLevel;
 }
 
+export interface ExternalAgentConfig {
+  id: string;
+  name: string;
+  protocol: 'acp' | 'cli';
+  command: string;
+  args: string[];
+  cwd?: string;
+  enabled: boolean;
+  description?: string;
+}
+
+export interface DiscoveredExternalAgent extends ExternalAgentConfig {
+  installed: boolean;
+  resolvedPath?: string;
+  builtin?: boolean;
+}
+
 export interface AppConfig {
   version: number;
   userName: string;
@@ -95,6 +112,7 @@ export interface AppConfig {
     };
     openclaw: { enabled: boolean; webhookUrl: string; secret: string };
   };
+  externalAgents?: ExternalAgentConfig[];
 }
 
 export interface SessionTurn {

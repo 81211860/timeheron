@@ -58,7 +58,7 @@ ${safetyRule}
 }
 
 export class BossOrchestratorService extends Service {
-  static inject = ['llm', 'memory', 'sessions', 'sentinel', 'tools', 'sssm'];
+  static inject = ['llm', 'memory', 'sessions', 'sentinel', 'tools', 'sssm', 'externalAgents'];
 
   private tasksPath: string;
   private tasks: TaskRecord[] = [];
@@ -208,6 +208,35 @@ export class BossOrchestratorService extends Service {
               action: { type: 'string', enum: ['cancel'] },
             },
             required: ['taskId', 'action'],
+          },
+        },
+      },
+      {
+        type: 'function',
+        function: {
+          name: 'list_external_agents',
+          description: '查看用户电脑上已安装且可指挥的外部 AI Agent（支持 ACP 协议的 Gemini CLI / Claude Code / Codex / OpenCode / Goose 及自定义 ACP 智能体）',
+          parameters: { type: 'object', properties: {} },
+        },
+      },
+      {
+        type: 'function',
+        function: {
+          name: 'delegate_external_agent',
+          description:
+            '通过标准 ACP 协议或原生 CLI 唤起并指挥用户电脑上的其他专业 AI Agent（如 Claude Code、Codex、Gemini CLI、OpenCode 或自定义 ACP Agent）在指定项目目录下执行任务。任务会在后台运行并实时汇报进展。',
+          parameters: {
+            type: 'object',
+            properties: {
+              agentId: {
+                type: 'string',
+                description: '外部 Agent 的 ID 或名称关键字，如 claude / codex / gemini / opencode / goose，或自定义 ACP Agent ID',
+              },
+              title: { type: 'string', description: '简短任务标题' },
+              prompt: { type: 'string', description: '交给该外部 Agent 执行的完整清晰任务指令（可带上你记住的相关项目背景）' },
+              cwd: { type: 'string', description: '目标工作目录绝对路径（可选，支持 ~/ 开头）' },
+            },
+            required: ['agentId', 'title', 'prompt'],
           },
         },
       },
@@ -361,6 +390,34 @@ export class BossOrchestratorService extends Service {
                     2
                   )
                 : '当前没有找到对应任务。';
+            } else if (tc.name === 'list_external_agents') {
+              statusPills.push('扫描本机可用 Agent');
+              this.emit('boss:pill', { label: '扫描本机可用 Agent', runId });
+              const list = this.ctx.externalAgents.listAgents().map((a) => ({
+                id: a.id,
+                name: a.name,
+                protocol: a.protocol,
+                installed: a.installed,
+                enabled: a.enabled,
+                command: a.command,
+                description: a.description,
+              }));
+              output = JSON.stringify({ agents: list }, null, 2);
+            } else if (tc.name === 'delegate_external_agent') {
+              const agentId = String(args.agentId || '');
+              const title = String(args.title || `指挥 ${agentId}`);
+              const prompt = String(args.prompt || message);
+              const cwd = args.cwd ? String(args.cwd) : undefined;
+              const label = `通过 ACP 唤起外部 Agent：${agentId}`;
+              statusPills.push(label);
+              this.emit('boss:pill', { label, runId });
+              const task = this.spawnExternalAgentTask({ agentId, title, prompt, cwd, source });
+              spawnedTaskIds.push(task.id);
+              output = JSON.stringify({
+                ok: true,
+                title: task.title,
+                status: '已通过 ACP/CLI 唤起外部 Agent 在后台执行，完成后自动汇报',
+              });
             } else if (tc.name === 'control_task') {
               const target = this.findTaskByIdOrTitle(String(args.taskId || ''));
               const ok = target ? this.cancelTask(target.id) : false;
@@ -554,6 +611,98 @@ export class BossOrchestratorService extends Service {
     });
     this.emit('boss:turn', turn);
     this.ctx.memory.scheduleShadowLibrarian(800);
+  }
+
+  spawnExternalAgentTask(input: {
+    agentId: string;
+    title: string;
+    prompt: string;
+    cwd?: string;
+    source?: 'web' | 'remote' | 'idea';
+  }): TaskRecord {
+    const task: TaskRecord = {
+      id: shortId('task'),
+      title: input.title,
+      goal: `[外部 Agent: ${input.agentId}] ${input.prompt}`,
+      status: 'running',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      currentStep: 1,
+      maxSteps: 1,
+      currentAction: `正在通过 ACP 唤起 ${input.agentId}…`,
+      activeContextTokens: 0,
+      peakContextTokens: 0,
+      compactionCount: 0,
+      tokensSavedEstimate: 0,
+      totalPromptTokens: 0,
+      totalCompletionTokens: 0,
+      handoverHistory: [],
+      artifacts: [],
+      source: input.source || 'web',
+    };
+    this.tasks.unshift(task);
+    this.saveTasks();
+    this.emit('task:created', task);
+
+    const abort = new AbortController();
+    this.taskAborts.set(task.id, abort);
+
+    void this.ctx.externalAgents
+      .runAgent({
+        agentId: input.agentId,
+        prompt: input.prompt,
+        cwd: input.cwd,
+        taskId: task.id,
+        taskTitle: task.title,
+        signal: abort.signal,
+        onProgress: (actionText) => {
+          task.currentAction = actionText;
+          task.updatedAt = new Date().toISOString();
+          this.emit('task:updated', task);
+        },
+      })
+      .then((res) => {
+        this.taskAborts.delete(task.id);
+        task.updatedAt = new Date().toISOString();
+        task.completedAt = new Date().toISOString();
+        if (res.ok) {
+          task.status = 'completed';
+          task.currentAction = `${res.agentName} 执行完成 (${(res.elapsedMs / 1000).toFixed(1)}s)`;
+          task.summary = res.output;
+          this.saveTasks();
+          this.emit('task:updated', task);
+          this.enqueueTaskEvent({
+            id: shortId('cb'),
+            taskId: task.id,
+            title: task.title,
+            kind: 'completed',
+            summary: `[由本机 ${res.agentName} (${res.protocol.toUpperCase()}) 完成]\n${res.output.slice(0, 1800)}`,
+            artifactTitles: [],
+            createdAt: new Date().toISOString(),
+          });
+        } else {
+          task.status = abort.signal.aborted ? 'cancelled' : 'failed';
+          task.error = res.error;
+          task.currentAction = abort.signal.aborted ? '已取消' : `执行失败：${res.error?.slice(0, 80) || ''}`;
+          task.summary = res.output || res.error || '';
+          this.saveTasks();
+          this.emit('task:updated', task);
+          if (!abort.signal.aborted) {
+            this.enqueueTaskEvent({
+              id: shortId('cb'),
+              taskId: task.id,
+              title: task.title,
+              kind: 'failed',
+              summary: res.output || '',
+              reason: res.error,
+              artifactTitles: [],
+              createdAt: new Date().toISOString(),
+            });
+          }
+        }
+      });
+
+    return task;
   }
 
   spawnTask(input: {

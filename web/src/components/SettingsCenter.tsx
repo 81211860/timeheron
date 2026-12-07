@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   CheckCircle2,
   AlertCircle,
@@ -10,8 +10,20 @@ import {
   Minimize2,
   Database,
   Cpu,
+  Terminal,
+  RefreshCw,
+  Trash2,
 } from 'lucide-react';
-import type { AppConfig, PermissionMode, ProviderConfig, RoleKey, ThinkingLevel, UsageMetrics } from '../types';
+import type {
+  AppConfig,
+  DiscoveredExternalAgent,
+  ExternalAgentConfig,
+  PermissionMode,
+  ProviderConfig,
+  RoleKey,
+  ThinkingLevel,
+  UsageMetrics,
+} from '../types';
 
 export function SettingsCenter({
   config,
@@ -28,7 +40,54 @@ export function SettingsCenter({
   const [customKey, setCustomKey] = useState('');
   const [customModel, setCustomModel] = useState('');
 
+  const [extAgents, setExtAgents] = useState<DiscoveredExternalAgent[]>([]);
+  const [scanningAgents, setScanningAgents] = useState(false);
+  const [newAgentName, setNewAgentName] = useState('');
+  const [newAgentCmd, setNewAgentCmd] = useState('');
+  const [newAgentArgs, setNewAgentArgs] = useState('--acp');
+  const [newAgentProto, setNewAgentProto] = useState<'acp' | 'cli'>('acp');
+
+  const scanExternalAgents = async () => {
+    setScanningAgents(true);
+    try {
+      const r = await fetch('/api/agents/external');
+      const d = await r.json();
+      if (Array.isArray(d.agents)) setExtAgents(d.agents);
+    } finally {
+      setScanningAgents(false);
+    }
+  };
+
+  useEffect(() => {
+    void scanExternalAgents();
+  }, []);
+
   if (!config) return <div className="p-6 text-xs text-[var(--text-muted)]">加载设置中…</div>;
+
+  const addCustomExternalAgent = async () => {
+    if (!newAgentName.trim() || !newAgentCmd.trim()) return;
+    const item: ExternalAgentConfig = {
+      id: `custom_acp_${Date.now()}`,
+      name: newAgentName.trim(),
+      protocol: newAgentProto,
+      command: newAgentCmd.trim(),
+      args: newAgentArgs.trim() ? newAgentArgs.trim().split(/\s+/) : [],
+      enabled: true,
+      description: `自定义 ${newAgentProto.toUpperCase()} 本机智能体`,
+    };
+    await onSaveConfig({ externalAgents: [...(config.externalAgents || []), item] });
+    setNewAgentName('');
+    setNewAgentCmd('');
+    setNewAgentArgs('--acp');
+    await scanExternalAgents();
+  };
+
+  const removeCustomExternalAgent = async (id: string) => {
+    await onSaveConfig({
+      externalAgents: (config.externalAgents || []).filter((a) => a.id !== id),
+    });
+    await scanExternalAgents();
+  };
 
   const updateProvider = async (id: string, patch: Partial<ProviderConfig>) => {
     const next = config.providers.map((p) => (p.id === id ? { ...p, ...patch } : p));
@@ -511,6 +570,110 @@ export function SettingsCenter({
                 <button
                   type="button"
                   onClick={() => void addCustomProvider()}
+                  className="inline-flex items-center justify-center px-3 py-2 rounded-lg bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* External Local Agents Orchestration (Official ACP Protocol + CLI) */}
+        <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-5 space-y-4 shadow-[var(--shadow-card)]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-sm font-semibold text-[var(--text-main)] inline-flex items-center gap-1.5">
+                <Terminal className="w-4 h-4 text-[var(--accent)]" /> 指挥本机其他 Agent（ACP 标准协议）
+              </div>
+              <div className="text-xs text-[var(--text-muted)] mt-0.5">
+                内置官方 Agent Client Protocol (ACP) 客户端，可自动唤起并指挥电脑上的 Claude Code、Codex、Gemini CLI、OpenCode 等智能体干专业活
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => void scanExternalAgents()}
+              disabled={scanningAgents}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] hover:border-[var(--accent)] text-xs text-[var(--text-secondary)] cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${scanningAgents ? 'animate-spin' : ''}`} /> 重新扫描本机
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
+            {extAgents.map((a) => (
+              <div
+                key={a.id}
+                className="p-3 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] flex items-start justify-between gap-2"
+              >
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="font-semibold text-[var(--text-main)]">{a.name}</span>
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--bg-surface)] border border-[var(--border-soft)] text-[var(--text-muted)] uppercase">
+                      {a.protocol}
+                    </span>
+                    <span
+                      className={`text-[10px] px-1.5 py-0.5 rounded-full font-medium ${
+                        a.installed
+                          ? 'bg-[var(--sage-soft)] text-[var(--sage)]'
+                          : 'bg-[var(--bg-subtle)] text-[var(--text-muted)]'
+                      }`}
+                    >
+                      {a.installed ? '已检测到' : '未安装'}
+                    </span>
+                  </div>
+                  <div className="text-[11px] font-mono text-[var(--text-muted)] truncate">
+                    {a.command} {(a.args || []).join(' ')}
+                  </div>
+                  {a.description && <div className="text-[11px] text-[var(--text-muted)]">{a.description}</div>}
+                </div>
+                {!a.builtin && (
+                  <button
+                    type="button"
+                    onClick={() => void removeCustomExternalAgent(a.id)}
+                    className="p-1 text-[var(--text-muted)] hover:text-red-500 cursor-pointer shrink-0"
+                    title="移除该自定义 Agent"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+
+          <div className="p-4 rounded-xl border border-dashed border-[var(--border-strong)] space-y-2.5">
+            <div className="text-xs font-semibold text-[var(--text-main)]">添加自定义 ACP / CLI 智能体</div>
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-2 text-xs">
+              <input
+                value={newAgentName}
+                onChange={(e) => setNewAgentName(e.target.value)}
+                placeholder="名称（如 My Coding Agent）"
+                className="px-2.5 py-2 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
+              />
+              <input
+                value={newAgentCmd}
+                onChange={(e) => setNewAgentCmd(e.target.value)}
+                placeholder="命令路径（如 gemini / my-agent）"
+                className="px-2.5 py-2 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
+              />
+              <input
+                value={newAgentArgs}
+                onChange={(e) => setNewAgentArgs(e.target.value)}
+                placeholder="参数（如 --acp）"
+                className="px-2.5 py-2 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
+              />
+              <div className="flex gap-2">
+                <select
+                  value={newAgentProto}
+                  onChange={(e) => setNewAgentProto(e.target.value as 'acp' | 'cli')}
+                  className="flex-1 px-2 py-2 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
+                >
+                  <option value="acp">标准 ACP</option>
+                  <option value="cli">CLI 直调</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={() => void addCustomExternalAgent()}
                   className="inline-flex items-center justify-center px-3 py-2 rounded-lg bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] cursor-pointer"
                 >
                   <Plus className="w-3.5 h-3.5" />

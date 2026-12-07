@@ -210,6 +210,7 @@ const DEFAULT_CONFIG: AppConfig = {
     },
     openclaw: { enabled: false, webhookUrl: '', secret: '' },
   },
+  externalAgents: [],
 };
 
 function generateRemoteToken(): string {

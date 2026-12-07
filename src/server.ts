@@ -371,6 +371,24 @@ async function main() {
     res.json({ metrics: ctx.llm.getMetrics(), budgetAudit: ctx.llm.getBudgetAudit() });
   });
 
+  // External Local Agents (ACP Standard Protocol + Native CLI Discovery & Dispatch)
+  app.get('/api/agents/external', (_req, res) => {
+    res.json({ agents: ctx.externalAgents.listAgents() });
+  });
+
+  app.post('/api/agents/external/run', (req, res) => {
+    const agentId = String(req.body?.agentId || '').trim();
+    const prompt = String(req.body?.prompt || '').trim();
+    const title = String(req.body?.title || `指挥 ${agentId}`).trim();
+    const cwd = req.body?.cwd ? String(req.body.cwd) : undefined;
+    if (!agentId || !prompt) {
+      res.status(400).json({ error: 'agentId 和 prompt 不能为空' });
+      return;
+    }
+    const task = ctx.orchestrator.spawnExternalAgentTask({ agentId, title, prompt, cwd, source: 'web' });
+    res.json({ ok: true, task });
+  });
+
   // =========================================================================
   // Multi-Channel Remote Dispatch Gateway
   // Supports: Generic/Shortcuts/OpenClaw, QQ (OneBot v11/NapCat), WeChat/WeCom, Feishu Events, Telegram Webhook

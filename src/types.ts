@@ -102,6 +102,17 @@ export interface ProactiveConfig {
   authorizedFolders: string[];
 }
 
+export interface ExternalAgentConfig {
+  id: string;
+  name: string;
+  protocol: 'acp' | 'cli';
+  command: string;
+  args: string[];
+  cwd?: string;
+  enabled: boolean;
+  description?: string;
+}
+
 export interface AppConfig {
   version: number;
   userName: string;
@@ -113,6 +124,7 @@ export interface AppConfig {
   budgets: ContextBudgetConfig;
   proactive: ProactiveConfig;
   remote: RemoteChannelConfig;
+  externalAgents?: ExternalAgentConfig[];
 }
 
 export interface ToolCallRecord {

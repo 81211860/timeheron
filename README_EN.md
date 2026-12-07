@@ -14,9 +14,10 @@
 
 ## Highlights
 
-- **Small Working Context, Zero Context Rot**: Inspired by NVIDIA's *You Don't Need Long Context* and AOCI 4-layer progressive memory. A single-exit self-calibrating `ContextBudgetGate` enforces strict token ceilings while EoCC recaps and structured Worker handovers keep reasoning sharp and affordable.
-- **Million-Character Local Memory (`node:sqlite` WAL + FTS5)**: Zero external vector databases. Recalls buried needles across 1.19M characters + 1,200 structured facts in ~7 ms on average.
+- **Small Working Context — Built for Local LLMs (`arXiv:2611.05306`)**: Inspired by NVIDIA's *You Don't Need Long Context* and AOCI 4-layer progressive memory. A single-exit self-calibrating `ContextBudgetGate` enforces strict token ceilings while Boss EoCC recaps and Worker 7-part structured handovers let 32K local models (Ollama / LM Studio / MLX) handle long-horizon tasks without blowing VRAM.
+- **Million-Character Local Memory (`node:sqlite` WAL + FTS5)**: Zero external vector databases. Recalls buried needles across 1.1M+ characters + 1,200 structured facts in milliseconds.
 - **Adaptive Large-Document Cognition Engine**: Dynamically picks between Linked Sniper Search, Elastic Direct Full Read, or Stateful Rolling Ledger + Live Back-Flip based on your model's configured max context window (32K – 1M).
+- **Built-in Official ACP Client (`@agentclientprotocol/sdk`)**: Automatically discovers and launches other local AI agents installed on your machine (**Gemini CLI `--acp`**, **Claude Code**, **Codex CLI**, **OpenCode**, **Goose**, or any custom ACP agent), streaming live progress into the task drawer and routing permissions through TimeHeron's guardrails.
 - **3-Tier Autonomy & 5-Level Thinking Effort**: One-click toggle between `strict` / `balanced` / `autonomous` permissions and `auto` / `off` / `low` / `medium` / `high` reasoning effort across OpenAI/NewAPI, Anthropic, Google Gemini, and Ollama, with collapsible thought traces.
 - **Multi-Channel Remote Control**: Self-hosted mobile web access with automatic PIN lock over public tunnels (`cloudflared` / `tailscale` / `frp`), plus native bidirectional webhooks for **QQ (OneBot v11 / NapCat)**, **WeChat / WeCom**, **Feishu / Lark**, **Telegram**, and **OpenClaw / iOS Shortcuts**.
 
