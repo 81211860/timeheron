@@ -11,6 +11,7 @@ import { BossOrchestratorService } from './plugins/boss-orchestrator.js';
 import { ProactiveIdeasService } from './plugins/proactive-ideas.js';
 import { BotBridgesService } from './plugins/bot-bridges.js';
 import { ExternalAgentsService } from './plugins/acp-agents.js';
+import { McpSkillsService } from './plugins/mcp-skills.js';
 
 export interface MuseKernel {
   ctx: Context;
@@ -31,6 +32,7 @@ export async function bootMuseKernel(dataDir?: string): Promise<MuseKernel> {
   fibers.push(await ctx.plugin(SessionLogService, { dataDir: resolvedDataDir }));
   fibers.push(await ctx.plugin(AociMemoryService, { dataDir: resolvedDataDir }));
   fibers.push(await ctx.plugin(SentinelGateService, { dataDir: resolvedDataDir }));
+  fibers.push(await ctx.plugin(McpSkillsService, { dataDir: resolvedDataDir }));
   fibers.push(await ctx.plugin(ExternalAgentsService));
   fibers.push(await ctx.plugin(ToolboxService, { dataDir: resolvedDataDir }));
   fibers.push(await ctx.plugin(SssmLoopService));
@@ -41,7 +43,7 @@ export async function bootMuseKernel(dataDir?: string): Promise<MuseKernel> {
   // Flush microtasks so dependent Cordis services finish mounting
   await new Promise((r) => setTimeout(r, 50));
 
-  const requiredServices = ['llm', 'docs', 'sessions', 'memory', 'sentinel', 'externalAgents', 'tools', 'sssm', 'orchestrator', 'ideas', 'bridges'] as const;
+  const requiredServices = ['llm', 'docs', 'sessions', 'memory', 'sentinel', 'mcpSkills', 'externalAgents', 'tools', 'sssm', 'orchestrator', 'ideas', 'bridges'] as const;
   for (const svc of requiredServices) {
     if (!(ctx as any)[svc]) {
       throw new Error(`Cordis 服务挂载失败: ctx.${svc} 未就绪`);
@@ -53,6 +55,7 @@ export async function bootMuseKernel(dataDir?: string): Promise<MuseKernel> {
     dataDir: resolvedDataDir,
     stop: async () => {
       ctx.bridges?.stopAll();
+      await ctx.mcpSkills?.disconnectAll();
       ctx.orchestrator?.cancelAllTasks();
       await ctx.memory?.cancelPendingTimers();
       ctx.docs?.close();

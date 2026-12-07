@@ -211,6 +211,7 @@ const DEFAULT_CONFIG: AppConfig = {
     openclaw: { enabled: false, webhookUrl: '', secret: '' },
   },
   externalAgents: [],
+  mcpServers: [],
 };
 
 function generateRemoteToken(): string {

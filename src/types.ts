@@ -102,6 +102,18 @@ export interface ProactiveConfig {
   authorizedFolders: string[];
 }
 
+export interface McpServerConfig {
+  id: string;
+  name: string;
+  transport: 'stdio' | 'http' | 'sse';
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  url?: string;
+  headers?: Record<string, string>;
+  enabled: boolean;
+}
+
 export interface ExternalAgentConfig {
   id: string;
   name: string;
@@ -125,6 +137,7 @@ export interface AppConfig {
   proactive: ProactiveConfig;
   remote: RemoteChannelConfig;
   externalAgents?: ExternalAgentConfig[];
+  mcpServers?: McpServerConfig[];
 }
 
 export interface ToolCallRecord {

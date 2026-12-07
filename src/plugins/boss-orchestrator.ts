@@ -58,7 +58,7 @@ ${safetyRule}
 }
 
 export class BossOrchestratorService extends Service {
-  static inject = ['llm', 'memory', 'sessions', 'sentinel', 'tools', 'sssm', 'externalAgents'];
+  static inject = ['llm', 'memory', 'sessions', 'sentinel', 'tools', 'sssm', 'externalAgents', 'mcpSkills'];
 
   private tasksPath: string;
   private tasks: TaskRecord[] = [];
@@ -299,13 +299,14 @@ export class BossOrchestratorService extends Service {
       const permissionMode = appCfg.permissionMode || 'balanced';
 
       try {
+        const skillsCatalog = this.ctx.mcpSkills.buildCompactSkillsIndex();
         const built = await this.ctx.sssm.buildBossContext(
           this.getStatusBoardMarkdown(),
           buildBossPersonaPrompt(permissionMode, {
             userName: appCfg.userName,
             assistantName: appCfg.assistantName,
             personaStyle: appCfg.personaStyle,
-          }),
+          }) + skillsCatalog,
           message
         );
         recalledMemories = built.recalledMemories || [];

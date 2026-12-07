@@ -132,7 +132,7 @@ function expandHome(p?: string): string {
  * 2. Native Headless CLI fallback (`claude -p`, `codex exec`, etc.) when no ACP adapter is installed.
  */
 export class ExternalAgentsService extends Service {
-  static inject = ['llm', 'sentinel'];
+  static inject = ['llm', 'sentinel', 'mcpSkills'];
 
   constructor(ctx: Context) {
     super(ctx, 'externalAgents');
@@ -393,8 +393,8 @@ export class ExternalAgentsService extends Service {
         opts.onProgress?.(`${agent.name} ACP 握手成功，创建工作会话…`);
         const session = await agentCtx.request('session/new', {
           cwd: workDir,
-          mcpServers: [],
-        });
+          mcpServers: this.ctx.mcpSkills.getAcpMcpServers(),
+        }) as { sessionId: string };
         sessionId = session.sessionId;
 
         opts.onProgress?.(`${agent.name} 正在执行任务…`);

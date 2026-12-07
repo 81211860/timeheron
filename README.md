@@ -28,7 +28,10 @@
 - **小工作窗口，专为本地部署与低成本长任务优化**：单出口自校准硬预算闸门（Hard Context Budget Gate），主厅大总管（EoCC 情节压缩）与后台执行员工（软水位 7 段式 Handover 交接）严格守住上下文水位，32K 本地模型照样稳跑多步长任务。
 - **百万字本地渐进式记忆**：基于 Node 内置 `node:sqlite`（WAL + FTS5 + IDF 加权），零外部向量库依赖，纯本地隐私存储；在 110 万字历史对话与 1200 条结构化事实中毫秒级精准捞针。
 - **自适应大文档认知引擎**：根据你配置的模型最大上下文（32K / 128K / 200K / 1M）与策略，自动在「关联狙击检索」「弹性全文直读」「滚动账本 + 活体回翻」三种模式间切换——再大的合同、代码库或长篇小说也不会出现「只看下半部西游记」的断层遗忘。
-- **内置官方 ACP 客户端，一键指挥本机其他 Agent**：集成 `@agentclientprotocol/sdk`，自动发现并可直接唤起电脑上的 **Gemini CLI (`--acp`)、Claude Code、Codex CLI、OpenCode、Goose** 或任意自定义 ACP 智能体，实时流式追踪进度并统一沿用 TimeHeron 权限模式。
+- **内置官方 ACP 客户端 + MCP 工具扩展 + `SKILL.md` 技能系统**：
+  - **ACP**（`@agentclientprotocol/sdk`）：自动发现并直接唤起本机 **Gemini CLI (`--acp`)、Claude Code、Codex CLI、OpenCode、Goose** 或自定义 ACP 智能体；
+  - **MCP**（`@modelcontextprotocol/sdk`）：原生支持 `stdio` / `Streamable HTTP` / `SSE` MCP Server，一键粘贴导入标准 `mcpServers` JSON，工具自动同步给大总管、后台员工与 ACP 会话；
+  - **Skills**：自动发现 `skills/*/SKILL.md` 与 `data/skills/*/SKILL.md` 技能包，按需渐进读取，不膨胀基础上下文。
 - **三档自主权限 + 全渠道思考等级**：支持「保守确认 / 标准护栏 / 完全自主无限制」一键切换；支持 OpenAI / NewAPI、Anthropic (Claude)、Google Gemini、Ollama 的 5 档思考强度调节与默认折叠思考链。
 - **全场景免穿透远程派活**：首页一键 **个人微信 ClawBot 扫码直连（官方 iLink 协议，免公网穿透）**，同时支持 **QQ 官方 WebSocket 免穿透直连**、**Telegram 长轮询**、**飞书自建应用（AES + 1v1 双向）**、**企业微信自建应用** 与手机网页穿透 PIN 锁屏。
 

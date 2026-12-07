@@ -21,6 +21,7 @@
     "@agentclientprotocol/sdk": "^2.12.1",
     "@deepseek-ai/cordis": "^4.1.0",
     "@mariozechner/pi-coding-agent": "^0.73.1",
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "@types/qrcode": "^1.5.6",
     "cheerio": "^1.0.0",
     "cors": "^2.8.5",

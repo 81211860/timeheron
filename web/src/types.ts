@@ -21,6 +21,36 @@ export interface RoleRouteConfig {
   thinkingLevel?: ThinkingLevel;
 }
 
+export interface McpServerConfig {
+  id: string;
+  name: string;
+  transport: 'stdio' | 'http' | 'sse';
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  url?: string;
+  headers?: Record<string, string>;
+  enabled: boolean;
+}
+
+export interface McpServerRuntimeStatus {
+  id: string;
+  name: string;
+  transport: 'stdio' | 'http' | 'sse';
+  enabled: boolean;
+  connected: boolean;
+  toolCount: number;
+  tools: Array<{ name: string; description: string }>;
+  lastError?: string;
+}
+
+export interface SkillSummary {
+  name: string;
+  description: string;
+  source: 'workspace' | 'user';
+  filePath: string;
+}
+
 export interface ExternalAgentConfig {
   id: string;
   name: string;
@@ -113,6 +143,7 @@ export interface AppConfig {
     openclaw: { enabled: boolean; webhookUrl: string; secret: string };
   };
   externalAgents?: ExternalAgentConfig[];
+  mcpServers?: McpServerConfig[];
 }
 
 export interface SessionTurn {

@@ -39,7 +39,7 @@ export interface ToolboxConfig {
 const SYSTEM_CHROME_PATH = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 
 export class ToolboxService extends Service {
-  static inject = ['memory', 'sessions', 'sentinel', 'llm', 'docs'];
+  static inject = ['memory', 'sessions', 'sentinel', 'llm', 'docs', 'mcpSkills'];
 
   private artifactsDir: string;
   private artifactsIndexPath: string;
@@ -156,6 +156,20 @@ export class ToolboxService extends Service {
               offset: { type: 'number', description: '可选：分页偏移，默认 0' },
             },
             required: ['volume'],
+          },
+        },
+      },
+      {
+        type: 'function',
+        function: {
+          name: 'read_skill',
+          description: '按名称读取已安装的本地技能包（SKILL.md）详细步骤，按需渐进加载',
+          parameters: {
+            type: 'object',
+            properties: {
+              name: { type: 'string', description: '技能名称，如 daily-briefing' },
+            },
+            required: ['name'],
           },
         },
       },
@@ -467,13 +481,15 @@ export class ToolboxService extends Service {
       'doc_inspect',
       'doc_search_linked',
       'artifact_create',
+      'read_skill',
     ]);
     if (permissionMode === 'autonomous') {
       allowed.add('fs_write_user');
       allowed.add('fs_move_rename');
       allowed.add('fs_delete_permanent');
     }
-    return this.getWorkerToolDefinitions().filter((t) => allowed.has(t.function.name));
+    const base = this.getWorkerToolDefinitions().filter((t) => allowed.has(t.function.name));
+    return [...base, ...this.ctx.mcpSkills.getMcpToolDefinitions()];
   }
 
   /**
@@ -718,6 +734,20 @@ export class ToolboxService extends Service {
           text: Type.String(),
         })
       ),
+      makeCustomTool(
+        'read_skill',
+        '读取技能',
+        '按名称读取本地 SKILL.md 技能说明书详细步骤',
+        Type.Object({ name: Type.String({ description: '技能名称' }) })
+      ),
+      ...this.ctx.mcpSkills.getMcpToolDefinitions().map((mcpDef) =>
+        makeCustomTool(
+          mcpDef.function.name,
+          mcpDef.function.name,
+          mcpDef.function.description,
+          mcpDef.function.parameters as any
+        )
+      ),
     ];
   }
 
@@ -744,7 +774,22 @@ export class ToolboxService extends Service {
     }
 
     try {
+      if (this.ctx.mcpSkills.isMcpTool(toolName)) {
+        return await this.ctx.mcpSkills.callMcpTool(toolName, args, {
+          taskId: tctx.taskId,
+          taskTitle: hooks?.taskTitle,
+        });
+      }
       switch (toolName) {
+        case 'read_skill': {
+          const name = String(args.name || '').trim();
+          const skill = this.ctx.mcpSkills.readSkill(name);
+          if (!skill) {
+            const avail = this.ctx.mcpSkills.listSkills().map((s) => s.name).join(', ') || '无';
+            return `未找到名为「${name}」的技能。当前已安装技能：${avail}`;
+          }
+          return `# Skill: ${skill.name}\n\n${skill.body.slice(0, 6000)}`;
+        }
         case 'memory_read_volume': {
           const vol = String(args.volume || 'root');
           if (vol === 'root') return this.ctx.memory.readRoot().slice(0, 2400);

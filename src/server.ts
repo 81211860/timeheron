@@ -359,6 +359,9 @@ async function main() {
     ctx.llm.updateConfig(req.body || {});
     ctx.ideas.startScheduler();
     ctx.bridges.syncBridges();
+    if (req.body?.mcpServers) {
+      void ctx.mcpSkills.syncServers().catch(() => undefined);
+    }
     res.json({ config: ctx.llm.getSanitizedConfig() });
   });
 
@@ -915,8 +918,42 @@ async function main() {
     res.json({ ok: true, config: ctx.llm.getSanitizedConfig() });
   });
 
-  // Auto-start any configured zero-tunnel bot bridges (WeChat ClawBot / QQ WS / Telegram Polling)
+  // MCP (Model Context Protocol) Servers & Progressive SKILL.md Skills
+  app.get('/api/mcp/status', (_req, res) => {
+    res.json({
+      servers: ctx.mcpSkills.getServerStatuses(),
+      skills: ctx.mcpSkills.listSkills().map((s) => ({
+        name: s.name,
+        description: s.description,
+        source: s.source,
+        filePath: s.filePath,
+      })),
+    });
+  });
+
+  app.post('/api/mcp/sync', async (_req, res) => {
+    const servers = await ctx.mcpSkills.syncServers();
+    res.json({ ok: true, servers });
+  });
+
+  app.post('/api/mcp/import-json', async (req, res) => {
+    const raw = String(req.body?.json || '').trim();
+    if (!raw) {
+      res.status(400).json({ ok: false, error: '请粘贴 mcpServers JSON 配置' });
+      return;
+    }
+    const result = ctx.mcpSkills.importStandardMcpJson(raw);
+    if (!result.ok) {
+      res.status(400).json(result);
+      return;
+    }
+    const servers = await ctx.mcpSkills.syncServers();
+    res.json({ ok: true, imported: result.imported, servers, config: ctx.llm.getSanitizedConfig() });
+  });
+
+  // Auto-start any configured zero-tunnel bot bridges & enabled MCP servers
   ctx.bridges.syncBridges();
+  void ctx.mcpSkills.syncServers().catch(() => undefined);
 
   // Serve built React frontend in production
   const webDist = path.join(ROOT_DIR, 'web', 'dist');

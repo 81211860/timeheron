@@ -13,14 +13,18 @@ import {
   Terminal,
   RefreshCw,
   Trash2,
+  Plug,
+  BookOpen,
 } from 'lucide-react';
 import type {
   AppConfig,
   DiscoveredExternalAgent,
   ExternalAgentConfig,
+  McpServerRuntimeStatus,
   PermissionMode,
   ProviderConfig,
   RoleKey,
+  SkillSummary,
   ThinkingLevel,
   UsageMetrics,
 } from '../types';
@@ -47,6 +51,63 @@ export function SettingsCenter({
   const [newAgentArgs, setNewAgentArgs] = useState('--acp');
   const [newAgentProto, setNewAgentProto] = useState<'acp' | 'cli'>('acp');
 
+  const [mcpStatuses, setMcpStatuses] = useState<McpServerRuntimeStatus[]>([]);
+  const [skillsList, setSkillsList] = useState<SkillSummary[]>([]);
+  const [mcpSyncing, setMcpSyncing] = useState(false);
+  const [mcpJsonInput, setMcpJsonInput] = useState('');
+  const [mcpImportMsg, setMcpImportMsg] = useState('');
+
+  const loadMcpAndSkills = async () => {
+    try {
+      const r = await fetch('/api/mcp/status');
+      const d = await r.json();
+      if (Array.isArray(d.servers)) setMcpStatuses(d.servers);
+      if (Array.isArray(d.skills)) setSkillsList(d.skills);
+    } catch {
+      // ignore
+    }
+  };
+
+  const syncMcpNow = async () => {
+    setMcpSyncing(true);
+    try {
+      const r = await fetch('/api/mcp/sync', { method: 'POST' });
+      const d = await r.json();
+      if (Array.isArray(d.servers)) setMcpStatuses(d.servers);
+    } finally {
+      setMcpSyncing(false);
+    }
+  };
+
+  const handleImportMcpJson = async () => {
+    if (!mcpJsonInput.trim()) return;
+    setMcpImportMsg('');
+    setMcpSyncing(true);
+    try {
+      const r = await fetch('/api/mcp/import-json', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ json: mcpJsonInput }),
+      });
+      const d = await r.json();
+      if (d.ok) {
+        setMcpImportMsg(`已导入 ${d.imported} 个 MCP Server 并完成连接检测`);
+        setMcpJsonInput('');
+        if (Array.isArray(d.servers)) setMcpStatuses(d.servers);
+        if (d.config) await onSaveConfig({ mcpServers: d.config.mcpServers });
+      } else {
+        setMcpImportMsg(d.error || '导入失败');
+      }
+    } finally {
+      setMcpSyncing(false);
+    }
+  };
+
+  const removeMcpServer = async (id: string) => {
+    await onSaveConfig({ mcpServers: (config?.mcpServers || []).filter((s) => s.id !== id) });
+    setTimeout(() => void loadMcpAndSkills(), 300);
+  };
+
   const scanExternalAgents = async () => {
     setScanningAgents(true);
     try {
@@ -60,6 +121,7 @@ export function SettingsCenter({
 
   useEffect(() => {
     void scanExternalAgents();
+    void loadMcpAndSkills();
   }, []);
 
   if (!config) return <div className="p-6 text-xs text-[var(--text-muted)]">加载设置中…</div>;
@@ -679,6 +741,112 @@ export function SettingsCenter({
                   <Plus className="w-3.5 h-3.5" />
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+
+        {/* MCP Servers & Progressive SKILL.md Skills */}
+        <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-5 space-y-4 shadow-[var(--shadow-card)]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-sm font-semibold text-[var(--text-main)] inline-flex items-center gap-1.5">
+                <Plug className="w-4 h-4 text-[var(--sage)]" /> MCP 工具扩展与 Skills 技能包
+              </div>
+              <div className="text-xs text-[var(--text-muted)] mt-0.5">
+                支持官方 MCP 协议（stdio / Streamable HTTP / SSE，兼容社区通用 mcpServers JSON 导入）与按需渐进加载的 SKILL.md 技能包
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                void syncMcpNow();
+                void loadMcpAndSkills();
+              }}
+              disabled={mcpSyncing}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] hover:border-[var(--accent)] text-xs text-[var(--text-secondary)] cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${mcpSyncing ? 'animate-spin' : ''}`} /> 刷新连接
+            </button>
+          </div>
+
+          {mcpStatuses.length > 0 && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
+              {mcpStatuses.map((srv) => (
+                <div
+                  key={srv.id}
+                  className="p-3 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] flex items-start justify-between gap-2"
+                >
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="font-semibold text-[var(--text-main)]">{srv.name}</span>
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--bg-surface)] border border-[var(--border-soft)] text-[var(--text-muted)] uppercase">
+                        {srv.transport}
+                      </span>
+                      <span
+                        className={`text-[10px] px-1.5 py-0.5 rounded-full font-medium ${
+                          srv.connected
+                            ? 'bg-[var(--sage-soft)] text-[var(--sage)]'
+                            : 'bg-[var(--bg-subtle)] text-[var(--text-muted)]'
+                        }`}
+                      >
+                        {srv.connected ? `已连接 · ${srv.toolCount} 个工具` : '未连接'}
+                      </span>
+                    </div>
+                    {srv.lastError && <div className="text-[11px] text-red-500 break-all">{srv.lastError}</div>}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void removeMcpServer(srv.id)}
+                    className="p-1 text-[var(--text-muted)] hover:text-red-500 cursor-pointer shrink-0"
+                    title="移除该 MCP Server"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div className="p-4 rounded-xl border border-dashed border-[var(--border-strong)] space-y-2 text-xs">
+            <div className="font-semibold text-[var(--text-main)]">一键导入标准 MCP 配置（兼容 Claude Desktop / Cursor 格式）</div>
+            <textarea
+              rows={3}
+              value={mcpJsonInput}
+              onChange={(e) => setMcpJsonInput(e.target.value)}
+              placeholder={'{\n  "mcpServers": {\n    "filesystem": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/dir"] }\n  }\n}'}
+              className="w-full p-2.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)] font-mono text-[11px]"
+            />
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] text-[var(--text-muted)]">{mcpImportMsg || '连上后工具自动同步给大总管、后台员工与 ACP 外部 Agent'}</span>
+              <button
+                type="button"
+                onClick={() => void handleImportMcpJson()}
+                disabled={mcpSyncing || !mcpJsonInput.trim()}
+                className="px-3 py-1.5 rounded-lg bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] disabled:opacity-40 cursor-pointer"
+              >
+                导入并连接
+              </button>
+            </div>
+          </div>
+
+          <div className="pt-2 border-t border-[var(--border-soft)] space-y-2 text-xs">
+            <div className="font-medium text-[var(--text-main)] inline-flex items-center gap-1.5">
+              <BookOpen className="w-3.5 h-3.5 text-[var(--accent)]" /> 已加载的本地技能包（SKILL.md · {skillsList.length} 个）
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {skillsList.map((sk) => (
+                <div
+                  key={sk.name}
+                  className="px-3 py-1.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-soft)] text-xs"
+                  title={sk.filePath}
+                >
+                  <span className="font-semibold text-[var(--text-main)]">{sk.name}</span>
+                  <span className="text-[var(--text-muted)] ml-1.5">{sk.description}</span>
+                </div>
+              ))}
+            </div>
+            <div className="text-[11px] text-[var(--text-muted)]">
+              将任意兼容的 <code>SKILL.md</code> 技能文件夹放入本地 <code>data/skills/</code> 或 <code>skills/</code> 目录即可自动发现，采用按需渐进加载，不占基础上下文。
             </div>
           </div>
         </div>
