@@ -1,8 +1,33 @@
 {
   "name": "timeheron",
   "version": "1.0.0",
-  "description": "TimeHeron (时间鹤) — Local-first personal AI assistant with small working context, million-character progressive memory, adaptive large-document cognition, and multi-channel remote dispatch",
+  "description": "TimeHeron (时间鹤) — 本地优先的私人 AI 助理 | Local-First Personal AI Assistant: 24K short-context long tasks, 1M-char local SQLite memory, WeChat/QQ/Telegram remote control, built-in browser, MCP/ACP/Skills",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/81211860/timeheron.git"
+  },
+  "homepage": "https://github.com/81211860/timeheron#readme",
+  "bugs": {
+    "url": "https://github.com/81211860/timeheron/issues"
+  },
+  "keywords": [
+    "ai-assistant",
+    "personal-ai",
+    "ai-agent",
+    "local-first",
+    "short-context",
+    "ollama",
+    "sqlite",
+    "wechat-bot",
+    "mcp",
+    "acp",
+    "electron",
+    "AI助理",
+    "私人AI助理",
+    "时间鹤",
+    "TimeHeron"
+  ],
   "type": "module",
   "main": "desktop/main.mjs",
   "engines": {
