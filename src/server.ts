@@ -230,12 +230,16 @@ async function main() {
 
   app.get('/api/uploads/:filename', (req, res) => {
     const safeName = path.basename(req.params.filename);
+    if (safeName.startsWith('.')) {
+      res.status(404).send('Not found');
+      return;
+    }
     const target = path.resolve(uploadsDir, safeName);
     if (!target.startsWith(path.resolve(uploadsDir) + path.sep) || !fs.existsSync(target)) {
       res.status(404).send('Not found');
       return;
     }
-    res.sendFile(target);
+    res.sendFile(target, { dotfiles: 'allow' });
   });
 
   // Tasks & Handovers
@@ -295,7 +299,7 @@ async function main() {
       res.status(404).send('Not found');
       return;
     }
-    res.sendFile(data.record.filePath);
+    res.sendFile(data.record.filePath, { dotfiles: 'allow' });
   });
 
   // Sentinel Approvals & Audit
@@ -1131,7 +1135,7 @@ async function main() {
       return;
     }
     res.setHeader('Cache-Control', 'no-store');
-    res.sendFile(p);
+    res.sendFile(p, { dotfiles: 'allow' });
   });
 
   // Auto-start any configured zero-tunnel bot bridges & enabled MCP servers
@@ -1144,7 +1148,7 @@ async function main() {
     app.use(express.static(webDist));
     app.get('/{*splat}', (req, res, next) => {
       if (req.path.startsWith('/api/')) return next();
-      res.sendFile(path.join(webDist, 'index.html'));
+      res.sendFile(path.join(webDist, 'index.html'), { dotfiles: 'allow' });
     });
   } else {
     app.get('/', (_req, res) => {
