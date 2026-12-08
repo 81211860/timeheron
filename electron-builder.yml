@@ -1,0 +1,62 @@
+appId: ai.timeheron.desktop
+productName: TimeHeron
+copyright: Copyright © 2026 TimeHeron Contributors
+asar: false
+directories:
+  output: release
+  buildResources: build
+files:
+  - dist/**/*
+  - web/dist/**/*
+  - desktop/**/*
+  - skills/**/*
+  - build/**/*
+  - package.json
+  - node_modules/**/*
+  - "!**/*.map"
+  - "!**/node_modules/*/{CHANGELOG.md,README.md,README,readme.md,readme}"
+  - "!**/node_modules/*/{test,__tests__,tests,powered-test,example,examples}"
+  - "!**/node_modules/electron/**"
+  - "!**/node_modules/electron-builder/**"
+  - "!**/node_modules/@types/**"
+  - "!**/node_modules/typescript/**"
+  - "!**/node_modules/tsx/**"
+mac:
+  category: public.app-category.productivity
+  icon: build/icon.png
+  identity: null
+  target:
+    - dmg
+  artifactName: "TimeHeron-${version}-${arch}.${ext}"
+  darkModeSupport: true
+dmg:
+  title: "TimeHeron 时间鹤"
+  contents:
+    - x: 140
+      y: 180
+    - x: 400
+      y: 180
+      type: link
+      path: /Applications
+win:
+  icon: build/icon.png
+  target:
+    - target: nsis
+      arch:
+        - x64
+  artifactName: "TimeHeron-Setup-${version}-${arch}.${ext}"
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: TimeHeron
+  installerLanguages:
+    - zh_CN
+    - en_US
+linux:
+  icon: build/icon.png
+  category: Utility
+  target:
+    - AppImage
+  artifactName: "TimeHeron-${version}-${arch}.${ext}"

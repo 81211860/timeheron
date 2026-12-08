@@ -4,6 +4,7 @@
   "description": "TimeHeron (时间鹤) — Local-first personal AI assistant with small working context, million-character progressive memory, adaptive large-document cognition, and multi-channel remote dispatch",
   "license": "MIT",
   "type": "module",
+  "main": "desktop/main.mjs",
   "engines": {
     "node": ">=22.13.0"
   },
@@ -15,6 +16,11 @@
     "build:web": "npm --prefix web run build",
     "build": "npm run build:backend && npm run build:web",
     "start": "node dist/server.js",
+    "desktop:icons": "npm run build:backend && node desktop/generate-icons.mjs",
+    "desktop:dev": "npm run build && electron .",
+    "pack:mac": "npm run build && electron-builder --mac dmg --publish never",
+    "pack:win": "npm run build && electron-builder --win nsis --publish never",
+    "pack:linux": "npm run build && electron-builder --linux AppImage --publish never",
     "test:e2e": "tsx tests/e2e.test.ts"
   },
   "dependencies": {
@@ -37,6 +43,8 @@
     "@types/express": "^5.0.0",
     "@types/multer": "^1.4.12",
     "@types/node": "^22.10.0",
+    "electron": "^45.6.1",
+    "electron-builder": "^26.18.0",
     "tsx": "^4.19.2",
     "typescript": "^5.7.2"
   }

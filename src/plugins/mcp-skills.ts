@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Context, Service } from '@deepseek-ai/cordis';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -90,7 +91,8 @@ export class McpSkillsService extends Service {
   constructor(ctx: Context, public pluginConfig: McpSkillsPluginConfig) {
     super(ctx, 'mcpSkills');
     this.userSkillsDir = path.join(pluginConfig.dataDir, 'skills');
-    this.workspaceSkillsDir = pluginConfig.workspaceSkillsDir || path.resolve(process.cwd(), 'skills');
+    const pkgRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+    this.workspaceSkillsDir = pluginConfig.workspaceSkillsDir || path.join(pkgRoot, 'skills');
     fs.mkdirSync(this.userSkillsDir, { recursive: true });
     ctx.effect(() => () => {
       this.disposed = true;

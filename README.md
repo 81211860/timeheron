@@ -32,7 +32,9 @@
   - **ACP**（`@agentclientprotocol/sdk`）：自动发现并直接唤起本机 **Gemini CLI (`--acp`)、Claude Code、Codex CLI、OpenCode、Goose** 或自定义 ACP 智能体；
   - **MCP**（`@modelcontextprotocol/sdk`）：原生支持 `stdio` / `Streamable HTTP` / `SSE` MCP Server，一键粘贴导入标准 `mcpServers` JSON，工具自动同步给大总管、后台员工与 ACP 会话；
   - **Skills**：自动发现 `skills/*/SKILL.md` 与 `data/skills/*/SKILL.md` 技能包，按需渐进读取，不膨胀基础上下文。
-- **三档自主权限 + 全渠道思考等级**：支持「保守确认 / 标准护栏 / 完全自主无限制」一键切换；支持 OpenAI / NewAPI、Anthropic (Claude)、Google Gemini、Ollama 的 5 档思考强度调节与默认折叠思考链。
+- **三档自主权限 + 全渠道思考等级 + 原生多模态**：支持「保守确认 / 标准护栏 / 完全自主无限制」一键切换；支持 5 档思考强度与折叠思考链；原生支持**图片视觉理解（上传 / `Cmd+V` 贴截图 / 拖拽 / 微信发图）、浏览器语音输入**。
+- **内置持久化浏览器控制中心**：自动识别 macOS / Windows / Linux 本机 Chrome / Edge / Chromium，保留 Cookie 与登录态，支持一键弹出可见桌面窗口扫码登录 + `[e1]/[e2]` 精简元素编号多步操控与实时画面预览。
+- **轻量版 Creator Mode + Cordis 热插拔插件 + 定时闹钟 + 中途纠偏**：可在对话中让助理自造 `SKILL.md` 技能与 `.mjs` 本地插件免重启热挂载（停用零残留）；支持自然语言一次性提醒与 5 位 Cron 周期任务并推送到微信；支持后台任务运行中随时「插嘴纠偏」。
 - **全场景免穿透远程派活**：首页一键 **个人微信 ClawBot 扫码直连（官方 iLink 协议，免公网穿透）**，同时支持 **QQ 官方 WebSocket 免穿透直连**、**Telegram 长轮询**、**飞书自建应用（AES + 1v1 双向）**、**企业微信自建应用** 与手机网页穿透 PIN 锁屏。
 
 ---
@@ -86,10 +88,19 @@ node benchmarks/haystack-1m.mjs
 
 ## 快速开始
 
-### 环境要求
-- **Node.js ≥ 22.13**（使用 Node 原生内置 `node:sqlite`，无需编译 C++ 插件）
+### 方式一：开箱即用桌面安装包（推荐，无需安装 Node.js）
 
-### 三步启动
+直接前往 **GitHub Releases** 下载对应系统的桌面安装包，双击安装即可运行（内置完整引擎与系统托盘后台常驻，关窗后微信消息与定时任务仍持续在线）：
+
+- **macOS**：`TimeHeron-*-arm64.dmg`（Apple Silicon M 系列）或 `TimeHeron-*-x64.dmg`（Intel）
+- **Windows**：`TimeHeron-Setup-*-x64.exe`（一键向导安装，支持中文界面）
+- **Linux**：`TimeHeron-*-x86_64.AppImage`（双击即用）
+
+> 从源码自己打包桌面安装包：`npm run pack:mac` / `npm run pack:win` / `npm run pack:linux`
+
+### 方式二：源码启动（开发者 / 服务器部署）
+
+- 环境要求：**Node.js ≥ 22.13**（使用 Node 原生内置 `node:sqlite`，无需编译 C++ 插件）
 
 ```bash
 # 1. 克隆仓库
@@ -100,7 +111,7 @@ cd timeheron
 npm run setup
 npm run build
 
-# 3. 启动本地服务
+# 3. 启动本地服务（或 npm run desktop:dev 启动桌面窗口）
 npm start
 ```
 

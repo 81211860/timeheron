@@ -22,11 +22,24 @@
   - **MCP (`@modelcontextprotocol/sdk`)**: Supports `stdio`, `Streamable HTTP`, and `SSE` MCP servers with 1-click standard `mcpServers` JSON import, automatically exposing MCP tools to Boss, Worker, and ACP sessions;
   - **Skills**: Auto-discovers `skills/*/SKILL.md` & `data/skills/*/SKILL.md` with progressive on-demand loading (`read_skill`).
 - **3-Tier Autonomy & 5-Level Thinking Effort**: One-click toggle between `strict` / `balanced` / `autonomous` permissions and `auto` / `off` / `low` / `medium` / `high` reasoning effort across OpenAI/NewAPI, Anthropic, Google Gemini, and Ollama, with collapsible thought traces.
-- **Multi-Channel Remote Control**: Self-hosted mobile web access with automatic PIN lock over public tunnels (`cloudflared` / `tailscale` / `frp`), plus native bidirectional webhooks for **QQ (OneBot v11 / NapCat)**, **WeChat / WeCom**, **Feishu / Lark**, **Telegram**, and **OpenClaw / iOS Shortcuts**.
+- **Native Multimodal Input + Built-in Persistent Browser Controller**: Upload/paste (`Cmd+V`)/drag images across OpenAI, Claude, Gemini, Ollama, WeChat & Telegram + browser voice-to-text. Built-in cross-platform Chrome/Edge/Chromium persistent controller preserves login cookies, supports visible-window QR login, live viewport previews, and compact `[e1]/[e2]` element-ref automation.
+- **DSH-Inspired Cordis Hot-Plug Plugins, Creator Mode, Cron Scheduler & Live Steering**: Create `SKILL.md` skills and hot-plug `.mjs` Cordis plugins directly from chat with zero-residue disposal, set natural-language one-shot reminders / 5-field Cron jobs with remote push, and steer running background Workers mid-flight without cancelling.
+- **Multi-Channel Zero-Tunnel Remote Control**: 1-click **Personal WeChat ClawBot QR connect**, **QQ Official WebSocket**, **Telegram Long-Polling**, **Feishu / WeCom**, and PIN-locked mobile web access.
 
 ---
 
 ## Quick Start
+
+### Option 1: Out-of-the-Box Desktop Installer (No Node.js Required)
+
+Download the installer for your OS from **GitHub Releases** — double-click to launch with built-in system tray background persistence:
+- **macOS**: `TimeHeron-*-arm64.dmg` (Apple Silicon) / `TimeHeron-*-x64.dmg` (Intel)
+- **Windows**: `TimeHeron-Setup-*-x64.exe`
+- **Linux**: `TimeHeron-*-x86_64.AppImage`
+
+Build desktop installers locally: `npm run pack:mac` / `npm run pack:win` / `npm run pack:linux`.
+
+### Option 2: Run from Source
 
 Requires **Node.js ≥ 22.13** (uses built-in `node:sqlite`).
 

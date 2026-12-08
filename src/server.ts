@@ -19,14 +19,36 @@ import {
   verifyQqWebhookSignature,
 } from './utils/official-bots.js';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
-const PORT = Number(process.env.TIMEHERON_PORT || process.env.MUSE_PORT || 3800);
-const HOST = process.env.TIMEHERON_HOST || process.env.MUSE_HOST || '127.0.0.1';
 
-async function main() {
-  const kernel = await bootMuseKernel(process.env.TIMEHERON_DATA_DIR || process.env.MUSE_DATA_DIR || path.join(ROOT_DIR, 'data'));
+export interface StartServerOptions {
+  port?: number;
+  host?: string;
+  dataDir?: string;
+  webDistDir?: string;
+}
+
+export interface RunningTimeHeronServer {
+  url: string;
+  port: number;
+  host: string;
+  dataDir: string;
+  stop: () => Promise<void>;
+}
+
+export async function startTimeHeronServer(opts?: StartServerOptions): Promise<RunningTimeHeronServer> {
+  const HOST = opts?.host || process.env.TIMEHERON_HOST || process.env.MUSE_HOST || '127.0.0.1';
+  const requestedPort =
+    opts?.port !== undefined
+      ? opts.port
+      : Number(process.env.TIMEHERON_PORT || process.env.MUSE_PORT || 3800);
+  const kernel = await bootMuseKernel(
+    opts?.dataDir || process.env.TIMEHERON_DATA_DIR || process.env.MUSE_DATA_DIR || path.join(ROOT_DIR, 'data')
+  );
   const { ctx, dataDir } = kernel;
+  let PORT = requestedPort;
 
   const app = express();
   app.use(cors());
@@ -1143,9 +1165,9 @@ async function main() {
   void ctx.mcpSkills.syncServers().catch(() => undefined);
 
   // Serve built React frontend in production
-  const webDist = path.join(ROOT_DIR, 'web', 'dist');
+  const webDist = opts?.webDistDir || path.join(ROOT_DIR, 'web', 'dist');
   if (fs.existsSync(webDist)) {
-    app.use(express.static(webDist));
+    app.use(express.static(webDist, { dotfiles: 'allow' }));
     app.get('/{*splat}', (req, res, next) => {
       if (req.path.startsWith('/api/')) return next();
       res.sendFile(path.join(webDist, 'index.html'), { dotfiles: 'allow' });
@@ -1156,20 +1178,45 @@ async function main() {
     });
   }
 
-  const server = app.listen(PORT, HOST, () => {
-    console.log(`✨ TimeHeron (时间鹤) 私人 AI 助理已就绪: http://${HOST}:${PORT}`);
+  const server = await new Promise<ReturnType<typeof app.listen>>((resolve, reject) => {
+    const srv = app.listen(requestedPort, HOST, () => {
+      const addr = srv.address();
+      if (addr && typeof addr === 'object') {
+        PORT = addr.port;
+      }
+      console.log(`✨ TimeHeron (时间鹤) 私人 AI 助理已就绪: http://${HOST}:${PORT}`);
+      resolve(srv);
+    });
+    srv.once('error', reject);
   });
 
-  const shutdown = async () => {
-    server.close();
+  const stop = async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
     await kernel.stop();
-    process.exit(0);
   };
-  process.on('SIGINT', () => void shutdown());
-  process.on('SIGTERM', () => void shutdown());
+
+  return {
+    url: `http://${HOST}:${PORT}`,
+    port: PORT,
+    host: HOST,
+    dataDir,
+    stop,
+  };
 }
 
-main().catch((err) => {
-  console.error('TimeHeron 启动失败:', err);
-  process.exit(1);
-});
+const isDirectEntry = Boolean(process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename));
+if (isDirectEntry) {
+  startTimeHeronServer()
+    .then((running) => {
+      const shutdown = async () => {
+        await running.stop();
+        process.exit(0);
+      };
+      process.on('SIGINT', () => void shutdown());
+      process.on('SIGTERM', () => void shutdown());
+    })
+    .catch((err) => {
+      console.error('TimeHeron 启动失败:', err);
+      process.exit(1);
+    });
+}
