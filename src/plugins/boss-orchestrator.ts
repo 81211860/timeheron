@@ -912,7 +912,7 @@ export class BossOrchestratorService extends Service {
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
       currentStep: 0,
-      maxSteps: Math.min(12, Math.max(4, input.maxSteps ?? 8)),
+      maxSteps: Math.min(20, Math.max(4, input.maxSteps ?? 8)),
       currentAction: '正在启动隔离执行引擎…',
       activeContextTokens: 0,
       peakContextTokens: 0,

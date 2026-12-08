@@ -727,7 +727,14 @@ export class ConfigLlmService extends Service {
     }
 
     if (opts.tools && opts.tools.length > 0) {
-      body.tools = opts.tools;
+      const seenTools = new Set<string>();
+      const dedupedTools = opts.tools.filter((t) => {
+        const n = t?.function?.name;
+        if (!n || seenTools.has(n)) return false;
+        seenTools.add(n);
+        return true;
+      });
+      body.tools = dedupedTools;
       body.tool_choice = 'auto';
     }
 

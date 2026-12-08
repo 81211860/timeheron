@@ -15,9 +15,12 @@ import { Type } from '@mariozechner/pi-ai';
 import type { AgentTool } from '@mariozechner/pi-agent-core';
 import {
   createBashTool,
+  createEditTool,
   createFindTool,
   createGrepTool,
   createLsTool,
+  createReadTool,
+  createWriteTool,
 } from '@mariozechner/pi-coding-agent';
 import type { ApprovalRequest, ArtifactRecord, ToolContext, ToolDefinition, VolumeName } from '../types.js';
 import { VOLUME_NAMES } from './aoci-memory.js';
@@ -563,7 +566,10 @@ export class ToolboxService extends Service {
     const sandboxDir = this.getTaskSandboxDir(taskId);
     const tctx: ToolContext = { actor: 'worker', sessionId: taskId, taskId };
 
-    // 1. Native Pi coding tools anchored to the isolated sandbox directory
+    // 1. Native Pi coding tools anchored to the isolated sandbox directory (including surgical read/write/edit!)
+    const piRead = createReadTool(sandboxDir);
+    const piWrite = createWriteTool(sandboxDir);
+    const piEdit = createEditTool(sandboxDir);
     const piBash = createBashTool(sandboxDir);
     const piFind = createFindTool(sandboxDir);
     const piGrep = createGrepTool(sandboxDir);
@@ -621,6 +627,9 @@ export class ToolboxService extends Service {
     });
 
     return [
+      wrapPiTool(piRead, '沙盒读取文件'),
+      wrapPiTool(piWrite, '沙盒写入文件'),
+      wrapPiTool(piEdit, '沙盒精准局部修改'),
       wrapPiTool(piBash, '沙盒终端 (Python/Node/Shell)'),
       wrapPiTool(piGrep, '内容搜索'),
       wrapPiTool(piFind, '查找文件'),
@@ -773,18 +782,6 @@ export class ToolboxService extends Service {
         'fs_delete_permanent',
         '删除本地文件/目录',
         '删除指定的本地文件或目录（标准/保守模式下拦截，完全自主模式下可直接执行，系统根目录与主目录受保护）',
-        Type.Object({ path: Type.String() })
-      ),
-      makeCustomTool(
-        'fs_move_rename',
-        '移动/重命名文件',
-        '移动或重命名本地文件（🟡黄灯，需主人确认）',
-        Type.Object({ from: Type.String(), to: Type.String() })
-      ),
-      makeCustomTool(
-        'fs_delete_permanent',
-        '删除本地文件',
-        '永久删除本地文件（🔴红灯拦截）',
         Type.Object({ path: Type.String() })
       ),
       makeCustomTool(

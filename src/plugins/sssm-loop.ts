@@ -502,11 +502,11 @@ ${snippetText.slice(-9000)}`;
     let awaitingDigestion = false;
     let lastBurstToolId = '';
 
-    // Pre-execution engineering quotas for deterministic 4-6 step convergence!
+    // Scale wall-clock budget with maxSteps so normal research stays snappy (3m) while multi-file coding runs have room (7m)
     const taskStartedAt = Date.now();
     const MAX_SEARCH_CALLS = 4;
     const MAX_FETCH_CALLS = 4;
-    const MAX_WALL_MS = 180_000;
+    const MAX_WALL_MS = effectiveMaxSteps >= 12 ? 420_000 : 180_000;
     let searchCallsUsed = 0;
     let fetchCallsUsed = 0;
     const seenSearchKeys = new Set<string>();
@@ -645,9 +645,13 @@ ${snippetText.slice(-9000)}`;
             );
             if (brief) {
               currentHandover = brief;
+              const steeringAnchor =
+                task.steeringLog && task.steeringLog.length > 0
+                  ? `\n\n## 用户中途补充/纠偏要求（同样严禁遗忘）\n${task.steeringLog.map((s, idx) => `${idx + 1}. ${s.text}`).join('\n')}`
+                  : '';
               const resetUserMsg: PiMessage = {
                 role: 'user',
-                content: `## 原始任务目标（严禁擅自更改）\n${task.goal}\n\n## 当前进度：第 ${currentStep}/${effectiveMaxSteps} 步\n## 软压缩交接状态 (v${brief.version}，前面已消化的冗长过程已卸货归档)\n${brief.rawMarkdown}\n\n请基于以上已核实的结论与坐标继续完成任务；若核心目标已全部完成，请立即调用 artifact_create（如任务需要）并给出最终用户答复。`,
+                content: `## 原始任务目标（严禁擅自更改）\n${task.goal}${steeringAnchor}\n\n## 当前进度：第 ${currentStep}/${effectiveMaxSteps} 步\n## 软压缩交接状态 (v${brief.version}，前面已消化的冗长过程已卸货归档)\n${brief.rawMarkdown}\n\n请基于以上已核实的结论与坐标继续完成任务；若核心目标已全部完成，请立即调用 artifact_create（如任务需要）并给出最终用户答复。`,
                 timestamp: Date.now(),
               };
               const compactedSlice: PiMessage[] =
@@ -707,18 +711,6 @@ ${snippetText.slice(-9000)}`;
             block: true,
             reason: '已进入收尾交付阶段，禁止继续发起新的网络检索/抓取。请立刻基于当前已核验材料调用 artifact_create（如任务需要）并直接输出最终中文汇报！',
           };
-        }
-
-        // Prevent exploratory bash loops during closing phase (still allow writing report.md via bash)
-        if (tName === 'bash' && inClosingPhase) {
-          const cmdStr = String((args as any)?.command || '');
-          const isDraftWrite = />\s*[A-Za-z0-9_.\-]+\.(?:md|csv|html|json|txt)|cat\s*<</i.test(cmdStr);
-          if (!isDraftWrite) {
-            return {
-              block: true,
-              reason: '已进入收尾交付阶段，停止额外探索命令，请立即调用 artifact_create 提交成品并给出最终中文汇报！',
-            };
-          }
         }
 
         if (isSearch) {
@@ -1069,20 +1061,21 @@ ${trimmed.slice(0, 3500)}
       .join('\n\n');
 
     const prompt = `你是英伟达《You don't need long context》SSSM 软压缩引擎。
-请把下面已经消化完的阶段轨迹浓缩成一份高密度《任务交接单》（控制在 700 字以内），保留所有关键数字、精准结论、文件路径与 URL 坐标。
-当前进度：第 ${step}/${task.maxSteps} 步。注意：第 1 条“原始目标与硬约束”必须忠实保留下方原始任务目标的核心要求，不可擅自扩写不存在的子目标。
+请把下面已经消化完的阶段轨迹浓缩成一份高密度《任务交接单》（控制在 900 字以内），保留所有关键数字、精准结论、跨文件导出符号/接口契约、文件路径与 URL 坐标。
+当前进度：第 ${step}/${task.maxSteps} 步。注意：第 1 条“原始目标与硬约束”必须忠实保留下方原始任务目标及用户中途补充要求，不可擅自扩写或遗漏约束。
 
 必须包含以下 7 个小标题：
-1. **原始目标与硬约束**
+1. **原始目标与硬约束**（含用户中途追加的纠偏要求）
 2. **已验证的事实与数据**（保留精确数值、坐标、文件名、URL）
 3. **当前进度与已完成子项**
-4. **已生成/修改的文件与构件**
+4. **已生成/修改的文件与导出符号契约**（每个代码文件务必列出关键 export 名称、类名与接口路由，避免后续修改破坏跨文件 import）
 5. **校验结果**
 6. **踩过的坑与失败路线**
 7. **下一步明确动作**
 
 ## 原始任务目标
 ${task.goal}
+${task.steeringLog && task.steeringLog.length > 0 ? `\n## 用户中途补充/纠偏要求\n${task.steeringLog.map((s, i) => `${i + 1}. ${s.text}`).join('\n')}` : ''}
 
 ${extraNote ? `补充状态：${extraNote}\n` : ''}
 ## 已成功保存的正式构件（严禁重复创建）
