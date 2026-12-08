@@ -967,8 +967,9 @@ ${snippetText.slice(-9000)}`;
       artifactPreviewForVerifier = checks.join('\n');
     }
 
-    // LLM semantic goal check
+    // LLM semantic goal check (inject real runtime version & current date so verifier never falsely flags newer Node versions/dates as hallucinated!)
     const prompt = `你是 TimeHeron 的交付质检员。请严格对照「任务原始目标」检验「待交付答案」和「已生成构件内容」是否真正达标。
+当前真实宿主机环境：Node.js ${process.version}（${process.platform}），当前日期：${todayDateStr()}（严禁凭训练语料旧日期误判当前年份或本机 Node 版本为虚构！）。
 
 ## 任务原始目标
 ${task.goal}
