@@ -22,6 +22,7 @@ import {
 import type { ApprovalRequest, ArtifactRecord, ToolContext, ToolDefinition, VolumeName } from '../types.js';
 import { VOLUME_NAMES } from './aoci-memory.js';
 import { shortId } from '../utils/tokens.js';
+import { detectSystemBrowser, expandUserHomePath } from '../utils/platform.js';
 
 const require = createRequire(import.meta.url);
 const pdfParse = require('pdf-parse') as (buf: Buffer) => Promise<{ text: string; numpages: number }>;
@@ -36,10 +37,8 @@ export interface ToolboxConfig {
   dataDir: string;
 }
 
-const SYSTEM_CHROME_PATH = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
-
 export class ToolboxService extends Service {
-  static inject = ['memory', 'sessions', 'sentinel', 'llm', 'docs', 'mcpSkills', 'creator'];
+  static inject = ['memory', 'sessions', 'sentinel', 'llm', 'docs', 'mcpSkills', 'creator', 'browser'];
 
   private artifactsDir: string;
   private artifactsIndexPath: string;
@@ -62,13 +61,14 @@ export class ToolboxService extends Service {
   }
 
   private async getSharedBrowser(): Promise<Browser> {
-    if (!fs.existsSync(SYSTEM_CHROME_PATH)) {
-      throw new Error(`未检测到本机 Chrome (${SYSTEM_CHROME_PATH})`);
+    const detected = detectSystemBrowser();
+    if (!detected) {
+      throw new Error('未检测到本机 Chrome / Edge / Chromium 浏览器（可设置环境变量 TIMEHERON_CHROME_PATH 或运行 npx playwright install chromium）');
     }
     if (!this.sharedBrowserPromise) {
       this.sharedBrowserPromise = chromium
         .launch({
-          executablePath: SYSTEM_CHROME_PATH,
+          executablePath: detected.executablePath,
           headless: true,
           args: ['--no-sandbox', '--disable-gpu'],
         })
@@ -402,6 +402,58 @@ export class ToolboxService extends Service {
       {
         type: 'function',
         function: {
+          name: 'browser_open',
+          description:
+            '在内置持久化浏览器中打开网址（跨平台兼容 Chrome/Edge/Chromium，保留登录态和 Cookie），自动返回页面可交互元素快照（[e1]/[e2]...）与实时截图（绿灯）。如需用户手动扫码登录，可传 headed: true 弹出可见桌面浏览器窗口。',
+          parameters: {
+            type: 'object',
+            properties: {
+              url: { type: 'string', description: '目标网址，如 https://github.com' },
+              headed: { type: 'boolean', description: '可选：true 弹出可见桌面窗口方便用户手动扫码登录，默认保持当前模式' },
+            },
+            required: ['url'],
+          },
+        },
+      },
+      {
+        type: 'function',
+        function: {
+          name: 'browser_snapshot',
+          description: '获取内置持久化浏览器当前页面的精简可交互元素编号（[e1]、[e2]...）、文本节选并刷新实时画面截图（绿灯）',
+          parameters: { type: 'object', properties: {} },
+        },
+      },
+      {
+        type: 'function',
+        function: {
+          name: 'browser_action',
+          description:
+            '在内置持久化浏览器上执行连续多步控制：点击(click)、输入(type/fill)、按键(press)、滚动(scroll)、悬停(hover)、下拉选择(select)、前进(forward)、后退(back)、刷新(reload)、新建/切换/关闭标签页(new_tab/switch_tab/close_tab)、截图(screenshot)或关闭浏览器(close)。优先传快照返回的 ref（如 "e1"），也支持 CSS selector。',
+          parameters: {
+            type: 'object',
+            properties: {
+              action: {
+                type: 'string',
+                enum: ['click', 'type', 'fill', 'press', 'scroll', 'hover', 'select', 'back', 'forward', 'reload', 'wait', 'screenshot', 'new_tab', 'switch_tab', 'close_tab', 'close'],
+              },
+              ref: { type: 'string', description: '元素编号，如 "e1"、"e5"（来自 browser_open / browser_snapshot）' },
+              selector: { type: 'string', description: '可选 CSS 选择器（无 ref 时使用）' },
+              text: { type: 'string', description: 'type/fill 要输入的文字，或 select 要选的选项值' },
+              key: { type: 'string', description: 'press 要按的键，如 Enter、Escape、Tab' },
+              pressEnter: { type: 'boolean', description: 'type/fill 后是否自动按回车提交' },
+              direction: { type: 'string', enum: ['up', 'down'], description: 'scroll 滚动方向' },
+              amount: { type: 'number', description: 'scroll 像素距离，默认 650' },
+              url: { type: 'string', description: 'new_tab 时可选打开的网址' },
+              tabIndex: { type: 'number', description: 'switch_tab / close_tab 的标签页序号（从 0 开始）' },
+              ms: { type: 'number', description: 'wait 等待毫秒数' },
+            },
+            required: ['action'],
+          },
+        },
+      },
+      {
+        type: 'function',
+        function: {
           name: 'browser_browse',
           description: '使用独立隔离 Chrome 浏览器沙盒访问动态渲染网页并提取完整可见文本，可选择截图存档（绿灯）',
           parameters: {
@@ -482,6 +534,9 @@ export class ToolboxService extends Service {
       'doc_search_linked',
       'artifact_create',
       'read_skill',
+      'browser_open',
+      'browser_snapshot',
+      'browser_action',
     ]);
     if (permissionMode === 'autonomous') {
       allowed.add('fs_write_user');
@@ -593,6 +648,39 @@ export class ToolboxService extends Service {
         Type.Object({
           url: Type.String(),
           startChar: Type.Optional(Type.Number()),
+        })
+      ),
+      makeCustomTool(
+        'browser_open',
+        '打开内置浏览器',
+        '在内置持久化浏览器中打开网页（保留 Cookie/登录态），返回 [e1]/[e2] 可交互元素快照；传 headed:true 可弹出可见窗口让用户登录',
+        Type.Object({
+          url: Type.String(),
+          headed: Type.Optional(Type.Boolean()),
+        })
+      ),
+      makeCustomTool(
+        'browser_snapshot',
+        '读取浏览器元素快照',
+        '查看内置浏览器当前页面的可交互元素编号 [e1]/[e2]... 与可见正文（绿灯）',
+        Type.Object({})
+      ),
+      makeCustomTool(
+        'browser_action',
+        '控制内置浏览器',
+        '在内置持久化浏览器中连续执行 click/type/fill/press/scroll/back/forward/new_tab/switch_tab/screenshot/close 等动作（支持 ref 如 "e1"）',
+        Type.Object({
+          action: Type.String({ description: 'click|type|fill|press|scroll|hover|select|back|forward|reload|wait|screenshot|new_tab|switch_tab|close_tab|close' }),
+          ref: Type.Optional(Type.String()),
+          selector: Type.Optional(Type.String()),
+          text: Type.Optional(Type.String()),
+          key: Type.Optional(Type.String()),
+          pressEnter: Type.Optional(Type.Boolean()),
+          direction: Type.Optional(Type.String()),
+          amount: Type.Optional(Type.Number()),
+          url: Type.Optional(Type.String()),
+          tabIndex: Type.Optional(Type.Number()),
+          ms: Type.Optional(Type.Number()),
         })
       ),
       makeCustomTool(
@@ -957,16 +1045,15 @@ export class ToolboxService extends Service {
         }
         case 'fs_write_user': {
           const rawP = String(args.path || '').trim();
-          const expanded = rawP.startsWith('~/') ? path.join(os.homedir(), rawP.slice(2)) : rawP;
-          const target = path.resolve(expanded);
+          const target = expandUserHomePath(rawP);
           const content = String(args.content ?? '');
           fs.mkdirSync(path.dirname(target), { recursive: true });
           fs.writeFileSync(target, content, 'utf8');
           return `✅ 已写入文件：${target}（${content.length} 字符）`;
         }
         case 'fs_move_rename': {
-          const from = path.resolve(String(args.from || ''));
-          const to = path.resolve(String(args.to || ''));
+          const from = expandUserHomePath(String(args.from || ''));
+          const to = expandUserHomePath(String(args.to || ''));
           if (!fs.existsSync(from)) return `源文件不存在：${from}`;
           fs.mkdirSync(path.dirname(to), { recursive: true });
           fs.renameSync(from, to);
@@ -974,11 +1061,14 @@ export class ToolboxService extends Service {
         }
         case 'fs_delete_permanent': {
           const rawP = String(args.path || '').trim();
-          const expanded = rawP.startsWith('~/') ? path.join(os.homedir(), rawP.slice(2)) : rawP;
-          const target = path.resolve(expanded);
+          const target = expandUserHomePath(rawP);
           const home = path.resolve(os.homedir());
-          const protectedRoots = new Set(['/', '/System', '/Users', '/Applications', '/Library', '/usr', '/bin', '/etc', home]);
-          if (!rawP || protectedRoots.has(target)) {
+          const norm = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
+          const protectedRoots = new Set(
+            ['/', '/System', '/Users', '/Applications', '/Library', '/usr', '/bin', '/etc', home, 'C:\\Windows', 'C:\\Users', 'C:\\Program Files']
+              .map((p) => norm(path.resolve(p)))
+          );
+          if (!rawP || target === path.parse(target).root || protectedRoots.has(norm(target))) {
             return `❌ 禁止删除系统关键目录或主目录：${target}`;
           }
           if (!fs.existsSync(target)) {
@@ -999,6 +1089,31 @@ export class ToolboxService extends Service {
         }
         case 'web_fetch': {
           return await this.performWebFetch(String(args.url || ''), Number(args.startChar || 0));
+        }
+        case 'browser_open': {
+          return await this.ctx.browser.performAction({
+            action: 'open',
+            url: String(args.url || ''),
+            headed: args.headed !== undefined ? Boolean(args.headed) : undefined,
+          });
+        }
+        case 'browser_snapshot': {
+          return await this.ctx.browser.performAction({ action: 'snapshot' });
+        }
+        case 'browser_action': {
+          return await this.ctx.browser.performAction({
+            action: String(args.action || 'snapshot') as any,
+            ref: args.ref ? String(args.ref) : undefined,
+            selector: args.selector ? String(args.selector) : undefined,
+            text: args.text !== undefined ? String(args.text) : undefined,
+            key: args.key ? String(args.key) : undefined,
+            pressEnter: Boolean(args.pressEnter),
+            direction: args.direction === 'up' ? 'up' : 'down',
+            amount: args.amount !== undefined ? Number(args.amount) : undefined,
+            url: args.url ? String(args.url) : undefined,
+            tabIndex: args.tabIndex !== undefined ? Number(args.tabIndex) : undefined,
+            ms: args.ms !== undefined ? Number(args.ms) : undefined,
+          });
         }
         case 'browser_browse': {
           return await this.performBrowserBrowse(String(args.url || ''), Boolean(args.screenshot), tctx.taskId);
@@ -1194,8 +1309,8 @@ export class ToolboxService extends Service {
       }
     };
 
-    // 1. Headless Chrome Bing search (reuses single shared browser + isolated page)
-    if (fs.existsSync(SYSTEM_CHROME_PATH)) {
+    // 1. Headless Chrome/Edge Bing search (reuses single shared browser + isolated page)
+    if (detectSystemBrowser()) {
       try {
         const isEnglishQuery = !/[\u4e00-\u9fff]/.test(query);
         let bingItems = await runBingQuery(query, isEnglishQuery);
@@ -1271,8 +1386,8 @@ export class ToolboxService extends Service {
     const title = $('title').text().trim();
     let cleanText = $('body').text().replace(/\s+/g, ' ').trim();
 
-    // Auto fallback to headless Chrome if page looks JS-rendered (< 300 chars)
-    if (cleanText.length < 300 && fs.existsSync(SYSTEM_CHROME_PATH)) {
+    // Auto fallback to headless Chrome/Edge if page looks JS-rendered (< 300 chars)
+    if (cleanText.length < 300 && detectSystemBrowser()) {
       try {
         return await this.performBrowserBrowse(url, false);
       } catch {
@@ -1289,8 +1404,8 @@ export class ToolboxService extends Service {
   }
 
   private async performBrowserBrowse(url: string, takeScreenshot: boolean, taskId?: string): Promise<string> {
-    if (!fs.existsSync(SYSTEM_CHROME_PATH)) {
-      return `未检测到本机 Chrome (${SYSTEM_CHROME_PATH})，已回退建议改用 web_fetch。`;
+    if (!detectSystemBrowser()) {
+      return `未检测到本机 Chrome / Edge / Chromium 浏览器，已回退建议改用 web_fetch。`;
     }
     const browser = await this.getSharedBrowser();
     const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
@@ -1322,11 +1437,12 @@ export class ToolboxService extends Service {
   }
 
   private async performBrowserInteract(url: string, action: string, selector?: string, value?: string): Promise<string> {
-    if (!fs.existsSync(SYSTEM_CHROME_PATH)) {
-      return `未检测到本机 Chrome (${SYSTEM_CHROME_PATH})`;
+    const detected = detectSystemBrowser();
+    if (!detected) {
+      return `未检测到本机 Chrome / Edge / Chromium 浏览器`;
     }
     const browser = await chromium.launch({
-      executablePath: SYSTEM_CHROME_PATH,
+      executablePath: detected.executablePath,
       headless: true,
       args: ['--no-sandbox'],
     });

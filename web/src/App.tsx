@@ -18,6 +18,7 @@ import { MemoryStudio } from './components/MemoryStudio';
 import { PatrolRemote } from './components/PatrolRemote';
 import { SettingsCenter } from './components/SettingsCenter';
 import { ArtifactModal } from './components/ArtifactModal';
+import { BrowserControlModal } from './components/BrowserControlModal';
 import { HeronMark } from './components/HeronMark';
 
 type NavTab = 'chat' | 'memory' | 'tasks' | 'patrol' | 'settings';
@@ -25,6 +26,7 @@ type NavTab = 'chat' | 'memory' | 'tasks' | 'patrol' | 'settings';
 export function App() {
   const [nav, setNav] = useState<NavTab>('chat');
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [browserModalOpen, setBrowserModalOpen] = useState(false);
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     if (typeof window === 'undefined') return 'light';
     return localStorage.getItem('muse_theme') === 'dark' ? 'dark' : 'light';
@@ -498,6 +500,7 @@ export function App() {
               onOpenSettings={() => setNav('settings')}
               wechatConnected={wechatConnected}
               onOpenWechatQr={() => void handleOpenWechatModal()}
+              onOpenBrowser={() => setBrowserModalOpen(true)}
               onSendMessage={handleSendMessage}
               onStop={handleStop}
               onAcceptIdea={handleAcceptIdea}
@@ -751,6 +754,7 @@ export function App() {
           </div>
         </div>
       )}
+      {browserModalOpen && <BrowserControlModal onClose={() => setBrowserModalOpen(false)} />}
     </div>
   );
 }

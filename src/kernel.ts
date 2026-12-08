@@ -14,6 +14,7 @@ import { ExternalAgentsService } from './plugins/acp-agents.js';
 import { McpSkillsService } from './plugins/mcp-skills.js';
 import { PluginCreatorService } from './plugins/plugin-creator.js';
 import { SchedulerService } from './plugins/scheduler.js';
+import { BrowserControllerService } from './plugins/browser-controller.js';
 
 export interface MuseKernel {
   ctx: Context;
@@ -36,6 +37,7 @@ export async function bootMuseKernel(dataDir?: string): Promise<MuseKernel> {
   fibers.push(await ctx.plugin(SentinelGateService, { dataDir: resolvedDataDir }));
   fibers.push(await ctx.plugin(McpSkillsService, { dataDir: resolvedDataDir }));
   fibers.push(await ctx.plugin(PluginCreatorService, { dataDir: resolvedDataDir }));
+  fibers.push(await ctx.plugin(BrowserControllerService, { dataDir: resolvedDataDir }));
   fibers.push(await ctx.plugin(ExternalAgentsService));
   fibers.push(await ctx.plugin(ToolboxService, { dataDir: resolvedDataDir }));
   fibers.push(await ctx.plugin(SssmLoopService));
@@ -47,7 +49,7 @@ export async function bootMuseKernel(dataDir?: string): Promise<MuseKernel> {
   // Flush microtasks so dependent Cordis services finish mounting
   await new Promise((r) => setTimeout(r, 50));
 
-  const requiredServices = ['llm', 'docs', 'sessions', 'memory', 'sentinel', 'mcpSkills', 'creator', 'externalAgents', 'tools', 'sssm', 'orchestrator', 'scheduler', 'ideas', 'bridges'] as const;
+  const requiredServices = ['llm', 'docs', 'sessions', 'memory', 'sentinel', 'mcpSkills', 'creator', 'browser', 'externalAgents', 'tools', 'sssm', 'orchestrator', 'scheduler', 'ideas', 'bridges'] as const;
   for (const svc of requiredServices) {
     if (!(ctx as any)[svc]) {
       throw new Error(`Cordis 服务挂载失败: ctx.${svc} 未就绪`);
@@ -63,6 +65,7 @@ export async function bootMuseKernel(dataDir?: string): Promise<MuseKernel> {
     stop: async () => {
       ctx.bridges?.stopAll();
       ctx.creator?.unloadAll();
+      await ctx.browser?.close();
       await ctx.mcpSkills?.disconnectAll();
       ctx.orchestrator?.cancelAllTasks();
       await ctx.memory?.cancelPendingTimers();

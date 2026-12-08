@@ -19,6 +19,7 @@ import {
   Mic,
   MicOff,
   ImagePlus,
+  Globe,
 } from 'lucide-react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -74,6 +75,7 @@ export function ChatHall({
   onOpenSettings,
   wechatConnected,
   onOpenWechatQr,
+  onOpenBrowser,
   onSendMessage,
   onStop,
   onAcceptIdea,
@@ -100,6 +102,7 @@ export function ChatHall({
   onOpenSettings?: () => void;
   wechatConnected?: boolean;
   onOpenWechatQr?: () => void;
+  onOpenBrowser?: () => void;
   onSendMessage: (msg: string, images?: ImageAttachment[]) => Promise<void>;
   onStop: () => void;
   onAcceptIdea: (id: string) => void;
@@ -318,6 +321,19 @@ export function ChatHall({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          {/* Built-in Persistent Browser Control Pill */}
+          {onOpenBrowser && (
+            <button
+              type="button"
+              onClick={onOpenBrowser}
+              className="inline-flex items-center gap-1.5 h-8 px-3 rounded-full text-xs font-medium whitespace-nowrap text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-main)] transition-colors cursor-pointer"
+              title="打开内置持久化浏览器控制中心（支持可见窗口登录、实时画面预览、多步操作）"
+            >
+              <Globe className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">浏览器</span>
+            </button>
+          )}
+
           {/* Prominent 1-Click WeChat ClawBot QR Connect Pill */}
           {onOpenWechatQr && (
             <button

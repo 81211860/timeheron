@@ -99,7 +99,7 @@ const BUILTIN_EXTERNAL_AGENTS: ExternalAgentConfig[] = [
 function resolveBinaryOnPath(cmd: string): string | undefined {
   if (!cmd) return undefined;
   if (cmd.includes('/') || cmd.includes('\\')) {
-    const expanded = cmd.startsWith('~/') ? path.join(os.homedir(), cmd.slice(2)) : cmd;
+    const expanded = cmd.startsWith('~/') || cmd.startsWith('~\\') ? path.join(os.homedir(), cmd.slice(2)) : cmd;
     return fs.existsSync(expanded) ? expanded : undefined;
   }
   try {
@@ -117,7 +117,7 @@ function expandHome(p?: string): string {
   if (!p || !p.trim()) return process.cwd();
   const trimmed = p.trim();
   if (trimmed === '~') return os.homedir();
-  if (trimmed.startsWith('~/')) return path.join(os.homedir(), trimmed.slice(2));
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) return path.join(os.homedir(), trimmed.slice(2));
   return path.resolve(trimmed);
 }
 
@@ -267,6 +267,7 @@ export class ExternalAgentsService extends Service {
       cwd: workDir,
       stdio: ['pipe', 'pipe', 'pipe'],
       env: process.env,
+      shell: process.platform === 'win32',
     });
 
     let stderrBuf = '';
@@ -463,6 +464,7 @@ export class ExternalAgentsService extends Service {
         cwd: workDir,
         stdio: ['ignore', 'pipe', 'pipe'],
         env: process.env,
+        shell: process.platform === 'win32',
       });
 
       let stdout = '';

@@ -38,6 +38,8 @@ const TOOL_TIERS: Record<string, SafetyTier> = {
   web_fetch: 'green',
   artifact_create: 'green',
   browser_browse: 'green',
+  browser_open: 'green',
+  browser_snapshot: 'green',
   spawn_task: 'green',
   get_task_detail: 'green',
   control_task: 'green',
@@ -52,6 +54,7 @@ const TOOL_TIERS: Record<string, SafetyTier> = {
   fs_write_user: 'yellow',
   fs_move_rename: 'yellow',
   browser_interact: 'yellow',
+  browser_action: 'yellow',
   remote_send_message: 'yellow',
   create_plugin: 'yellow',
   manage_plugin: 'yellow',
@@ -119,7 +122,10 @@ export class SentinelGateService extends Service {
   getTier(toolName: string, args?: Record<string, unknown>, sandboxDir?: string): SafetyTier {
     if (toolName === 'bash' || toolName === 'sandbox_bash') {
       const cmd = String(args?.command || '');
-      if (/\b(rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|sudo\s|mkfs|dd\s+if=|shutdown|reboot)\b/i.test(cmd)) {
+      if (/\b(rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|sudo\s|mkfs|dd\s+if=|shutdown|reboot|diskpart|format\s+[a-z]:)\b/i.test(cmd)) {
+        return 'red';
+      }
+      if (/\b(?:rd|rmdir)\s+\/s\b/i.test(cmd) || /\bRemove-Item\b.*-Recurse/i.test(cmd)) {
         return 'red';
       }
       if (/\brm\s+/.test(cmd) && (!sandboxDir || !cmd.includes(sandboxDir))) {
@@ -135,6 +141,11 @@ export class SentinelGateService extends Service {
         return 'yellow';
       }
       return 'green';
+    }
+    if (toolName === 'browser_action') {
+      const act = String(args?.action || '');
+      const readOnlyActs = new Set(['open', 'snapshot', 'scroll', 'back', 'forward', 'reload', 'wait', 'screenshot', 'new_tab', 'switch_tab', 'close_tab', 'close']);
+      return readOnlyActs.has(act) ? 'green' : 'yellow';
     }
     if ((toolName === 'write' || toolName === 'edit') && sandboxDir) {
       const p = path.resolve(sandboxDir, String(args?.path || ''));
@@ -191,20 +202,50 @@ export class SentinelGateService extends Service {
 
   /**
    * Hard catastrophic self-destruct protection that stays active even in autonomous mode
-   * (prevents wiping `/`, `$HOME`, `/System`, `/Users`, disk formatting, or real payment checkout).
+   * (prevents wiping `/`, `$HOME`, `/System`, `/Users`, Windows system drives/dirs, disk formatting, or real payment checkout).
    */
   private isCatastrophic(toolName: string, args: Record<string, unknown>): boolean {
     if (toolName === 'payment_checkout') return true;
     if (toolName === 'fs_delete_permanent') {
-      const target = path.resolve(String(args.path || ''));
+      const rawPath = String(args.path || '').trim();
+      if (!rawPath) return true;
+      const target = path.resolve(rawPath);
+      const parsed = path.parse(target);
+      // Block filesystem root on any OS (`/` on POSIX, `C:\` / `D:\` on Windows)
+      if (target === parsed.root) return true;
       const home = path.resolve(os.homedir());
-      const protectedRoots = new Set(['/', '/System', '/Users', '/Applications', '/Library', '/usr', '/bin', '/etc', home]);
-      return !String(args.path || '').trim() || protectedRoots.has(target);
+      const norm = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
+      const protectedRoots = new Set(
+        [
+          '/',
+          '/System',
+          '/Users',
+          '/Applications',
+          '/Library',
+          '/usr',
+          '/bin',
+          '/etc',
+          home,
+          process.env.SystemRoot || 'C:\\Windows',
+          process.env.PROGRAMFILES || 'C:\\Program Files',
+          process.env['PROGRAMFILES(X86)'] || 'C:\\Program Files (x86)',
+          'C:\\Users',
+        ]
+          .filter(Boolean)
+          .map((p) => norm(path.resolve(p)))
+      );
+      return protectedRoots.has(norm(target));
     }
     if (toolName === 'bash' || toolName === 'sandbox_bash') {
       const cmd = String(args.command || '');
-      if (/\b(mkfs|dd\s+if=|shutdown|reboot|halt)\b/i.test(cmd)) return true;
+      if (/\b(mkfs|dd\s+if=|shutdown|reboot|halt|diskpart|format\s+[a-z]:)\b/i.test(cmd)) return true;
       if (/\brm\s+-[a-z]*r[a-z]*f?\s+(?:\/(?:\s|$|\*)|~\/?(?:\s|$|\*)|\/Users\/?(?:\s|$)|\/System)/i.test(cmd)) {
+        return true;
+      }
+      if (/\b(?:rd|rmdir)\s+\/s\b.*(?:[a-z]:\\(?:\s|$|windows|users|program\s+files))/i.test(cmd)) {
+        return true;
+      }
+      if (/\bRemove-Item\b.*-Recurse.*(?:[a-z]:\\(?:\s|$|windows|users|program\s+files))/i.test(cmd)) {
         return true;
       }
     }
@@ -219,6 +260,16 @@ export class SentinelGateService extends Service {
     const mode = this.getPermissionMode();
     const tier = this.getTier(toolName, args, meta?.sandboxDir);
     const summary = this.summarizeAction(toolName, args);
+
+    // Always block catastrophic self-destruct actions in EVERY mode (strict / balanced / autonomous)!
+    if (this.isCatastrophic(toolName, args)) {
+      this.appendAudit({ toolName, tier: 'red', decision: 'blocked_red', actionSummary: summary, taskId: meta?.taskId });
+      this.emit('sentinel:blocked', { toolName, summary, taskId: meta?.taskId });
+      return {
+        allowed: false,
+        reason: `🔴 灾难级防误毁拦截：操作「${summary}」涉及系统根目录/主目录或真实支付，禁止执行。`,
+      };
+    }
 
     if (tier === 'green' && !(mode === 'strict' && (toolName === 'bash' || toolName === 'sandbox_bash'))) {
       this.appendAudit({ toolName, tier, decision: 'allowed', actionSummary: summary, taskId: meta?.taskId });

@@ -1091,6 +1091,49 @@ async function main() {
     res.json({ ...out, plugins: ctx.creator.listPlugins() });
   });
 
+  // Built-in Cross-Platform Persistent Browser Controller
+  app.get('/api/browser/status', async (_req, res) => {
+    const status = await ctx.browser.getStatus();
+    res.json({ ok: true, status });
+  });
+
+  app.post('/api/browser/launch', async (req, res) => {
+    try {
+      const headless = req.body?.headless !== false;
+      const url = typeof req.body?.url === 'string' ? req.body.url : undefined;
+      const status = await ctx.browser.launch({ headless, url });
+      res.json({ ok: true, status });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/browser/action', async (req, res) => {
+    try {
+      const output = await ctx.browser.performAction(req.body || { action: 'snapshot' });
+      const status = await ctx.browser.getStatus();
+      res.json({ ok: true, output, status });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/browser/close', async (_req, res) => {
+    await ctx.browser.close();
+    const status = await ctx.browser.getStatus();
+    res.json({ ok: true, status });
+  });
+
+  app.get('/api/browser/screenshot', (_req, res) => {
+    const p = ctx.browser.getLatestScreenshotPath();
+    if (!fs.existsSync(p)) {
+      res.status(404).send('No screenshot yet');
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.sendFile(p);
+  });
+
   // Auto-start any configured zero-tunnel bot bridges & enabled MCP servers
   ctx.bridges.syncBridges();
   void ctx.mcpSkills.syncServers().catch(() => undefined);
