@@ -19,11 +19,11 @@ jobs:
         include:
           - os_label: macOS Apple Silicon (arm64)
             artifact_id: mac-arm64
-            runner: macos-14
+            runner: macos-latest
             pack_cmd: npm run build && npx electron-builder --mac dmg --arm64 --publish never
           - os_label: macOS Intel (x64)
             artifact_id: mac-x64
-            runner: macos-14
+            runner: macos-latest
             pack_cmd: npm run build && npx electron-builder --mac dmg --x64 --publish never
           - os_label: Windows (x64 Setup.exe)
             artifact_id: win-x64
