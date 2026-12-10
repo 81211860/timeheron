@@ -18,17 +18,24 @@ jobs:
       matrix:
         include:
           - os_label: macOS Apple Silicon (arm64)
+            artifact_id: mac-arm64
             runner: macos-14
-            pack_cmd: npm run pack:mac
+            pack_cmd: npm run build && npx electron-builder --mac dmg --arm64 --publish never
           - os_label: macOS Intel (x64)
-            runner: macos-15-intel
-            pack_cmd: npx electron-builder --mac dmg --x64 --publish never
+            artifact_id: mac-x64
+            runner: macos-14
+            pack_cmd: npm run build && npx electron-builder --mac dmg --x64 --publish never
           - os_label: Windows (x64 Setup.exe)
+            artifact_id: win-x64
             runner: windows-latest
             pack_cmd: npm run pack:win
           - os_label: Linux (AppImage)
+            artifact_id: linux-x64
             runner: ubuntu-latest
             pack_cmd: npm run pack:linux
+
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
 
     steps:
       - name: Checkout repository
@@ -49,18 +56,46 @@ jobs:
       - name: Upload Release Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: timeheron-${{ matrix.runner }}
+          name: timeheron-${{ matrix.artifact_id }}
           path: |
             release/*.dmg
             release/*.exe
             release/*.AppImage
-            release/*.blockmap
+          if-no-files-found: error
 
-      - name: Publish to GitHub Release (on tag push)
-        if: startsWith(github.ref, 'refs/tags/v')
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: always() && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all built installers
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-release
+          merge-multiple: true
+
+      - name: List release files
+        run: ls -lh dist-release
+
+      - name: Publish to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          name: "TimeHeron ${{ github.ref_name }} — 时间鹤私人 AI 助理（三端开箱安装包）"
+          body: |
+            ## TimeHeron（时间鹤）${{ github.ref_name }} 桌面安装包
+
+            本地优先的私人 AI 助理（Local-First Personal AI Assistant）：短窗口干大活（24K 甜点区实测全栈交付）、百万字纯本地 SQLite 记忆、微信一键扫码遥控、内置持久化浏览器、MCP / ACP / Skills 开箱即用。
+
+            ### 下载指南 / Downloads
+            - **macOS (Apple Silicon M1/M2/M3/M4)**：`TimeHeron-*-arm64.dmg`
+            - **macOS (Intel)**：`TimeHeron-*-x64.dmg`
+            - **Windows (64位)**：`TimeHeron-Setup-*-x64.exe`
+            - **Linux (x86_64)**：`TimeHeron-*-x86_64.AppImage`
+
+            > **macOS 首次打开提示说明**：因开源版暂未购买 Apple 开发者年费证书，首次双击若提示「无法验证开发者 / 已损坏」，请在终端执行一次 `xattr -cr /Applications/TimeHeron.app` 后即可正常打开（或右键点击图标 → 打开）。
+            > **Windows 首次安装提示说明**：若弹出 Windows SmartScreen 蓝色提示框，点击「更多信息 → 仍要运行」即可。
           files: |
-            release/*.dmg
-            release/*.exe
-            release/*.AppImage
+            dist-release/*.dmg
+            dist-release/*.exe
+            dist-release/*.AppImage
