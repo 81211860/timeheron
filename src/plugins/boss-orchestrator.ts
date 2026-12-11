@@ -121,7 +121,9 @@ export class BossOrchestratorService extends Service {
   }
 
   private saveTasks(): void {
-    fs.writeFileSync(this.tasksPath, JSON.stringify(this.tasks, null, 2), 'utf8');
+    const tmpPath = `${this.tasksPath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(this.tasks, null, 2), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmpPath, this.tasksPath);
   }
 
   listTasks(): TaskRecord[] {
@@ -694,8 +696,12 @@ export class BossOrchestratorService extends Service {
       result = { reply: finalReply, turn: assistantTurn, spawnedTaskIds };
     };
 
-    this.bossChatLock = this.bossChatLock.then(run, run);
-    await this.bossChatLock;
+    const currentTurn = this.bossChatLock.then(run, run);
+    this.bossChatLock = currentTurn.then(
+      () => undefined,
+      () => undefined
+    );
+    await currentTurn;
 
     // If any background task finished while Boss was busy, flush them cleanly after user turn settles
     if (this.pendingEvents.length > 0) {

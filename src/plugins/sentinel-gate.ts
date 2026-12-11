@@ -73,6 +73,43 @@ export interface AuditEntry {
   taskId?: string;
 }
 
+/**
+ * Resolve true physical path by walking up to the nearest existing ancestor with realpathSync.
+ * Defeats symlink smuggling even when the final target file does not exist yet.
+ */
+export function resolvePhysicalPath(targetPath: string): string {
+  let cursor = path.resolve(targetPath);
+  const suffix: string[] = [];
+  for (;;) {
+    try {
+      const realBase = fs.realpathSync(cursor);
+      return suffix.length > 0 ? path.resolve(realBase, ...suffix.reverse()) : realBase;
+    } catch {
+      const parent = path.dirname(cursor);
+      if (parent === cursor) return path.resolve(targetPath);
+      suffix.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+/**
+ * Check whether targetPath physically resides inside baseDir (defeats both prefix bypass like
+ * `/tmp/work-evil` matching `/tmp/work` and symlink escapes).
+ */
+export function isPathInsideDir(baseDir: string, targetPath: string): boolean {
+  const realBase = resolvePhysicalPath(baseDir);
+  const realTarget = resolvePhysicalPath(path.resolve(baseDir, targetPath));
+  const rel = path.relative(realBase, realTarget);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function writeJsonAtomic(filePath: string, data: unknown): void {
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), { encoding: 'utf8', mode: 0o600 });
+  fs.renameSync(tmpPath, filePath);
+}
+
 export class SentinelGateService extends Service {
   static inject = ['llm'];
 
@@ -107,7 +144,7 @@ export class SentinelGateService extends Service {
   }
 
   private saveApprovals(): void {
-    fs.writeFileSync(this.approvalsPath, JSON.stringify(this.approvals, null, 2), 'utf8');
+    writeJsonAtomic(this.approvalsPath, this.approvals);
   }
 
   subscribe(fn: SentinelListener): () => void {
@@ -148,8 +185,9 @@ export class SentinelGateService extends Service {
       return readOnlyActs.has(act) ? 'green' : 'yellow';
     }
     if ((toolName === 'write' || toolName === 'edit') && sandboxDir) {
-      const p = path.resolve(sandboxDir, String(args?.path || ''));
-      return p.startsWith(path.resolve(sandboxDir)) ? 'green' : 'yellow';
+      const rawTarget = String(args?.path || '').trim();
+      if (!rawTarget) return 'yellow';
+      return isPathInsideDir(sandboxDir, rawTarget) ? 'green' : 'yellow';
     }
     return TOOL_TIERS[toolName] ?? 'yellow';
   }
@@ -173,7 +211,7 @@ export class SentinelGateService extends Service {
       timestamp: new Date().toISOString(),
       ...entry,
     };
-    fs.appendFileSync(this.auditPath, JSON.stringify(rec) + '\n', 'utf8');
+    fs.appendFileSync(this.auditPath, JSON.stringify(rec) + '\n', { encoding: 'utf8', mode: 0o600 });
   }
 
   private summarizeAction(toolName: string, args: Record<string, unknown>): string {
@@ -209,12 +247,17 @@ export class SentinelGateService extends Service {
     if (toolName === 'fs_delete_permanent') {
       const rawPath = String(args.path || '').trim();
       if (!rawPath) return true;
-      const target = path.resolve(rawPath);
+      const target = resolvePhysicalPath(rawPath);
       const parsed = path.parse(target);
       // Block filesystem root on any OS (`/` on POSIX, `C:\` / `D:\` on Windows)
       if (target === parsed.root) return true;
-      const home = path.resolve(os.homedir());
+      const home = resolvePhysicalPath(os.homedir());
       const norm = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
+      // Also block deleting any ancestor directory that contains $HOME (e.g. symlink to /Users)
+      const relToHome = path.relative(target, home);
+      if (relToHome === '' || (!relToHome.startsWith('..') && !path.isAbsolute(relToHome))) {
+        return true;
+      }
       const protectedRoots = new Set(
         [
           '/',
@@ -232,7 +275,7 @@ export class SentinelGateService extends Service {
           'C:\\Users',
         ]
           .filter(Boolean)
-          .map((p) => norm(path.resolve(p)))
+          .map((p) => norm(resolvePhysicalPath(p)))
       );
       return protectedRoots.has(norm(target));
     }
