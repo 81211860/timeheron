@@ -1,6 +1,6 @@
 {
   "name": "timeheron",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "TimeHeron (时间鹤) — 本地优先的私人 AI 助理 | Local-First Personal AI Assistant: 24K short-context long tasks, 1M-char local SQLite memory, WeChat/QQ/Telegram remote control, built-in browser, MCP/ACP/Skills",
   "license": "MIT",
   "repository": {
