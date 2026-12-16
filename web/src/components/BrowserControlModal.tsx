@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Globe,
   X,
@@ -33,6 +33,12 @@ interface BrowserStatus {
   hasScreenshot: boolean;
   screenshotUpdatedAt: string | null;
   profileDir: string;
+  scroll?: {
+    top: number;
+    max: number;
+    percent: number;
+    scrollable: boolean;
+  };
 }
 
 export function BrowserControlModal({ onClose }: { onClose: () => void }) {
@@ -41,6 +47,13 @@ export function BrowserControlModal({ onClose }: { onClose: () => void }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [imgKey, setImgKey] = useState(Date.now());
+  const wheelAccumRef = useRef<{ dy: number; xPct: number; yPct: number; timer: number | null }>({
+    dy: 0,
+    xPct: 0.5,
+    yPct: 0.5,
+    timer: null,
+  });
+  const previewContainerRef = useRef<HTMLDivElement | null>(null);
 
   const refreshStatus = async () => {
     try {
@@ -63,8 +76,46 @@ export function BrowserControlModal({ onClose }: { onClose: () => void }) {
   useEffect(() => {
     void refreshStatus();
     const iv = setInterval(() => void refreshStatus(), 3000);
-    return () => clearInterval(iv);
+    return () => {
+      clearInterval(iv);
+      if (wheelAccumRef.current.timer) window.clearTimeout(wheelAccumRef.current.timer);
+    };
   }, []);
+
+  // Attach non-passive wheel listener on preview area so trackpad/mouse wheel scrolls the LIVE browser page instead of the modal!
+  useEffect(() => {
+    const el = previewContainerRef.current;
+    if (!el || !status?.running) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const rect = el.getBoundingClientRect();
+      const xPct = rect.width > 0 ? Math.min(0.98, Math.max(0.02, (e.clientX - rect.left) / rect.width)) : 0.5;
+      const yPct = rect.height > 0 ? Math.min(0.98, Math.max(0.02, (e.clientY - rect.top) / rect.height)) : 0.5;
+      wheelAccumRef.current.dy += e.deltaY;
+      wheelAccumRef.current.xPct = xPct;
+      wheelAccumRef.current.yPct = yPct;
+      if (wheelAccumRef.current.timer) window.clearTimeout(wheelAccumRef.current.timer);
+      wheelAccumRef.current.timer = window.setTimeout(() => {
+        const dy = wheelAccumRef.current.dy;
+        const xp = wheelAccumRef.current.xPct;
+        const yp = wheelAccumRef.current.yPct;
+        wheelAccumRef.current.dy = 0;
+        wheelAccumRef.current.timer = null;
+        if (Math.abs(dy) < 10) return;
+        const amount = Math.min(2000, Math.max(180, Math.round(Math.abs(dy) * 2.2)));
+        void runAction({
+          action: 'scroll',
+          direction: dy > 0 ? 'down' : 'up',
+          amount,
+          xPct: xp,
+          yPct: yp,
+        });
+      }, 150);
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [status?.running]);
 
   const launch = async (headless: boolean) => {
     setBusy(true);
@@ -129,21 +180,18 @@ export function BrowserControlModal({ onClose }: { onClose: () => void }) {
         className="w-full max-w-3xl rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-soft)] shadow-[var(--shadow-float)] p-5 space-y-4 max-h-[90vh] overflow-y-auto muse-scroll"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Header */}
-        <div className="flex items-start justify-between gap-3">
-          <div className="space-y-0.5">
-            <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text-main)]">
-              <Globe className="w-4 h-4 text-[var(--accent)]" />
-              内置持久化浏览器控制中心
-              {status?.running && (
-                <span className="px-2 py-0.5 rounded-full text-[10.5px] font-medium bg-[var(--sage-soft)] text-[var(--sage)]">
-                  {status.headless ? '后台运行中' : '可见窗口运行中'}
-                </span>
-              )}
-            </div>
-            <p className="text-[11.5px] text-[var(--text-muted)]">
-              已识别本机内核：{status?.browserName || '检测中…'} · 独立配置目录自动保留 Cookie 与登录态（兼容 macOS / Windows / Linux）
-            </p>
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text-main)]">
+            <Globe className="w-4 h-4 text-[var(--accent)]" />
+            <span>浏览器</span>
+            {status?.browserName && (
+              <span className="text-xs font-normal text-[var(--text-muted)]">{status.browserName}</span>
+            )}
+            {status?.running && (
+              <span className="px-2 py-0.5 rounded-full text-xs font-medium bg-[var(--sage-soft)] text-[var(--sage)]">
+                {status.headless ? '后台' : '窗口'}
+              </span>
+            )}
           </div>
           <button
             type="button"
@@ -154,16 +202,14 @@ export function BrowserControlModal({ onClose }: { onClose: () => void }) {
           </button>
         </div>
 
-        {/* Launch Mode Controls */}
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             disabled={busy || !status?.available}
             onClick={() => void launch(false)}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] text-xs font-medium cursor-pointer disabled:opacity-40"
-            title="在桌面弹出真实的 Chrome/Edge 窗口，方便你手动扫码登录网站，登录后时间鹤可直接接管"
           >
-            <Monitor className="w-3.5 h-3.5" /> 弹出可见窗口（扫码登录）
+            <Monitor className="w-3.5 h-3.5" /> 打开窗口
           </button>
           <button
             type="button"
@@ -171,7 +217,7 @@ export function BrowserControlModal({ onClose }: { onClose: () => void }) {
             onClick={() => void launch(true)}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-subtle)] text-xs text-[var(--text-main)] cursor-pointer disabled:opacity-40"
           >
-            <EyeOff className="w-3.5 h-3.5" /> 后台静默启动
+            <EyeOff className="w-3.5 h-3.5" /> 后台启动
           </button>
           {status?.running && (
             <button
@@ -180,7 +226,7 @@ export function BrowserControlModal({ onClose }: { onClose: () => void }) {
               onClick={() => void closeBrowser()}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-red-500/25 bg-red-500/8 text-red-600 dark:text-red-400 hover:bg-red-500/15 text-xs cursor-pointer disabled:opacity-40 ml-auto"
             >
-              <Power className="w-3.5 h-3.5" /> 关闭浏览器（保留登录态）
+              <Power className="w-3.5 h-3.5" /> 关闭
             </button>
           )}
         </div>
@@ -298,24 +344,49 @@ export function BrowserControlModal({ onClose }: { onClose: () => void }) {
           </div>
         )}
 
-        {/* Live Viewport Screenshot Preview */}
-        <div className="rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] overflow-hidden min-h-[240px] flex items-center justify-center relative">
+        {/* Live Viewport Screenshot Preview (supports direct trackpad/wheel scroll & click!) */}
+        <div
+          ref={previewContainerRef}
+          className="rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] overflow-hidden min-h-[280px] flex items-center justify-center relative select-none"
+        >
           {status?.hasScreenshot && status.running ? (
-            <img
-              src={`/api/browser/screenshot?t=${imgKey}`}
-              alt="内置浏览器实时画面"
-              className="w-full h-auto max-h-[420px] object-contain block"
-            />
+            <>
+              <img
+                src={`/api/browser/screenshot?t=${imgKey}`}
+                alt="浏览器画面"
+                draggable={false}
+                onClick={(e) => {
+                  if (busy) return;
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  if (rect.width <= 0 || rect.height <= 0) return;
+                  const xPct = (e.clientX - rect.left) / rect.width;
+                  const yPct = (e.clientY - rect.top) / rect.height;
+                  void runAction({ action: 'click_point', xPct, yPct });
+                }}
+                className="w-full h-auto max-h-[58vh] object-contain block cursor-pointer"
+              />
+              {status.scroll?.scrollable && (
+                <div className="pointer-events-none absolute right-2 top-3 bottom-3 w-1.5 rounded-full bg-black/15 dark:bg-white/15">
+                  <div
+                    className="w-full rounded-full bg-[var(--accent)] transition-all duration-150"
+                    style={{
+                      height: '24%',
+                      transform: `translateY(${Math.round((status.scroll.percent / 100) * 316)}%)`,
+                    }}
+                  />
+                </div>
+              )}
+              {status.scroll?.scrollable && (
+                <div className="pointer-events-none absolute bottom-2 right-4 px-2 py-0.5 rounded-full bg-black/55 text-white text-[11px] font-mono">
+                  {status.scroll.percent}%
+                </div>
+              )}
+            </>
           ) : (
             <div className="text-center p-8 space-y-2 text-xs text-[var(--text-muted)]">
-              <Globe className="w-8 h-8 mx-auto opacity-35" />
+              <Globe className="w-7 h-7 mx-auto opacity-30" />
               <div>
-                {status?.available
-                  ? '点击上方「弹出可见窗口」或「前往」，或者直接在聊天框让时间鹤打开网页操作'
-                  : '未检测到本机 Chrome / Edge / Chromium 浏览器'}
-              </div>
-              <div className="text-[11px] opacity-80">
-                支持元素编号精准点击/输入、多标签页、滚动与登录态持久化，可直接操控需要登录的网页
+                {status?.available ? '浏览器未启动' : '未检测到 Chrome / Edge'}
               </div>
             </div>
           )}

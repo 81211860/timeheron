@@ -75,7 +75,7 @@ export function TaskDrawer({
       <div className="px-4 py-3.5 border-b border-[var(--border-soft)] flex items-center justify-between">
         <div className="flex items-center gap-2">
           <Activity className="w-4 h-4 text-[var(--accent)]" />
-          <h2 className="text-sm font-semibold text-[var(--text-main)]">后台任务与确认</h2>
+          <h2 className="text-sm font-semibold text-[var(--text-main)]">后台任务</h2>
           {tasks.length > 0 && (
             <span className="text-[11px] text-[var(--text-muted)]">{tasks.length}</span>
           )}
@@ -136,10 +136,8 @@ export function TaskDrawer({
         )}
 
         {tasks.length === 0 ? (
-          <div className="text-center py-14 px-5 text-xs text-[var(--text-muted)] leading-relaxed">
-            当前没有后台任务。
-            <br />
-            深度调研、写报告或通读超大文档时，进度会自动出现在这里。
+          <div className="text-center py-14 px-5 text-xs text-[var(--text-muted)]">
+            暂无后台任务
           </div>
         ) : (
           tasks.slice(0, 15).map((t) => {
@@ -210,8 +208,8 @@ export function TaskDrawer({
                     <input
                       value={steerInputs[t.id] || ''}
                       onChange={(e) => setSteerInputs((prev) => ({ ...prev, [t.id]: e.target.value }))}
-                      placeholder="中途插嘴纠偏，下一步立刻生效…"
-                      className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] text-[11.5px] text-[var(--text-main)] placeholder:text-[var(--text-muted)]/75 outline-none focus:border-[var(--accent)]"
+                      placeholder="中途补充要求…"
+                      className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] text-xs text-[var(--text-main)] placeholder:text-[var(--text-muted)]/75 outline-none focus:border-[var(--accent)]"
                     />
                     <button
                       type="submit"

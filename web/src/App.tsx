@@ -535,15 +535,12 @@ export function App() {
           <div className="flex-1 overflow-y-auto px-6 py-7 muse-scroll">
             <div className="max-w-5xl mx-auto space-y-6">
               <div>
-                <h1 className="font-editorial text-2xl font-bold text-[var(--text-main)]">后台任务与交付件</h1>
-                <p className="text-xs text-[var(--text-muted)] mt-1">
-                  所有异步调研、文件生成与文档交付记录都沉淀在这里
-                </p>
+                <h1 className="font-editorial text-2xl font-bold text-[var(--text-main)]">交付</h1>
               </div>
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                 {tasks.length === 0 ? (
-                  <div className="col-span-full bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-10 text-center text-sm text-[var(--text-muted)]">
-                    还没有后台任务记录。需要深度调研或写正式报告时，直接在对话里交代即可。
+                  <div className="col-span-full bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-12 text-center text-sm text-[var(--text-muted)]">
+                    暂无后台任务
                   </div>
                 ) : (
                   tasks.map((t) => {
@@ -654,8 +651,7 @@ export function App() {
           >
             <div className="flex items-center justify-between">
               <div className="text-left">
-                <h2 className="font-editorial text-lg font-bold text-[var(--text-main)]">扫码连接个人微信</h2>
-                <p className="text-[11px] text-[var(--text-muted)]">官方 ClawBot (iLink) 协议 · 免内网穿透</p>
+                <h2 className="font-editorial text-lg font-bold text-[var(--text-main)]">连接微信</h2>
               </div>
               <button
                 type="button"
@@ -671,10 +667,7 @@ export function App() {
                 <div className="w-12 h-12 rounded-full bg-[var(--sage-soft)] text-[var(--sage)] flex items-center justify-center mx-auto text-xl font-bold">
                   ✓
                 </div>
-                <div className="text-sm font-semibold text-[var(--text-main)]">个人微信已连接在线</div>
-                <p className="text-xs text-[var(--text-muted)]">
-                  直接在手机微信里给它发消息，就能随时远程派活、查记忆、看进度。
-                </p>
+                <div className="text-sm font-semibold text-[var(--text-main)]">微信已连接</div>
                 <div className="flex justify-center gap-2 pt-1">
                   <button
                     type="button"
@@ -691,7 +684,7 @@ export function App() {
                     }}
                     className="px-3.5 py-1.5 rounded-xl bg-[var(--accent)] text-white text-xs font-medium hover:bg-[var(--accent-hover)] cursor-pointer"
                   >
-                    管理远程通道
+                    管理通道
                   </button>
                 </div>
               </div>
@@ -708,7 +701,7 @@ export function App() {
                 </div>
 
                 <div className="text-xs font-medium text-[var(--text-main)]">
-                  {wechatQrMsg || '请用手机微信扫一扫，点确认即可连上'}
+                  {wechatQrMsg || '微信扫码确认连接'}
                 </div>
 
                 {wechatQrStatus === 'need_verifycode' && (
@@ -746,7 +739,7 @@ export function App() {
                     }}
                     className="text-[var(--accent)] hover:underline cursor-pointer"
                   >
-                    配置 QQ / 飞书 / Telegram →
+                    更多通道 →
                   </button>
                 </div>
               </div>

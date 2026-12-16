@@ -116,6 +116,7 @@ export function MemoryStudio({
   const [selectedDetail, setSelectedDetail] = useState('');
   const [selectedCommitHash, setSelectedCommitHash] = useState('');
   const [selectedDiff, setSelectedDiff] = useState('');
+  const [toolsOpen, setToolsOpen] = useState(false);
 
   const handleFlush = async () => {
     setFlushing(true);
@@ -204,23 +205,30 @@ export function MemoryStudio({
   return (
     <div className="flex-1 overflow-y-auto px-6 py-7 muse-scroll">
       <div className="max-w-5xl mx-auto space-y-6">
-        {/* Top Title + Quick Action */}
-        <div className="flex flex-wrap items-end justify-between gap-3">
-          <div>
-            <h1 className="font-editorial text-2xl font-bold text-[var(--text-main)]">个人记忆档案</h1>
-            <p className="text-xs text-[var(--text-muted)] mt-1">
-              日常对话静默沉淀，随用随取 · 每条记忆皆可溯源原话与回溯版本
-            </p>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h1 className="font-editorial text-2xl font-bold text-[var(--text-main)]">记忆</h1>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setToolsOpen((v) => !v)}
+              className={`px-3 py-2 rounded-xl border text-xs font-medium cursor-pointer transition-colors ${
+                toolsOpen
+                  ? 'border-[var(--border-strong)] bg-[var(--bg-subtle)] text-[var(--text-main)]'
+                  : 'border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-main)]'
+              }`}
+            >
+              工具
+            </button>
+            <button
+              type="button"
+              onClick={handleFlush}
+              disabled={flushing}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[var(--accent)] text-white text-xs font-medium hover:bg-[var(--accent-hover)] cursor-pointer disabled:opacity-50 transition-colors"
+            >
+              <Sparkles className={`w-3.5 h-3.5 ${flushing ? 'animate-spin' : ''}`} />
+              {flushing ? '整理中…' : '整理记忆'}
+            </button>
           </div>
-          <button
-            type="button"
-            onClick={handleFlush}
-            disabled={flushing}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[var(--accent)] text-white text-xs font-medium hover:bg-[var(--accent-hover)] cursor-pointer disabled:opacity-50 transition-colors"
-          >
-            <Sparkles className={`w-3.5 h-3.5 ${flushing ? 'animate-spin' : ''}`} />
-            {flushing ? '整理中…' : '整理最新对话'}
-          </button>
         </div>
 
         {notice && (
@@ -232,17 +240,13 @@ export function MemoryStudio({
           </div>
         )}
 
-        {/* Editorial Hero Card: "时间鹤眼中的你" */}
-        <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-soft)] shadow-[var(--shadow-card)] p-6 space-y-3 relative overflow-hidden">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <span className="w-2 h-2 rounded-full bg-[var(--accent)]" />
-              <span className="font-editorial text-base font-bold text-[var(--text-main)]">时间鹤眼中的你</span>
-            </div>
-            <span className="text-[11px] text-[var(--text-muted)]">动态人物小传 · 随聊天自然生长</span>
+        <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-soft)] p-6 space-y-2.5">
+          <div className="flex items-center gap-2">
+            <span className="w-2 h-2 rounded-full bg-[var(--accent)]" />
+            <span className="font-editorial text-base font-bold text-[var(--text-main)]">关于你</span>
           </div>
           <p className="text-sm text-[var(--text-secondary)] leading-[1.85] font-editorial">
-            {userSketch || '我们才刚认识不久，随着日常聊得越来越多，我会慢慢记住你的口味、工作节奏和在意的事。'}
+            {userSketch || '随着聊天增多，这里会逐渐记住你的偏好和习惯。'}
           </p>
         </div>
 
@@ -350,9 +354,7 @@ export function MemoryStudio({
               ) : (
                 <div className="space-y-5">
                   {activeCards.length === 0 ? (
-                    <div className="py-10 text-center text-xs text-[var(--text-muted)]">
-                      这个分类下暂时还没有沉淀记录，平时聊天提到时会自动收进来。
-                    </div>
+                    <div className="py-12 text-center text-xs text-[var(--text-muted)]">暂无记录</div>
                   ) : (
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
                       {activeCards.map((card, idx) => (
@@ -512,63 +514,64 @@ export function MemoryStudio({
           </div>
         </div>
 
-        {/* Utility Tools Row (Compact & Calm at Bottom) */}
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-4 space-y-2.5 shadow-[var(--shadow-card)]">
-            <div className="text-xs font-semibold text-[var(--text-main)] flex items-center gap-1.5">
-              <FolderSearch className="w-4 h-4 text-[var(--sage)]" /> 索引本机文件夹
+        {toolsOpen && (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-4 space-y-2.5">
+              <div className="text-xs font-semibold text-[var(--text-main)] flex items-center gap-1.5">
+                <FolderSearch className="w-4 h-4 text-[var(--sage)]" /> 索引文件夹
+              </div>
+              <div className="flex gap-2">
+                <input
+                  value={folderInput}
+                  onChange={(e) => setFolderInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void handleIndexFolder();
+                    }
+                  }}
+                  placeholder="/path/to/folder"
+                  className="flex-1 px-3 py-2 text-xs rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)] placeholder:text-[var(--text-muted)] outline-none focus:border-[var(--accent)]"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleIndexFolder()}
+                  disabled={indexing || !folderInput.trim()}
+                  className="px-3.5 py-2 rounded-xl bg-[var(--text-main)] text-[var(--bg-surface)] text-xs font-medium hover:opacity-85 disabled:opacity-40 cursor-pointer shrink-0"
+                >
+                  {indexing ? '索引中…' : '索引'}
+                </button>
+              </div>
             </div>
-            <div className="flex gap-2">
-              <input
-                value={folderInput}
-                onChange={(e) => setFolderInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    void handleIndexFolder();
-                  }
-                }}
-                placeholder="输入文件夹绝对路径，如 /path/to/Documents"
-                className="flex-1 px-3 py-2 text-xs rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)] placeholder:text-[var(--text-muted)] outline-none focus:border-[var(--accent)]"
-              />
-              <button
-                type="button"
-                onClick={() => void handleIndexFolder()}
-                disabled={indexing || !folderInput.trim()}
-                className="px-3.5 py-2 rounded-xl bg-[var(--text-main)] text-[var(--bg-surface)] text-xs font-medium hover:opacity-85 disabled:opacity-40 cursor-pointer shrink-0"
-              >
-                {indexing ? '索引中…' : '建立索引'}
-              </button>
-            </div>
-          </div>
 
-          <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-4 space-y-2.5 shadow-[var(--shadow-card)]">
-            <div className="text-xs font-semibold text-[var(--text-main)] flex items-center gap-1.5">
-              <Search className="w-4 h-4 text-[var(--accent)]" /> 按编号调阅历史原话
-            </div>
-            <div className="flex gap-2">
-              <input
-                value={refQuery}
-                onChange={(e) => setRefQuery(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    void handleLookupRef();
-                  }
-                }}
-                placeholder="输入坐标，如 boss#turn_0001"
-                className="flex-1 px-3 py-2 text-xs rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)] placeholder:text-[var(--text-muted)] outline-none focus:border-[var(--accent)]"
-              />
-              <button
-                type="button"
-                onClick={() => void handleLookupRef()}
-                className="px-3.5 py-2 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-subtle)] text-xs font-medium text-[var(--text-main)] cursor-pointer shrink-0"
-              >
-                调档
-              </button>
+            <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-4 space-y-2.5">
+              <div className="text-xs font-semibold text-[var(--text-main)] flex items-center gap-1.5">
+                <Search className="w-4 h-4 text-[var(--accent)]" /> 原话溯源
+              </div>
+              <div className="flex gap-2">
+                <input
+                  value={refQuery}
+                  onChange={(e) => setRefQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void handleLookupRef();
+                    }
+                  }}
+                  placeholder="boss#turn_0001"
+                  className="flex-1 px-3 py-2 text-xs rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)] placeholder:text-[var(--text-muted)] outline-none focus:border-[var(--accent)]"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleLookupRef()}
+                  className="px-3.5 py-2 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-subtle)] text-xs font-medium text-[var(--text-main)] cursor-pointer shrink-0"
+                >
+                  查询
+                </button>
+              </div>
             </div>
           </div>
-        </div>
+        )}
       </div>
     </div>
   );

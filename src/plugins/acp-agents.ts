@@ -90,27 +90,143 @@ const BUILTIN_EXTERNAL_AGENTS: ExternalAgentConfig[] = [
     name: 'Codex CLI (CLI 直调)',
     protocol: 'cli',
     command: 'codex',
-    args: ['exec', '{{prompt}}'],
+    args: ['exec', '--skip-git-repo-check', '{{prompt}}'],
     enabled: true,
     description: '直接调用本机 OpenAI Codex CLI（无需额外装 ACP 适配器）',
   },
 ];
 
+function getExtendedSearchDirs(): string[] {
+  const home = os.homedir();
+  const dirs: string[] = [];
+  if (process.platform === 'win32') {
+    const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
+    const localAppData = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+    dirs.push(
+      path.join(appData, 'npm'),
+      path.join(home, '.local', 'bin'),
+      path.join(home, '.cargo', 'bin'),
+      path.join(home, '.bun', 'bin'),
+      path.join(localAppData, 'Programs', 'OpenAI', 'Codex')
+    );
+  } else {
+    dirs.push(
+      path.join(home, '.local', 'bin'),
+      path.join(home, '.local', 'node', 'bin'),
+      '/opt/homebrew/bin',
+      '/usr/local/bin',
+      path.join(home, '.npm-global', 'bin'),
+      path.join(home, '.bun', 'bin'),
+      path.join(home, '.cargo', 'bin'),
+      path.join(home, '.volta', 'bin'),
+      path.join(home, '.opencode', 'bin'),
+      path.join(home, '.claude', 'local'),
+      path.join(home, 'Library', 'pnpm')
+    );
+    // Also scan ~/.local/opt/node-*/bin and ~/.nvm/versions/node/*/bin
+    for (const parent of [path.join(home, '.local', 'opt'), path.join(home, '.nvm', 'versions', 'node')]) {
+      try {
+        if (fs.existsSync(parent)) {
+          for (const entry of fs.readdirSync(parent).sort().reverse()) {
+            const binDir = path.join(parent, entry, 'bin');
+            if (fs.existsSync(binDir)) dirs.push(binDir);
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return dirs;
+}
+
+const KNOWN_BUNDLED_CANDIDATES: Record<string, () => string[]> = {
+  codex: () =>
+    process.platform === 'darwin'
+      ? [
+          '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex',
+          '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex',
+          '/Applications/Codex.app/Contents/Resources/codex',
+          path.join(os.homedir(), 'Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex'),
+        ]
+      : process.platform === 'win32'
+        ? [path.join(process.env.LOCALAPPDATA || '', 'Programs', 'OpenAI', 'Codex', 'codex.exe')]
+        : [],
+  claude: () =>
+    process.platform === 'darwin'
+      ? [
+          path.join(os.homedir(), '.claude/local/claude'),
+          '/Applications/Claude.app/Contents/Resources/claude',
+        ]
+      : [],
+  opencode: () => [path.join(os.homedir(), '.opencode/bin/opencode')],
+};
+
+function isExecutableFile(p: string): boolean {
+  try {
+    const st = fs.statSync(p);
+    if (!st.isFile()) return false;
+    if (process.platform !== 'win32') {
+      fs.accessSync(p, fs.constants.X_OK);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function buildEnrichedEnv(resolvedPath?: string): NodeJS.ProcessEnv {
+  const sep = process.platform === 'win32' ? ';' : ':';
+  const existing = (process.env.PATH || '').split(sep).filter(Boolean);
+  const extras = [
+    ...(resolvedPath ? [path.dirname(resolvedPath)] : []),
+    ...getExtendedSearchDirs(),
+  ];
+  const merged = Array.from(new Set([...extras, ...existing]));
+  return { ...process.env, PATH: merged.join(sep) };
+}
+
 function resolveBinaryOnPath(cmd: string): string | undefined {
   if (!cmd) return undefined;
   if (cmd.includes('/') || cmd.includes('\\')) {
     const expanded = cmd.startsWith('~/') || cmd.startsWith('~\\') ? path.join(os.homedir(), cmd.slice(2)) : cmd;
-    return fs.existsSync(expanded) ? expanded : undefined;
+    return isExecutableFile(expanded) ? expanded : undefined;
   }
+
+  // 1. Check current PATH + extended user binary directories
+  const env = buildEnrichedEnv();
   try {
     const locator = process.platform === 'win32' ? 'where' : 'which';
-    const out = execFileSync(locator, [cmd], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+    const out = execFileSync(locator, [cmd], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      env,
+    })
       .split(/\r?\n/)[0]
       ?.trim();
-    return out || undefined;
+    if (out && isExecutableFile(out)) return out;
   } catch {
-    return undefined;
+    // fallback to direct directory probe below
   }
+
+  // 2. Direct probe in extended dirs (covers Windows .cmd/.exe & macOS/Linux)
+  const suffixes = process.platform === 'win32' ? ['.exe', '.cmd', '.bat', ''] : [''];
+  for (const dir of getExtendedSearchDirs()) {
+    for (const ext of suffixes) {
+      const candidate = path.join(dir, `${cmd}${ext}`);
+      if (isExecutableFile(candidate)) return candidate;
+    }
+  }
+
+  // 3. Known desktop-app bundled CLIs (e.g. ChatGPT.app bundled official codex CLI!)
+  const bundledFn = KNOWN_BUNDLED_CANDIDATES[cmd.toLowerCase()];
+  if (bundledFn) {
+    for (const candidate of bundledFn()) {
+      if (candidate && isExecutableFile(candidate)) return candidate;
+    }
+  }
+
+  return undefined;
 }
 
 function expandHome(p?: string): string {
@@ -266,7 +382,7 @@ export class ExternalAgentsService extends Service {
     const child = spawn(agent.resolvedPath || agent.command, agent.args || [], {
       cwd: workDir,
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: process.env,
+      env: buildEnrichedEnv(agent.resolvedPath),
       shell: process.platform === 'win32',
     });
 
@@ -463,7 +579,7 @@ export class ExternalAgentsService extends Service {
       const child = spawn(agent.resolvedPath || agent.command, args, {
         cwd: workDir,
         stdio: ['ignore', 'pipe', 'pipe'],
-        env: process.env,
+        env: buildEnrichedEnv(agent.resolvedPath),
         shell: process.platform === 'win32',
       });
 

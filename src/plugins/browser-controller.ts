@@ -33,6 +33,12 @@ export interface BrowserStatusSnapshot {
   hasScreenshot: boolean;
   screenshotUpdatedAt: string | null;
   profileDir: string;
+  scroll?: {
+    top: number;
+    max: number;
+    percent: number;
+    scrollable: boolean;
+  };
 }
 
 export interface BrowserActionInput {
@@ -40,6 +46,7 @@ export interface BrowserActionInput {
     | 'open'
     | 'snapshot'
     | 'click'
+    | 'click_point'
     | 'type'
     | 'fill'
     | 'press'
@@ -62,6 +69,8 @@ export interface BrowserActionInput {
   key?: string;
   direction?: 'up' | 'down';
   amount?: number;
+  xPct?: number;
+  yPct?: number;
   pressEnter?: boolean;
   tabIndex?: number;
   headed?: boolean;
@@ -216,12 +225,14 @@ export class BrowserControllerService extends Service {
     }
 
     let activeTitle = '';
+    let scroll: BrowserStatusSnapshot['scroll'];
     if (active) {
       try {
         activeTitle = await active.title();
       } catch {
         activeTitle = '';
       }
+      scroll = await this.readScrollMetrics(active).catch(() => undefined);
     }
 
     return {
@@ -236,7 +247,37 @@ export class BrowserControllerService extends Service {
       hasScreenshot: fs.existsSync(this.latestScreenshotPath),
       screenshotUpdatedAt: this.screenshotUpdatedAt,
       profileDir: this.profileDir,
+      scroll,
     };
+  }
+
+  private async readScrollMetrics(page: Page): Promise<{ top: number; max: number; percent: number; scrollable: boolean }> {
+    return page.evaluate(() => {
+      const root = document.scrollingElement || document.documentElement || document.body;
+      let bestTop = root ? root.scrollTop : window.scrollY;
+      let bestMax = root ? Math.max(0, root.scrollHeight - window.innerHeight) : 0;
+
+      // Also inspect largest visible nested scroll container (modern SPAs like GitHub/Notion/Feishu/X)
+      const candidates = document.querySelectorAll<HTMLElement>('main, [role="main"], section, div');
+      let bestArea = 0;
+      const limit = Math.min(candidates.length, 400);
+      for (let i = 0; i < limit; i++) {
+        const el = candidates[i];
+        const diff = el.scrollHeight - el.clientHeight;
+        if (diff <= 40 || el.clientHeight < 180 || el.clientWidth < 240) continue;
+        const ov = window.getComputedStyle(el).overflowY;
+        if (ov !== 'auto' && ov !== 'scroll' && ov !== 'overlay') continue;
+        const area = el.clientWidth * el.clientHeight;
+        if (area > bestArea && (bestMax <= 40 || diff > bestMax)) {
+          bestArea = area;
+          bestTop = el.scrollTop;
+          bestMax = diff;
+        }
+      }
+
+      const percent = bestMax > 0 ? Math.min(100, Math.max(0, Math.round((bestTop / bestMax) * 100))) : 0;
+      return { top: Math.round(bestTop), max: Math.round(bestMax), percent, scrollable: bestMax > 20 };
+    });
   }
 
   private async captureLiveScreenshot(page: Page): Promise<string> {
@@ -432,9 +473,80 @@ export class BrowserControllerService extends Service {
     }
 
     if (act === 'scroll') {
-      const dy = (input.direction === 'up' ? -1 : 1) * Math.min(2400, Math.max(200, Number(input.amount || 650)));
-      await page.evaluate((delta) => window.scrollBy({ top: delta, behavior: 'instant' }), dy);
-      await page.waitForTimeout(350);
+      const dy = (input.direction === 'up' ? -1 : 1) * Math.min(2800, Math.max(120, Number(input.amount || 650)));
+      const before = await this.readScrollMetrics(page).catch(() => ({ top: 0, max: 0, percent: 0, scrollable: false }));
+
+      // 1. Native mouse wheel at target point (works on window, nested SPA containers, and iframes!)
+      const vp = await page.evaluate(() => ({ w: window.innerWidth || 1280, h: window.innerHeight || 820 }));
+      const cx = Math.round(vp.w * Math.min(0.95, Math.max(0.05, Number(input.xPct ?? 0.5))));
+      const cy = Math.round(vp.h * Math.min(0.95, Math.max(0.05, Number(input.yPct ?? 0.5))));
+      await page.mouse.move(cx, cy).catch(() => undefined);
+      await page.mouse.wheel(0, dy).catch(() => undefined);
+      await page.waitForTimeout(160);
+
+      // 2. Fallback: if wheel was swallowed or hovered non-scrolling area, scroll document + largest nested container directly
+      const afterWheel = await this.readScrollMetrics(page).catch(() => before);
+      if (Math.abs(afterWheel.top - before.top) < 8) {
+        await page.evaluate(
+          ({ delta, x, y }) => {
+            // Walk up from element at (x, y) to find nearest scrollable container first
+            let el = document.elementFromPoint(x, y) as HTMLElement | null;
+            let scrolledNested = false;
+            while (el && el !== document.body && el !== document.documentElement) {
+              const ov = window.getComputedStyle(el).overflowY;
+              if ((ov === 'auto' || ov === 'scroll' || ov === 'overlay') && el.scrollHeight > el.clientHeight + 20) {
+                const prev = el.scrollTop;
+                el.scrollBy({ top: delta, behavior: 'instant' });
+                if (Math.abs(el.scrollTop - prev) > 2) {
+                  scrolledNested = true;
+                  break;
+                }
+              }
+              el = el.parentElement;
+            }
+            if (!scrolledNested) {
+              // Try largest scrollable container in viewport
+              let best: HTMLElement | null = null;
+              let bestArea = 0;
+              const nodes = document.querySelectorAll<HTMLElement>('main, [role="main"], section, div');
+              const lim = Math.min(nodes.length, 400);
+              for (let i = 0; i < lim; i++) {
+                const n = nodes[i];
+                if (n.scrollHeight <= n.clientHeight + 40 || n.clientHeight < 180 || n.clientWidth < 240) continue;
+                const ov = window.getComputedStyle(n).overflowY;
+                if (ov !== 'auto' && ov !== 'scroll' && ov !== 'overlay') continue;
+                const area = n.clientWidth * n.clientHeight;
+                if (area > bestArea) {
+                  bestArea = area;
+                  best = n;
+                }
+              }
+              if (best) {
+                const prev = best.scrollTop;
+                best.scrollBy({ top: delta, behavior: 'instant' });
+                if (Math.abs(best.scrollTop - prev) > 2) scrolledNested = true;
+              }
+            }
+            if (!scrolledNested) {
+              const root = document.scrollingElement || document.documentElement || document.body;
+              if (root) root.scrollTop += delta;
+              window.scrollBy({ top: delta, behavior: 'instant' });
+            }
+          },
+          { delta: dy, x: cx, y: cy }
+        );
+        await page.waitForTimeout(180);
+      }
+
+      return this.snapshotPage({ saveScreenshot: true });
+    }
+
+    if (act === 'click_point') {
+      const vp = await page.evaluate(() => ({ w: window.innerWidth || 1280, h: window.innerHeight || 820 }));
+      const cx = Math.round(vp.w * Math.min(0.99, Math.max(0.01, Number(input.xPct ?? 0.5))));
+      const cy = Math.round(vp.h * Math.min(0.99, Math.max(0.01, Number(input.yPct ?? 0.5))));
+      await page.mouse.click(cx, cy);
+      await page.waitForTimeout(700);
       return this.snapshotPage({ saveScreenshot: true });
     }
 

@@ -26,12 +26,12 @@ import remarkGfm from 'remark-gfm';
 import type { IdeaCard, ImageAttachment, PermissionMode, SessionTurn, TaskRecord, ThinkingLevel } from '../types';
 import { HeronMark } from './HeronMark';
 
-const THINKING_OPTIONS: Array<{ id: ThinkingLevel; short: string; label: string; desc: string }> = [
-  { id: 'auto', short: '思考·默认', label: '自动默认', desc: '跟随模型自身默认策略' },
-  { id: 'off', short: '关闭思考', label: '关闭思考', desc: '快速直答省费，适合日常闲聊' },
-  { id: 'low', short: '轻度思考', label: '轻度思考 (Low)', desc: '轻量推理，兼顾响应速度' },
-  { id: 'medium', short: '标准思考', label: '标准深度 (Medium)', desc: '平衡质量与推理成本' },
-  { id: 'high', short: '深度思考', label: '极致深度 (High)', desc: '复杂推演、编程与深度分析' },
+const THINKING_OPTIONS: Array<{ id: ThinkingLevel; short: string; label: string }> = [
+  { id: 'auto', short: '思考·自动', label: '自动' },
+  { id: 'off', short: '关闭思考', label: '关闭' },
+  { id: 'low', short: '低思考', label: '低' },
+  { id: 'medium', short: '中思考', label: '中' },
+  { id: 'high', short: '高思考', label: '高' },
 ];
 
 const markdownComponents: Components = {
@@ -309,73 +309,66 @@ export function ChatHall({
 
   return (
     <div className="flex-1 flex flex-col h-full min-w-0 bg-[var(--bg-canvas)] relative">
-      {/* Minimal Airy Top Bar (zero clutter, zero vertical button wrapping) */}
       <header className="h-14 px-6 flex items-center justify-between gap-3 shrink-0 z-10 bg-[var(--bg-canvas)]/90 backdrop-blur-xs">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <span className="font-editorial text-lg font-bold tracking-tight text-[var(--text-main)]">
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="font-editorial text-[17px] font-semibold tracking-tight text-[var(--text-main)]">
             TimeHeron
-          </span>
-          <span className="hidden sm:inline-block text-xs text-[var(--text-muted)] truncate">
-            时间鹤 · 私人助理
           </span>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
-          {/* Built-in Persistent Browser Control Pill */}
+        <div className="flex items-center gap-1.5 shrink-0">
           {onOpenBrowser && (
             <button
               type="button"
               onClick={onOpenBrowser}
               className="inline-flex items-center gap-1.5 h-8 px-3 rounded-full text-xs font-medium whitespace-nowrap text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-main)] transition-colors cursor-pointer"
-              title="打开内置持久化浏览器控制中心（支持可见窗口登录、实时画面预览、多步操作）"
+              title="浏览器"
             >
               <Globe className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">浏览器</span>
             </button>
           )}
 
-          {/* Prominent 1-Click WeChat ClawBot QR Connect Pill */}
           {onOpenWechatQr && (
             <button
               type="button"
               onClick={onOpenWechatQr}
               className={`inline-flex items-center gap-1.5 h-8 px-3 rounded-full text-xs font-medium whitespace-nowrap transition-all cursor-pointer ${
                 wechatConnected
-                  ? 'bg-[var(--sage-soft)] text-[var(--sage)] border border-[var(--sage)]/25 hover:opacity-90'
-                  : 'bg-[var(--accent-soft)] text-[var(--accent)] border border-[var(--accent)]/25 hover:bg-[var(--accent)] hover:text-white'
+                  ? 'bg-[var(--sage-soft)] text-[var(--sage)] hover:opacity-90'
+                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-main)]'
               }`}
-              title={wechatConnected ? '个人微信已连接，点击查看状态或管理远程通道' : '一扫即连个人微信，手机随时远程派活'}
+              title={wechatConnected ? '微信已连接' : '连接微信'}
             >
               {wechatConnected ? (
                 <>
-                  <span className="w-2 h-2 rounded-full bg-[var(--sage)] animate-pulse" />
+                  <span className="w-1.5 h-1.5 rounded-full bg-[var(--sage)]" />
                   <span>微信已连</span>
                 </>
               ) : (
                 <>
                   <QrCode className="w-3.5 h-3.5" />
-                  <span>扫码连微信</span>
+                  <span>微信</span>
                 </>
               )}
             </button>
           )}
 
-          {/* Quiet Ideas Sparkle Popover (replaces bulky banner!) */}
           <div className="relative" ref={ideasPopoverRef}>
             <button
               type="button"
               onClick={() => setIdeasOpen((v) => !v)}
               className={`inline-flex items-center gap-1.5 h-8 px-3 rounded-full text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
-                ideasOpen || ideas.length > 0
-                  ? 'bg-[var(--bg-surface)] text-[var(--text-main)] border border-[var(--border-soft)] shadow-2xs hover:border-[var(--accent)]/40'
+                ideasOpen
+                  ? 'bg-[var(--bg-subtle)] text-[var(--text-main)]'
                   : 'text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-main)]'
               }`}
-              title="查看贴心提议与主动巡检"
+              title="灵感"
             >
               <Sparkles className={`w-3.5 h-3.5 ${ideas.length > 0 ? 'text-[var(--accent)]' : ''}`} />
               <span>灵感</span>
               {ideas.length > 0 && (
-                <span className="min-w-4 h-4 px-1 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-[10px] font-semibold inline-flex items-center justify-center">
+                <span className="min-w-4 h-4 px-1 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] font-semibold inline-flex items-center justify-center">
                   {ideas.length}
                 </span>
               )}
@@ -384,24 +377,20 @@ export function ChatHall({
             {ideasOpen && (
               <div className="absolute right-0 mt-2 w-80 max-w-[85vw] rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-soft)] shadow-[var(--shadow-float)] p-3.5 space-y-3 z-40">
                 <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold text-[var(--text-main)] flex items-center gap-1.5">
-                    <Sparkles className="w-3.5 h-3.5 text-[var(--accent)]" /> 贴心提议
-                  </span>
+                  <span className="text-xs font-semibold text-[var(--text-main)]">灵感提议</span>
                   <button
                     type="button"
                     onClick={() => void handlePatrol()}
                     disabled={patrolling}
-                    className="inline-flex items-center gap-1 text-[11px] text-[var(--text-muted)] hover:text-[var(--accent)] cursor-pointer disabled:opacity-50"
+                    className="inline-flex items-center gap-1 text-xs text-[var(--text-muted)] hover:text-[var(--accent)] cursor-pointer disabled:opacity-50"
                   >
                     <RefreshCw className={`w-3 h-3 ${patrolling ? 'animate-spin' : ''}`} />
-                    {patrolling ? '巡检中…' : '刷新巡检'}
+                    {patrolling ? '刷新中…' : '刷新'}
                   </button>
                 </div>
 
                 {ideas.length === 0 ? (
-                  <div className="text-xs text-[var(--text-muted)] py-4 text-center">
-                    暂时没有新的主动提议，点右上角可手动巡检。
-                  </div>
+                  <div className="text-xs text-[var(--text-muted)] py-5 text-center">暂无提议</div>
                 ) : (
                   <div className="space-y-2 max-h-72 overflow-y-auto muse-scroll">
                     {ideas.map((idea) => (
@@ -481,66 +470,45 @@ export function ChatHall({
       <div className="flex-1 overflow-y-auto px-5 sm:px-8 pt-4 pb-44 muse-scroll">
         <div className="max-w-[740px] mx-auto space-y-7">
           {needsApiKey && (
-            <div className="rounded-2xl bg-[var(--accent-soft)] border border-[var(--accent)]/25 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-              <div className="text-xs text-[var(--text-main)] leading-relaxed">
-                <span className="font-semibold text-[var(--accent)]">首次启动提示：</span>
-                还没有配置可用的模型渠道。只需在「设置」里填入任意 API Key（支持 DeepSeek / OpenAI / Claude / Gemini / NewAPI / Ollama）即可开始对话。
-              </div>
+            <div className="rounded-xl bg-[var(--bg-surface)] border border-[var(--border-soft)] px-4 py-2.5 flex items-center justify-between gap-3">
+              <span className="text-xs text-[var(--text-secondary)]">尚未配置模型 API Key</span>
               {onOpenSettings && (
                 <button
                   type="button"
                   onClick={onOpenSettings}
-                  className="px-3 py-1.5 rounded-xl bg-[var(--accent)] text-white text-xs font-medium hover:bg-[var(--accent-hover)] cursor-pointer shrink-0"
+                  className="px-3 py-1 rounded-lg bg-[var(--accent)] text-white text-xs font-medium hover:bg-[var(--accent-hover)] cursor-pointer shrink-0"
                 >
-                  去配置模型
+                  去设置
                 </button>
               )}
             </div>
           )}
 
           {turns.length === 0 && !isGenerating && (
-            <div className="pt-14 sm:pt-20 space-y-8">
-              <div className="text-center space-y-2.5">
-                <div className="w-12 h-12 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-soft)] shadow-[var(--shadow-card)] text-[var(--text-main)] flex items-center justify-center mx-auto">
-                  <HeronMark className="w-7 h-7" />
+            <div className="pt-20 sm:pt-28 space-y-8">
+              <div className="text-center space-y-3">
+                <div className="w-11 h-11 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-soft)] text-[var(--text-main)] flex items-center justify-center mx-auto">
+                  <HeronMark className="w-6 h-6" />
                 </div>
-                <h2 className="font-editorial text-2xl sm:text-3xl font-semibold text-[var(--text-main)]">
+                <h2 className="font-editorial text-2xl sm:text-[28px] font-semibold text-[var(--text-main)] tracking-tight">
                   {getTimeGreeting()}
                 </h2>
-                <p className="text-xs sm:text-sm text-[var(--text-muted)] max-w-md mx-auto">
-                  日常琐事随口交代，重要细节自然记住；复杂调研或大文件交给我去后台安静办妥。
-                </p>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="flex flex-wrap justify-center gap-2 max-w-[600px] mx-auto">
                 {[
-                  {
-                    tag: '日常记忆',
-                    text: '帮我记住：我不吃香菜，表弟叫小宇在杭州，近期差旅预算上限 6000 元',
-                  },
-                  {
-                    tag: '深度调研',
-                    text: '深度调研 2026 年本地开源 AI Agent 框架最有代表性的两个方案，整理成 Markdown 报告',
-                  },
-                  {
-                    tag: '快速速查',
-                    text: '最近 Qwen 或 DeepSeek 有什么有意思的新论文？挑两篇大白话聊聊',
-                  },
-                  {
-                    tag: '本机整理',
-                    text: '看一眼我电脑桌面上有哪些文件，顺便帮我理一下值得归档的资料',
-                  },
+                  { label: '记住我的饮食和预算习惯', text: '帮我记住：我不吃香菜，近期差旅预算上限 6000 元' },
+                  { label: '整理桌面文件', text: '看看我桌面有哪些文件，帮我理一下值得归档的' },
+                  { label: '深度调研写份报告', text: '调研目前主流开源本地 AI Agent 方案，整理成 Markdown 报告' },
+                  { label: '定个每天 8:30 简报', text: '每天早上 8:30 总结 3 条值得看的 AI 动态发给我' },
                 ].map((item) => (
                   <button
-                    key={item.text}
+                    key={item.label}
                     type="button"
                     onClick={() => setInput(item.text)}
-                    className="group text-left p-4 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-soft)] hover:border-[var(--accent)]/45 shadow-[var(--shadow-card)] transition-all cursor-pointer space-y-1.5"
+                    className="px-3.5 py-2 rounded-full bg-[var(--bg-surface)] border border-[var(--border-soft)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-subtle)]/60 text-xs text-[var(--text-secondary)] hover:text-[var(--text-main)] transition-colors cursor-pointer"
                   >
-                    <div className="text-[11px] font-medium text-[var(--accent)]">{item.tag}</div>
-                    <div className="text-xs text-[var(--text-secondary)] group-hover:text-[var(--text-main)] leading-relaxed">
-                      {item.text}
-                    </div>
+                    {item.label}
                   </button>
                 ))}
               </div>
@@ -818,11 +786,7 @@ export function ChatHall({
               }
             }}
             rows={1}
-            placeholder={
-              isDragging
-                ? '松开鼠标即可上传图片或文档…'
-                : '跟时间鹤说点什么，或直接 Cmd+V 粘贴截图 / 拖入文件…'
-            }
+            placeholder={isDragging ? '松开上传…' : '发消息…'}
             className="w-full bg-transparent resize-none outline-none text-[14.5px] text-[var(--text-main)] placeholder:text-[var(--text-muted)]/75 leading-relaxed max-h-36 muse-scroll"
           />
 
@@ -833,10 +797,10 @@ export function ChatHall({
                 onClick={() => fileRef.current?.click()}
                 disabled={uploading}
                 className="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg text-xs text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-main)] transition-colors cursor-pointer"
-                title="上传图片或文档（也支持直接粘贴截图或拖入）"
+                title="上传文件"
               >
                 <Paperclip className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">{uploading ? '上传中…' : '图片/附件'}</span>
+                <span className="hidden sm:inline">{uploading ? '上传中…' : '附件'}</span>
               </button>
 
               {speechSupported && (
@@ -848,7 +812,7 @@ export function ChatHall({
                       ? 'bg-red-500/15 text-red-600 dark:text-red-400 animate-pulse'
                       : 'text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-main)]'
                   }`}
-                  title={isListening ? '正在听写，点击停止' : '语音输入（说话自动转文字）'}
+                  title={isListening ? '停止语音' : '语音输入'}
                 >
                   {isListening ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
                   <span className="hidden sm:inline">{isListening ? '录音中' : '语音'}</span>
@@ -859,11 +823,7 @@ export function ChatHall({
               <button
                 type="button"
                 onClick={onTogglePermissionMode}
-                title={
-                  permissionMode === 'autonomous'
-                    ? '当前为完全自主模式（可自动读写/删除文件与执行命令），点击切回标准护栏'
-                    : '当前为护栏模式，点击一键开启完全自主无限制模式'
-                }
+                title={permissionMode === 'autonomous' ? '切换为标准护栏' : '切换为完全自主'}
                 className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-lg text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
                   permissionMode === 'autonomous'
                     ? 'bg-[var(--accent-soft)] text-[var(--accent)] hover:opacity-90'
@@ -887,7 +847,7 @@ export function ChatHall({
                 <button
                   type="button"
                   onClick={() => setThinkingMenuOpen((v) => !v)}
-                  title="调节当前对话的模型思考等级（兼容 OpenAI / NewAPI / Claude / Gemini / Ollama）"
+                  title="思考强度"
                   className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-lg text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
                     thinkingLevel === 'high' || thinkingLevel === 'medium'
                       ? 'bg-[var(--accent-soft)] text-[var(--accent)] hover:opacity-90'
@@ -901,10 +861,7 @@ export function ChatHall({
                 </button>
 
                 {thinkingMenuOpen && (
-                  <div className="absolute left-0 bottom-9 w-60 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-soft)] shadow-[var(--shadow-float)] p-1.5 z-40 space-y-0.5">
-                    <div className="px-2.5 py-1 text-[10.5px] font-medium text-[var(--text-muted)]">
-                      思考等级（自动适配各渠道协议）
-                    </div>
+                  <div className="absolute left-0 bottom-9 w-36 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-soft)] shadow-[var(--shadow-float)] p-1 z-40 space-y-0.5">
                     {THINKING_OPTIONS.map((opt) => {
                       const active = thinkingLevel === opt.id;
                       return (
@@ -915,17 +872,14 @@ export function ChatHall({
                             onChangeThinkingLevel(opt.id);
                             setThinkingMenuOpen(false);
                           }}
-                          className={`w-full text-left px-2.5 py-2 rounded-xl transition-colors cursor-pointer flex items-start justify-between gap-2 ${
+                          className={`w-full text-left px-2.5 py-1.5 rounded-lg transition-colors cursor-pointer flex items-center justify-between gap-2 text-xs ${
                             active
-                              ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                              ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-medium'
                               : 'hover:bg-[var(--bg-subtle)] text-[var(--text-main)]'
                           }`}
                         >
-                          <div>
-                            <div className="text-xs font-medium">{opt.label}</div>
-                            <div className="text-[10.5px] text-[var(--text-muted)] mt-0.5">{opt.desc}</div>
-                          </div>
-                          {active && <Check className="w-3.5 h-3.5 mt-0.5 shrink-0" />}
+                          <span>{opt.label}</span>
+                          {active && <Check className="w-3.5 h-3.5 shrink-0" />}
                         </button>
                       );
                     })}

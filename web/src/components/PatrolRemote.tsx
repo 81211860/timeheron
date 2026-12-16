@@ -6,7 +6,6 @@ import {
   RefreshCw,
   Plus,
   X,
-  Save,
   Copy,
   Check,
   Globe,
@@ -51,6 +50,8 @@ export function PatrolRemote({
   onPatrolNow: () => Promise<void>;
   onRefreshAll: () => Promise<void>;
 }) {
+  const [remoteTab, setRemoteTab] = useState<'channels' | 'schedule' | 'web'>('channels');
+  const [simOpen, setSimOpen] = useState(false);
   const [newTopic, setNewTopic] = useState('');
   const [simChannel, setSimChannel] = useState<'generic' | 'qq' | 'wechat' | 'feishu' | 'telegram'>('generic');
   const [simMessage, setSimMessage] = useState('帮我查一下今天 AI Agent 领域有什么重磅消息，简短汇报即可');
@@ -304,27 +305,43 @@ export function PatrolRemote({
   return (
     <div className="flex-1 overflow-y-auto px-6 py-7 muse-scroll">
       <div className="max-w-5xl mx-auto space-y-6">
-        <div>
-          <h1 className="font-editorial text-2xl font-bold text-[var(--text-main)]">远程派活、定时闹钟与主动巡检</h1>
-          <p className="text-xs text-[var(--text-muted)] mt-1">
-            一句话设定定时提醒与周期任务，到点自动推送到网页和微信；同时支持个人微信扫码直连、QQ WebSocket、Telegram 与飞书
-          </p>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h1 className="font-editorial text-2xl font-bold text-[var(--text-main)]">远程与定时</h1>
+          <div className="inline-flex p-1 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-soft)] text-xs font-medium">
+            {(
+              [
+                ['channels', '消息通道'],
+                ['schedule', '定时任务'],
+                ['web', '网页与巡检'],
+              ] as const
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setRemoteTab(id)}
+                className={`px-3.5 py-1.5 rounded-lg transition-all cursor-pointer ${
+                  remoteTab === id
+                    ? 'bg-[var(--bg-surface)] text-[var(--text-main)] shadow-2xs'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text-main)]'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
         </div>
 
-        {/* Natural Language Cron & Reminder Scheduler */}
+        {remoteTab === 'schedule' && (
         <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-5 space-y-4 shadow-[var(--shadow-card)]">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 font-semibold text-sm text-[var(--text-main)]">
-              <AlarmClock className="w-4 h-4 text-[var(--accent)]" /> 定时提醒与周期自动任务（Cron / 闹钟）
+              <AlarmClock className="w-4 h-4 text-[var(--accent)]" /> 定时任务
             </div>
-            <span className="text-[11px] text-[var(--text-muted)]">
-              也可以直接在聊天框或微信说：“每天早上 8:30 总结 AI 新闻发我微信”
-            </span>
           </div>
 
           {schedules.length === 0 ? (
-            <div className="p-4 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-soft)] text-xs text-[var(--text-muted)]">
-              暂无定时任务。你可以直接跟时间鹤口头定闹钟，或在下方快速添加一条周期例行任务。
+            <div className="p-6 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-soft)] text-xs text-center text-[var(--text-muted)]">
+              暂无定时任务
             </div>
           ) : (
             <div className="space-y-2">
@@ -391,7 +408,7 @@ export function PatrolRemote({
               <input
                 value={schTitle}
                 onChange={(e) => setSchTitle(e.target.value)}
-                placeholder="任务标题（如：晨间 AI 简报）"
+                placeholder="标题"
                 className="px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
               />
               <select
@@ -399,14 +416,14 @@ export function PatrolRemote({
                 onChange={(e) => setSchKind(e.target.value as 'once' | 'cron')}
                 className="px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
               >
-                <option value="cron">周期循环 (Cron)</option>
-                <option value="once">一次性倒计时</option>
+                <option value="cron">周期循环</option>
+                <option value="once">一次性</option>
               </select>
               {schKind === 'cron' ? (
                 <input
                   value={schCron}
                   onChange={(e) => setSchCron(e.target.value)}
-                  placeholder="分 时 日 月 周 (如 30 8 * * *)"
+                  placeholder="30 8 * * *"
                   className="px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)] font-mono"
                 />
               ) : (
@@ -426,15 +443,15 @@ export function PatrolRemote({
                 onChange={(e) => setSchAction(e.target.value as 'reminder' | 'agent_task')}
                 className="px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
               >
-                <option value="agent_task">自动干活并推送</option>
-                <option value="reminder">纯文字提醒</option>
+                <option value="agent_task">执行并推送</option>
+                <option value="reminder">仅提醒</option>
               </select>
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <input
                 value={schPrompt}
                 onChange={(e) => setSchPrompt(e.target.value)}
-                placeholder="到点提醒什么或让助理自动做什么（如：总结今天最值得看的 3 条 AI 动态）"
+                placeholder="定时内容…"
                 className="flex-1 min-w-[220px] px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
               />
               <button
@@ -442,18 +459,19 @@ export function PatrolRemote({
                 onClick={() => void createSchedule()}
                 className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] cursor-pointer"
               >
-                <Plus className="w-3.5 h-3.5" /> 添加定时
+                <Plus className="w-3.5 h-3.5" /> 添加
               </button>
             </div>
-            {schError && <div className="text-red-500 text-[11px]">{schError}</div>}
+            {schError && <div className="text-red-500 text-xs">{schError}</div>}
           </div>
         </div>
+        )}
 
-        {/* Official Multi-Channel Bot Bridges */}
+        {remoteTab === 'channels' && (
         <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-5 space-y-4 shadow-[var(--shadow-card)]">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 font-semibold text-sm text-[var(--text-main)]">
-              <MessageCircle className="w-4 h-4 text-[var(--sage)]" /> 微信 / QQ / 飞书 / Telegram 官方双向机器人
+              <MessageCircle className="w-4 h-4 text-[var(--sage)]" /> 消息通道
             </div>
             <label className="inline-flex items-center gap-2 text-xs text-[var(--text-main)] cursor-pointer">
               <input
@@ -464,7 +482,7 @@ export function PatrolRemote({
                 }
                 className="accent-[var(--accent)] w-3.5 h-3.5 cursor-pointer"
               />
-              开启远程派活总开关
+              总开关
             </label>
           </div>
 
@@ -501,10 +519,10 @@ export function PatrolRemote({
                     }
                     className="text-[11px] px-2 py-0.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-main)]"
                   >
-                    <option value="clawbot">个人微信 ClawBot（扫码直连 · 免穿透）</option>
-                    <option value="wecom_app">企业微信官方自建应用</option>
-                    <option value="wecom_webhook">企业微信群机器人（仅推送）</option>
-                    <option value="bridge">第三方微信桥接</option>
+                    <option value="clawbot">个人微信</option>
+                    <option value="wecom_app">企业微信应用</option>
+                    <option value="wecom_webhook">企微群机器人</option>
+                    <option value="bridge">第三方桥接</option>
                   </select>
                   <button
                     type="button"
@@ -527,13 +545,10 @@ export function PatrolRemote({
                           }`}
                         />
                         {claw?.running
-                          ? '已扫码绑定 · 个人微信实时监听中'
+                          ? '已连接'
                           : claw?.connected
-                            ? '已保存微信凭证（勾选开启即可监听）'
-                            : '未绑定个人微信'}
-                      </div>
-                      <div className="text-[11px] text-[var(--text-muted)]">
-                        基于腾讯官方 iLink 协议，无需公网 IP / 内网穿透，手机微信扫码即用
+                            ? '已绑定（未开启）'
+                            : '未绑定'}
                       </div>
                     </div>
                     <div className="flex items-center gap-1.5">
@@ -667,7 +682,7 @@ export function PatrolRemote({
                     />
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
-                    <span>官方回调 URL（WXBizMsgCrypt XML+AES）：</span>
+                    <span>回调 URL：</span>
                     {renderCopyBadge('wx_url', `${baseOrigin}/api/remote/wechat/webhook`)}
                   </div>
                 </>
@@ -726,9 +741,9 @@ export function PatrolRemote({
                     }}
                     className="text-[11px] px-2 py-0.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-main)]"
                   >
-                    <option value="websocket">官方 WebSocket（免穿透 · 填 AppID 直连）</option>
-                    <option value="webhook">官方 Webhook（Ed25519 · 需公网 HTTPS）</option>
-                    <option value="onebot">OneBot v11 (NapCat/Lagrange)</option>
+                    <option value="websocket">WebSocket</option>
+                    <option value="webhook">Webhook</option>
+                    <option value="onebot">OneBot v11</option>
                   </select>
                   <button
                     type="button"
@@ -802,15 +817,15 @@ export function PatrolRemote({
                       />
                       <span>
                         {qqWs?.connected
-                          ? 'QQ 官方 WebSocket 已在线（免公网穿透，直接私聊/@机器人即可）'
+                          ? '已连接'
                           : qqWs?.running
-                            ? '正在连接 QQ 官方 WebSocket 网关…'
-                            : '填好 AppID + ClientSecret 并勾选开启，无需公网 IP 自动直连'}
+                            ? '连接中…'
+                            : '未连接'}
                       </span>
                     </div>
                   ) : (
                     <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
-                      <span>官方 Webhook（内置 op:13 Ed25519 验签）：</span>
+                      <span>Webhook：</span>
                       {renderCopyBadge('qq_url', `${baseOrigin}/api/remote/qq/webhook`)}
                     </div>
                   )}
@@ -878,8 +893,8 @@ export function PatrolRemote({
                     }
                     className="text-[11px] px-2 py-0.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-main)]"
                   >
-                    <option value="app">企业自建应用（1v1 私聊+群双向）</option>
-                    <option value="webhook">自定义群机器人（仅推送）</option>
+                    <option value="app">自建应用</option>
+                    <option value="webhook">群机器人</option>
                   </select>
                   <button
                     type="button"
@@ -956,7 +971,7 @@ export function PatrolRemote({
                     />
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
-                    <span>事件订阅地址（自动过 Challenge + AES）：</span>
+                    <span>回调地址：</span>
                     {renderCopyBadge('fs_url', `${baseOrigin}/api/remote/feishu/events`)}
                   </div>
                 </>
@@ -1017,8 +1032,8 @@ export function PatrolRemote({
                     }
                     className="text-[11px] px-2 py-0.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-main)]"
                   >
-                    <option value="polling">长轮询（免穿透 · 推荐）</option>
-                    <option value="webhook">Webhook（需 HTTPS）</option>
+                    <option value="polling">长轮询</option>
+                    <option value="webhook">Webhook</option>
                   </select>
                   <button
                     type="button"
@@ -1059,7 +1074,7 @@ export function PatrolRemote({
                       tgPoll?.running ? 'bg-[var(--sage)] animate-pulse' : 'bg-[var(--text-muted)]/40'
                     }`}
                   />
-                  <span>{tgPoll?.running ? 'Telegram 长轮询已在线（免公网穿透）' : '填好 Bot Token 并勾选开启，自动长轮询收发'}</span>
+                  <span>{tgPoll?.running ? '已连接' : '未连接'}</span>
                 </div>
               ) : (
                 <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
@@ -1092,71 +1107,76 @@ export function PatrolRemote({
             </div>
           </div>
 
-          {/* Multi-Channel Local Simulator */}
-          <div className="pt-3 border-t border-[var(--border-soft)] space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="text-xs font-medium text-[var(--text-main)] inline-flex items-center gap-1.5">
-                <Smartphone className="w-3.5 h-3.5 text-[var(--accent)]" /> 模拟手机端远程发指令实测：
-              </div>
-              <select
-                value={simChannel}
-                onChange={(e) => setSimChannel(e.target.value as typeof simChannel)}
-                className="text-xs px-2.5 py-1 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
-              >
-                <option value="generic">通用 Webhook / 快捷指令</option>
-                <option value="qq">模拟 QQ 机器人入站</option>
-                <option value="wechat">模拟微信桥接入站</option>
-                <option value="feishu">模拟飞书事件订阅入站</option>
-                <option value="telegram">模拟 Telegram Webhook 入站</option>
-              </select>
-            </div>
-            <div className="flex gap-2">
-              <input
-                value={simMessage}
-                onChange={(e) => setSimMessage(e.target.value)}
-                className="flex-1 px-3 py-2 text-xs rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
-              />
-              <button
-                type="button"
-                onClick={() => void testRemoteInbound()}
-                disabled={testing}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[var(--sage)] text-white text-xs font-medium hover:opacity-90 cursor-pointer disabled:opacity-50 shrink-0"
-              >
-                <Send className="w-3.5 h-3.5" /> {testing ? '派发中…' : '模拟派活'}
-              </button>
-            </div>
-            {simReply && (
-              <div className="p-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-soft)] text-xs text-[var(--text-main)] whitespace-pre-wrap">
-                远程回执：{simReply}
+          <div className="pt-3 border-t border-[var(--border-soft)] space-y-2.5">
+            <button
+              type="button"
+              onClick={() => setSimOpen((v) => !v)}
+              className="text-xs text-[var(--text-muted)] hover:text-[var(--text-main)] inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Smartphone className="w-3.5 h-3.5" /> {simOpen ? '收起联调模拟器' : '展开联调模拟器'}
+            </button>
+            {simOpen && (
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    value={simChannel}
+                    onChange={(e) => setSimChannel(e.target.value as typeof simChannel)}
+                    className="text-xs px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
+                  >
+                    <option value="generic">通用入站</option>
+                    <option value="qq">QQ</option>
+                    <option value="wechat">微信</option>
+                    <option value="feishu">飞书</option>
+                    <option value="telegram">Telegram</option>
+                  </select>
+                  <input
+                    value={simMessage}
+                    onChange={(e) => setSimMessage(e.target.value)}
+                    className="flex-1 min-w-[200px] px-3 py-1.5 text-xs rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void testRemoteInbound()}
+                    disabled={testing}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--sage)] text-white text-xs font-medium hover:opacity-90 cursor-pointer disabled:opacity-50 shrink-0"
+                  >
+                    <Send className="w-3.5 h-3.5" /> {testing ? '发送中…' : '发送测试'}
+                  </button>
+                </div>
+                {simReply && (
+                  <div className="p-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-soft)] text-xs text-[var(--text-main)] whitespace-pre-wrap">
+                    {simReply}
+                  </div>
+                )}
               </div>
             )}
           </div>
         </div>
+        )}
 
-        {/* Web Remote & Tunnel Access */}
+        {remoteTab === 'web' && (
+          <div className="space-y-5">
         <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-5 space-y-4 shadow-[var(--shadow-card)]">
           <div className="flex items-center gap-2 font-semibold text-sm text-[var(--text-main)]">
-            <Globe className="w-4 h-4 text-[var(--accent)]" /> 手机网页远程控制（可选内网穿透 + 公网 PIN 锁屏）
+            <Globe className="w-4 h-4 text-[var(--accent)]" /> 网页远控
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 text-xs">
             <div className="space-y-1.5">
-              <label className="text-[var(--text-secondary)] font-medium block">
-                你的公网 HTTPS 穿透域名（仅使用网页远控或 Webhook 模式时需要）
-              </label>
+              <label className="text-[var(--text-secondary)] font-medium block">公网域名</label>
               <input
                 value={config.remote.publicBaseUrl || ''}
                 onChange={(e) =>
                   void onSaveConfig({ remote: { ...config.remote, publicBaseUrl: e.target.value } })
                 }
-                placeholder="例如：https://heron.yourdomain.com"
+                placeholder="https://heron.yourdomain.com"
                 className="w-full h-9 px-3 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
               />
             </div>
 
             <div className="space-y-1.5">
               <label className="text-[var(--text-secondary)] font-medium inline-flex items-center gap-1">
-                <Lock className="w-3.5 h-3.5 text-[var(--sage)]" /> 远程网页访问口令 PIN（本机免输，外网打开自动锁屏）
+                <Lock className="w-3.5 h-3.5 text-[var(--sage)]" /> 外网访问 PIN
               </label>
               <input
                 type="password"
@@ -1164,24 +1184,23 @@ export function PatrolRemote({
                 onChange={(e) =>
                   void onSaveConfig({ remote: { ...config.remote, webAccessPin: e.target.value } })
                 }
-                placeholder="留空则不设口令；建议外网穿透时设置 6 位以上口令"
+                placeholder="留空不锁屏"
                 className="w-full h-9 px-3 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
               />
             </div>
           </div>
 
           <div className="p-3.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-soft)] text-xs space-y-2">
-            <div className="font-medium text-[var(--text-main)]">一键内网穿透命令参考：</div>
             <div className="flex flex-wrap gap-2 items-center">
-              <span className="text-[var(--text-muted)]">Cloudflare 免费 HTTPS 穿透：</span>
+              <span className="text-[var(--text-muted)]">Cloudflare：</span>
               {renderCopyBadge('cf', 'cloudflared tunnel --url http://127.0.0.1:3800')}
             </div>
             <div className="flex flex-wrap gap-2 items-center">
-              <span className="text-[var(--text-muted)]">Tailscale 私有组网：</span>
+              <span className="text-[var(--text-muted)]">Tailscale：</span>
               {renderCopyBadge('ts', 'tailscale serve 3800')}
             </div>
             <div className="flex flex-wrap gap-2 items-center pt-1 border-t border-[var(--border-soft)]">
-              <span className="text-[var(--text-muted)]">通用远程鉴权 Token：</span>
+              <span className="text-[var(--text-muted)]">入站 Token：</span>
               {renderCopyBadge('token', config.remote.inboundToken)}
             </div>
           </div>
@@ -1285,13 +1304,9 @@ export function PatrolRemote({
               ))}
             </div>
           )}
-
-          <div className="flex justify-end">
-            <span className="inline-flex items-center gap-1 text-[11px] text-[var(--text-muted)]">
-              <Save className="w-3 h-3" /> 所有改动自动实时保存至本地安全配置
-            </span>
-          </div>
         </div>
+          </div>
+        )}
       </div>
     </div>
   );

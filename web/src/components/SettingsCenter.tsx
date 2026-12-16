@@ -42,6 +42,7 @@ export function SettingsCenter({
   metrics: UsageMetrics | null;
   onSaveConfig: (patch: Partial<AppConfig>) => Promise<void>;
 }) {
+  const [settingsTab, setSettingsTab] = useState<'general' | 'providers' | 'extensions'>('general');
   const [testResults, setTestResults] = useState<Record<string, { ok: boolean; msg: string; loading?: boolean }>>({});
   const [customName, setCustomName] = useState('');
   const [customUrl, setCustomUrl] = useState('');
@@ -303,7 +304,7 @@ export function SettingsCenter({
       <div className="p-4 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] flex flex-col justify-between gap-3">
         <div>
           <div className="text-sm font-semibold text-[var(--text-main)]">{title}</div>
-          <div className="text-[11px] text-[var(--text-muted)] mt-0.5 leading-relaxed">{desc}</div>
+          {desc && <div className="text-xs text-[var(--text-muted)] mt-0.5">{desc}</div>}
         </div>
         <div className="space-y-2 text-xs">
           <select
@@ -355,11 +356,11 @@ export function SettingsCenter({
             title="该角色的默认思考等级"
             className="w-full h-9 px-2.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-secondary)] truncate"
           >
-            <option value="auto">思考等级：自动默认</option>
-            <option value="off">思考等级：关闭（极速省费）</option>
-            <option value="low">思考等级：轻度 (Low)</option>
-            <option value="medium">思考等级：标准深度 (Medium)</option>
-            <option value="high">思考等级：极致深度 (High)</option>
+            <option value="auto">思考：自动</option>
+            <option value="off">思考：关闭</option>
+            <option value="low">思考：低</option>
+            <option value="medium">思考：中</option>
+            <option value="high">思考：高</option>
           </select>
         </div>
       </div>
@@ -374,49 +375,69 @@ export function SettingsCenter({
   return (
     <div className="flex-1 overflow-y-auto px-6 py-7 muse-scroll">
       <div className="max-w-5xl mx-auto space-y-6">
-        <div>
-          <h1 className="font-editorial text-2xl font-bold text-[var(--text-main)]">模型、权限与省流设置</h1>
-          <p className="text-xs text-[var(--text-muted)] mt-1">
-            本地多角色路由 · 智能上下文压缩 · 自由接入任意模型与中转渠道
-          </p>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h1 className="font-editorial text-2xl font-bold text-[var(--text-main)]">设置</h1>
+          <div className="inline-flex p-1 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-soft)] text-xs font-medium">
+            {(
+              [
+                ['general', '通用与模型'],
+                ['providers', 'API 渠道'],
+                ['extensions', '扩展与插件'],
+              ] as const
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setSettingsTab(id)}
+                className={`px-3.5 py-1.5 rounded-lg transition-all cursor-pointer ${
+                  settingsTab === id
+                    ? 'bg-[var(--bg-surface)] text-[var(--text-main)] shadow-2xs'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text-main)]'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
         </div>
 
+        {settingsTab === 'general' && (
+          <div className="space-y-5">
         {/* Cost & Compaction Savings */}
         {metrics && (
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
             <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-4 shadow-[var(--shadow-card)]">
               <div className="text-xs text-[var(--text-muted)] flex items-center gap-1.5">
-                <Coins className="w-3.5 h-3.5 text-[var(--accent)]" /> 累计估算费用
+                <Coins className="w-3.5 h-3.5 text-[var(--accent)]" /> 累计费用
               </div>
               <div className="text-xl font-semibold mt-1.5 text-[var(--text-main)]">${metrics.estimatedCostUsd.toFixed(4)}</div>
               <div className="text-[11px] text-[var(--text-muted)] mt-0.5">共 {metrics.totalRequests} 次调用</div>
             </div>
             <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-4 shadow-[var(--shadow-card)]">
               <div className="text-xs text-[var(--text-muted)] flex items-center gap-1.5">
-                <Minimize2 className="w-3.5 h-3.5 text-[var(--sage)]" /> 已触发智能压缩
+                <Minimize2 className="w-3.5 h-3.5 text-[var(--sage)]" /> 上下文压缩
               </div>
               <div className="text-xl font-semibold mt-1.5 text-[var(--sage)]">{metrics.totalCompactions} 次</div>
               <div className="text-[11px] text-[var(--text-muted)] mt-0.5">
-                累计省下 ~{(metrics.estimatedTokensSaved / 1000).toFixed(1)}K tokens
+                省下 {(metrics.estimatedTokensSaved / 1000).toFixed(1)}K tokens
               </div>
             </div>
             <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-4 shadow-[var(--shadow-card)]">
               <div className="text-xs text-[var(--text-muted)] flex items-center gap-1.5">
-                <Database className="w-3.5 h-3.5 text-[var(--text-muted)]" /> 输入 / 缓存命中
+                <Database className="w-3.5 h-3.5 text-[var(--text-muted)]" /> 输入
               </div>
               <div className="text-xl font-semibold mt-1.5 text-[var(--text-main)]">{(metrics.totalPromptTokens / 1000).toFixed(1)}K</div>
               <div className="text-[11px] text-[var(--sage)] mt-0.5">
-                前缀缓存命中 {(metrics.totalCachedTokens / 1000).toFixed(1)}K
+                缓存命中 {(metrics.totalCachedTokens / 1000).toFixed(1)}K
               </div>
             </div>
             <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-4 shadow-[var(--shadow-card)]">
               <div className="text-xs text-[var(--text-muted)] flex items-center gap-1.5">
-                <Cpu className="w-3.5 h-3.5 text-[var(--text-muted)]" /> 总输出 Token
+                <Cpu className="w-3.5 h-3.5 text-[var(--text-muted)]" /> 输出
               </div>
               <div className="text-xl font-semibold mt-1.5 text-[var(--text-main)]">
                 {(metrics.totalCompletionTokens / 1000).toFixed(1)}K
               </div>
-              <div className="text-[11px] text-[var(--text-muted)] mt-0.5">纯本地存储 · 无云端同步</div>
             </div>
           </div>
         )}
@@ -424,10 +445,7 @@ export function SettingsCenter({
         {/* Personalization: User Name & Assistant Tone */}
         <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-5 space-y-3.5 shadow-[var(--shadow-card)]">
           <div>
-            <div className="text-sm font-semibold text-[var(--text-main)]">个人称呼与相处风格</div>
-            <div className="text-xs text-[var(--text-muted)] mt-0.5">
-              自定义你的称呼与时间鹤的交流口吻，让它更像你身边的专属搭档
-            </div>
+            <div className="text-sm font-semibold text-[var(--text-main)]">个性化</div>
           </div>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
             <div className="space-y-1">
@@ -449,11 +467,11 @@ export function SettingsCenter({
               />
             </div>
             <div className="space-y-1">
-              <label className="text-[var(--text-secondary)]">说话风格偏好（可选）</label>
+              <label className="text-[var(--text-secondary)]">说话风格</label>
               <input
                 value={config.personaStyle || ''}
                 onChange={(e) => void onSaveConfig({ personaStyle: e.target.value })}
-                placeholder="如：干脆利落、少废话、偶尔幽默"
+                placeholder="如：干脆、少废话"
                 className="w-full h-9 px-3 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
               />
             </div>
@@ -463,10 +481,7 @@ export function SettingsCenter({
         {/* Autonomy & Permission Mode */}
         <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-5 space-y-3.5 shadow-[var(--shadow-card)]">
           <div>
-            <div className="text-sm font-semibold text-[var(--text-main)]">自主权限与安全模式</div>
-            <div className="text-xs text-[var(--text-muted)] mt-0.5">
-              决定 TimeHeron 在读写本地文件、删除文件或运行命令时是否需要你逐次确认
-            </div>
+            <div className="text-sm font-semibold text-[var(--text-main)]">权限</div>
           </div>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
             {(
@@ -475,19 +490,19 @@ export function SettingsCenter({
                   id: 'strict' as PermissionMode,
                   title: '保守确认',
                   icon: Lock,
-                  desc: '所有本地写改与终端命令都弹窗确认，永久删除强制拦截。适合核心生产机或首次上手。',
+                  desc: '改文件、执行命令前都先问你',
                 },
                 {
                   id: 'balanced' as PermissionMode,
-                  title: '标准护栏（默认）',
+                  title: '标准护栏',
                   icon: Shield,
-                  desc: '读取与沙盒内操作自动放行；写改沙盒外文件弹窗确认，永久删除默认拦截。',
+                  desc: '工作区内自动处理，其余先问你',
                 },
                 {
                   id: 'autonomous' as PermissionMode,
-                  title: '完全自主 · 无限制',
+                  title: '完全自主',
                   icon: Zap,
-                  desc: '无需逐次点击同意，TimeHeron 可直接自主读写、移动、删除指定文件及执行命令（仍防误删根目录/主目录与真实付款，全程记审计日志）。',
+                  desc: '不再询问，系统目录和支付仍受保护',
                 },
               ]
             ).map((item) => {
@@ -521,7 +536,7 @@ export function SettingsCenter({
                       </span>
                     )}
                   </div>
-                  <p className="text-[11px] text-[var(--text-muted)] leading-relaxed">{item.desc}</p>
+                  <p className="text-xs text-[var(--text-muted)]">{item.desc}</p>
                 </button>
               );
             })}
@@ -530,17 +545,17 @@ export function SettingsCenter({
 
         {/* Role Routing & Budgets */}
         <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-5 space-y-5 shadow-[var(--shadow-card)]">
-          <div className="text-sm font-semibold text-[var(--text-main)]">三角色模型路由与上下文水位</div>
+          <div className="text-sm font-semibold text-[var(--text-main)]">模型分配</div>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            {renderRoleCard('boss', '大总管（主厅对话）', '日常交流、情绪默契、拆解派活与汇报')}
-            {renderRoleCard('worker', '干活员工（后台沙盒）', '多步调研、写报告、读大文件与执行工具')}
-            {renderRoleCard('librarian', '隐形管理员（记忆与压缩）', '滚动压缩摘要、维护个人记忆档案')}
+            {renderRoleCard('boss', '主对话', '')}
+            {renderRoleCard('worker', '后台任务', '')}
+            {renderRoleCard('librarian', '记忆整理', '')}
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 pt-4 border-t border-[var(--border-soft)] text-xs">
             <div className="space-y-1.5">
               <div className="flex justify-between">
-                <span className="text-[var(--text-secondary)]">主对话压缩水位</span>
+                <span className="text-[var(--text-secondary)]">主对话压缩阈值</span>
                 <span className="font-semibold text-[var(--accent)]">{(config.budgets.bossEoCCMaxTokens / 1000).toFixed(0)}K</span>
               </div>
               <input
@@ -558,7 +573,7 @@ export function SettingsCenter({
 
             <div className="space-y-1.5">
               <div className="flex justify-between">
-                <span className="text-[var(--text-secondary)]">后台软压缩水位</span>
+                <span className="text-[var(--text-secondary)]">后台任务压缩阈值</span>
                 <span className="font-semibold text-[var(--sage)]">{(config.budgets.workerMaxTokens / 1000).toFixed(0)}K</span>
               </div>
               <input
@@ -588,19 +603,19 @@ export function SettingsCenter({
                 }
                 className="w-full h-8 px-2.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
               >
-                <option value={32000}>32K (本地小模型)</option>
+                <option value={32000}>32K</option>
                 <option value={64000}>64K</option>
-                <option value={128000}>128K (主流模型)</option>
-                <option value={200000}>200K (推荐默认)</option>
+                <option value={128000}>128K</option>
+                <option value={200000}>200K</option>
                 <option value={500000}>500K</option>
-                <option value={1000000}>1M (旗舰长窗口)</option>
+                <option value={1000000}>1M</option>
               </select>
             </div>
 
             <div className="space-y-1.5">
               <div className="flex justify-between">
-                <span className="text-[var(--text-secondary)]">大文档阅读策略</span>
-                <span className="font-semibold text-[var(--accent)]">直读 ≤{sweetSpotK}K</span>
+                <span className="text-[var(--text-secondary)]">长文档读取</span>
+                <span className="font-semibold text-[var(--accent)]">≤{sweetSpotK}K 全文</span>
               </div>
               <select
                 value={strat}
@@ -614,17 +629,19 @@ export function SettingsCenter({
                 }
                 className="w-full h-8 px-2.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
               >
-                <option value="auto">自动智能 (推荐 · 55%)</option>
-                <option value="economical">省钱极速 (优先狙击与滚动)</option>
-                <option value="full_first">大窗口直读优先 (70%)</option>
+                <option value="auto">自动</option>
+                <option value="economical">省钱</option>
+                <option value="full_first">尽量读全文</option>
               </select>
             </div>
           </div>
         </div>
+          </div>
+        )}
 
-        {/* Providers */}
+        {settingsTab === 'providers' && (
         <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-5 space-y-4 shadow-[var(--shadow-card)]">
-          <div className="text-sm font-semibold text-[var(--text-main)]">API 渠道配置</div>
+          <div className="text-sm font-semibold text-[var(--text-main)]">模型渠道</div>
           <div className="space-y-3">
             {config.providers.map((p) => {
               const tr = testResults[p.id];
@@ -649,7 +666,7 @@ export function SettingsCenter({
                       disabled={tr?.loading}
                       className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[var(--text-main)] text-[var(--bg-surface)] text-xs hover:opacity-85 cursor-pointer disabled:opacity-50"
                     >
-                      <Zap className="w-3 h-3" /> 测速连通
+                      <Zap className="w-3 h-3" /> 测试
                     </button>
                   </div>
 
@@ -691,7 +708,7 @@ export function SettingsCenter({
           </div>
 
           <div className="p-4 rounded-xl border border-dashed border-[var(--border-strong)] space-y-2.5">
-            <div className="text-xs font-semibold text-[var(--text-main)]">添加自定义 OpenAI 兼容渠道</div>
+            <div className="text-xs font-semibold text-[var(--text-main)]">添加 OpenAI 兼容渠道</div>
             <div className="grid grid-cols-1 md:grid-cols-4 gap-2 text-xs">
               <input
                 value={customName}
@@ -729,16 +746,16 @@ export function SettingsCenter({
             </div>
           </div>
         </div>
+        )}
 
+        {settingsTab === 'extensions' && (
+          <div className="space-y-5">
         {/* External Local Agents Orchestration (Official ACP Protocol + CLI) */}
         <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-5 space-y-4 shadow-[var(--shadow-card)]">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <div className="text-sm font-semibold text-[var(--text-main)] inline-flex items-center gap-1.5">
-                <Terminal className="w-4 h-4 text-[var(--accent)]" /> 指挥本机其他 Agent（ACP 标准协议）
-              </div>
-              <div className="text-xs text-[var(--text-muted)] mt-0.5">
-                内置官方 Agent Client Protocol (ACP) 客户端，可自动唤起并指挥电脑上的 Claude Code、Codex、Gemini CLI、OpenCode 等智能体干专业活
+                <Terminal className="w-4 h-4 text-[var(--accent)]" /> 外部 Agent
               </div>
             </div>
             <button
@@ -747,12 +764,14 @@ export function SettingsCenter({
               disabled={scanningAgents}
               className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] hover:border-[var(--accent)] text-xs text-[var(--text-secondary)] cursor-pointer"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${scanningAgents ? 'animate-spin' : ''}`} /> 重新扫描本机
+              <RefreshCw className={`w-3.5 h-3.5 ${scanningAgents ? 'animate-spin' : ''}`} /> 重新扫描
             </button>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
-            {extAgents.map((a) => (
+            {[...extAgents]
+              .sort((a, b) => Number(b.installed) - Number(a.installed))
+              .map((a) => (
               <div
                 key={a.id}
                 className="p-3 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] flex items-start justify-between gap-2"
@@ -760,23 +779,25 @@ export function SettingsCenter({
                 <div className="min-w-0 space-y-0.5">
                   <div className="flex items-center gap-1.5 flex-wrap">
                     <span className="font-semibold text-[var(--text-main)]">{a.name}</span>
-                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--bg-surface)] border border-[var(--border-soft)] text-[var(--text-muted)] uppercase">
+                    <span className="text-[11px] px-1.5 py-0.5 rounded bg-[var(--bg-surface)] border border-[var(--border-soft)] text-[var(--text-muted)] uppercase">
                       {a.protocol}
                     </span>
                     <span
-                      className={`text-[10px] px-1.5 py-0.5 rounded-full font-medium ${
+                      className={`text-[11px] px-1.5 py-0.5 rounded-full font-medium ${
                         a.installed
                           ? 'bg-[var(--sage-soft)] text-[var(--sage)]'
                           : 'bg-[var(--bg-subtle)] text-[var(--text-muted)]'
                       }`}
                     >
-                      {a.installed ? '已检测到' : '未安装'}
+                      {a.installed ? '已安装' : '未安装'}
                     </span>
                   </div>
-                  <div className="text-[11px] font-mono text-[var(--text-muted)] truncate">
-                    {a.command} {(a.args || []).join(' ')}
+                  <div
+                    className="text-xs font-mono text-[var(--text-muted)] truncate"
+                    title={a.resolvedPath || a.command}
+                  >
+                    {a.resolvedPath || `${a.command} ${(a.args || []).join(' ')}`}
                   </div>
-                  {a.description && <div className="text-[11px] text-[var(--text-muted)]">{a.description}</div>}
                 </div>
                 {!a.builtin && (
                   <button
@@ -793,18 +814,18 @@ export function SettingsCenter({
           </div>
 
           <div className="p-4 rounded-xl border border-dashed border-[var(--border-strong)] space-y-2.5">
-            <div className="text-xs font-semibold text-[var(--text-main)]">添加自定义 ACP / CLI 智能体</div>
+            <div className="text-xs font-semibold text-[var(--text-main)]">添加自定义 Agent</div>
             <div className="grid grid-cols-1 md:grid-cols-4 gap-2 text-xs">
               <input
                 value={newAgentName}
                 onChange={(e) => setNewAgentName(e.target.value)}
-                placeholder="名称（如 My Coding Agent）"
+                placeholder="名称"
                 className="px-2.5 py-2 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
               />
               <input
                 value={newAgentCmd}
                 onChange={(e) => setNewAgentCmd(e.target.value)}
-                placeholder="命令路径（如 gemini / my-agent）"
+                placeholder="命令"
                 className="px-2.5 py-2 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
               />
               <input
@@ -819,8 +840,8 @@ export function SettingsCenter({
                   onChange={(e) => setNewAgentProto(e.target.value as 'acp' | 'cli')}
                   className="flex-1 px-2 py-2 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
                 >
-                  <option value="acp">标准 ACP</option>
-                  <option value="cli">CLI 直调</option>
+                  <option value="acp">ACP</option>
+                  <option value="cli">CLI</option>
                 </select>
                 <button
                   type="button"
@@ -839,10 +860,7 @@ export function SettingsCenter({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <div className="text-sm font-semibold text-[var(--text-main)] inline-flex items-center gap-1.5">
-                <Plug className="w-4 h-4 text-[var(--sage)]" /> MCP 工具扩展与 Skills 技能包
-              </div>
-              <div className="text-xs text-[var(--text-muted)] mt-0.5">
-                支持官方 MCP 协议（stdio / Streamable HTTP / SSE，兼容社区通用 mcpServers JSON 导入）与按需渐进加载的 SKILL.md 技能包
+                <Plug className="w-4 h-4 text-[var(--sage)]" /> MCP 与技能
               </div>
             </div>
             <button
@@ -854,7 +872,7 @@ export function SettingsCenter({
               disabled={mcpSyncing}
               className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] hover:border-[var(--accent)] text-xs text-[var(--text-secondary)] cursor-pointer"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${mcpSyncing ? 'animate-spin' : ''}`} /> 刷新连接
+              <RefreshCw className={`w-3.5 h-3.5 ${mcpSyncing ? 'animate-spin' : ''}`} /> 刷新
             </button>
           </div>
 
@@ -878,7 +896,7 @@ export function SettingsCenter({
                             : 'bg-[var(--bg-subtle)] text-[var(--text-muted)]'
                         }`}
                       >
-                        {srv.connected ? `已连接 · ${srv.toolCount} 个工具` : '未连接'}
+                        {srv.connected ? `${srv.toolCount} 个工具` : '未连接'}
                       </span>
                     </div>
                     {srv.lastError && <div className="text-[11px] text-red-500 break-all">{srv.lastError}</div>}
@@ -897,7 +915,7 @@ export function SettingsCenter({
           )}
 
           <div className="p-4 rounded-xl border border-dashed border-[var(--border-strong)] space-y-2 text-xs">
-            <div className="font-semibold text-[var(--text-main)]">一键导入标准 MCP 配置（兼容 Claude Desktop / Cursor 格式）</div>
+            <div className="font-semibold text-[var(--text-main)]">导入 MCP 配置</div>
             <textarea
               rows={3}
               value={mcpJsonInput}
@@ -906,21 +924,21 @@ export function SettingsCenter({
               className="w-full p-2.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)] font-mono text-[11px]"
             />
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] text-[var(--text-muted)]">{mcpImportMsg || '连上后工具自动同步给大总管、后台员工与 ACP 外部 Agent'}</span>
+              <span className="text-xs text-[var(--text-muted)]">{mcpImportMsg || '粘贴 mcpServers JSON'}</span>
               <button
                 type="button"
                 onClick={() => void handleImportMcpJson()}
                 disabled={mcpSyncing || !mcpJsonInput.trim()}
                 className="px-3 py-1.5 rounded-lg bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] disabled:opacity-40 cursor-pointer"
               >
-                导入并连接
+导入
               </button>
             </div>
           </div>
 
           <div className="pt-2 border-t border-[var(--border-soft)] space-y-2 text-xs">
             <div className="font-medium text-[var(--text-main)] inline-flex items-center gap-1.5">
-              <BookOpen className="w-3.5 h-3.5 text-[var(--accent)]" /> 已加载的本地技能包（SKILL.md · {skillsList.length} 个）
+              <BookOpen className="w-3.5 h-3.5 text-[var(--accent)]" /> 技能 · {skillsList.length}
             </div>
             <div className="flex flex-wrap gap-2">
               {skillsList.map((sk) => (
@@ -934,8 +952,8 @@ export function SettingsCenter({
                 </div>
               ))}
             </div>
-            <div className="text-[11px] text-[var(--text-muted)]">
-              将任意兼容的 <code>SKILL.md</code> 技能文件夹放入本地 <code>data/skills/</code> 或 <code>skills/</code> 目录即可自动发现，采用按需渐进加载，不占基础上下文。
+            <div className="text-xs text-[var(--text-muted)]">
+              放入 <code>data/skills/</code> 即可加载
             </div>
           </div>
         </div>
@@ -945,11 +963,8 @@ export function SettingsCenter({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <div className="text-sm font-semibold text-[var(--text-main)] flex items-center gap-2">
-                <Puzzle className="w-4 h-4 text-[var(--accent)]" /> 本地热插拔插件（Cordis · 轻量 Creator Mode）
+                <Puzzle className="w-4 h-4 text-[var(--accent)]" /> 插件
               </div>
-              <p className="text-xs text-[var(--text-muted)] mt-0.5">
-                基于 DeepSeek Cordis 可逆插件内核：支持对话中让时间鹤自己写新工具/技能并免重启热挂载，停用或卸载零残留
-              </p>
             </div>
             <div className="flex items-center gap-2">
               <button
@@ -958,7 +973,7 @@ export function SettingsCenter({
                 disabled={pluginBusy}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--accent-soft)] text-[var(--accent)] hover:opacity-90 text-xs font-medium cursor-pointer disabled:opacity-40"
               >
-                <Sparkles className="w-3.5 h-3.5" /> 生成示例插件
+                <Sparkles className="w-3.5 h-3.5" /> 示例插件
               </button>
               <button
                 type="button"
@@ -966,16 +981,14 @@ export function SettingsCenter({
                 disabled={pluginBusy}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-subtle)] text-xs text-[var(--text-main)] cursor-pointer disabled:opacity-40"
               >
-                <RefreshCw className={`w-3.5 h-3.5 ${pluginBusy ? 'animate-spin' : ''}`} /> 扫描重载
+                <RefreshCw className={`w-3.5 h-3.5 ${pluginBusy ? 'animate-spin' : ''}`} /> 刷新
               </button>
             </div>
           </div>
 
           {localPlugins.length === 0 ? (
-            <div className="p-4 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-soft)] text-xs text-[var(--text-muted)] leading-relaxed">
-              当前还没有安装本地插件。你可以点右上角「生成示例插件」体验免重启热插拔，或者直接在聊天框对时间鹤说：
-              <span className="text-[var(--text-main)] font-medium">「帮我写一个查汇率/算复利的插件并马上加载」</span>。
-              {pluginsDir && <div className="mt-1 font-mono text-[11px] opacity-80">插件目录：{pluginsDir}</div>}
+            <div className="p-4 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-soft)] text-xs text-[var(--text-muted)]">
+              还没有插件，可以直接让时间鹤帮你写一个。
             </div>
           ) : (
             <div className="space-y-2">
@@ -997,7 +1010,7 @@ export function SettingsCenter({
                               : 'bg-[var(--bg-subtle)] text-[var(--text-muted)]'
                         }`}
                       >
-                        {pl.loaded ? `已热挂载 · ${pl.toolNames.length} 个工具` : pl.lastError ? '加载出错' : '已停用'}
+                        {pl.loaded ? `${pl.toolNames.length} 个工具` : pl.lastError ? '出错' : '已停用'}
                       </span>
                     </div>
                     <div className="text-[var(--text-secondary)]">{pl.description}</div>
@@ -1029,7 +1042,7 @@ export function SettingsCenter({
                       disabled={pluginBusy}
                       className="px-2.5 py-1 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-soft)] hover:bg-[var(--bg-subtle)] text-[11px] text-[var(--text-secondary)] cursor-pointer"
                     >
-                      热重载
+                      重载
                     </button>
                     <button
                       type="button"
@@ -1072,6 +1085,8 @@ export function SettingsCenter({
             </div>
           )}
         </div>
+          </div>
+        )}
       </div>
     </div>
   );
