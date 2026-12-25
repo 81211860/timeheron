@@ -1,6 +1,6 @@
 export function HeronMark({
   className = 'w-5 h-5',
-  crownColor = 'var(--accent)',
+  crownColor = 'var(--heron-crown)',
 }: {
   className?: string;
   crownColor?: string;

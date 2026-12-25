@@ -290,11 +290,11 @@ export function PatrolRemote({
     <button
       type="button"
       onClick={() => copyText(key, value)}
-      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[var(--bg-surface)] border border-[var(--border-soft)] hover:border-[var(--accent)]/50 text-[11px] text-[var(--text-secondary)] cursor-pointer max-w-full"
+      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[var(--bg-surface)] border border-[var(--border-soft)] hover:border-[var(--accent-ring)] text-[11.5px] text-[var(--text-secondary)] cursor-pointer max-w-full"
       title={`点击复制: ${value}`}
     >
       <span className="truncate font-mono">{label || value}</span>
-      {copiedKey === key ? <Check className="w-3 h-3 text-[var(--sage)] shrink-0" /> : <Copy className="w-3 h-3 shrink-0 opacity-65" />}
+      {copiedKey === key ? <Check className="w-3 h-3 text-[var(--sage-text)] shrink-0" /> : <Copy className="w-3 h-3 shrink-0 opacity-65" />}
     </button>
   );
 
@@ -306,8 +306,8 @@ export function PatrolRemote({
     <div className="flex-1 overflow-y-auto px-6 py-7 muse-scroll">
       <div className="max-w-5xl mx-auto space-y-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <h1 className="font-editorial text-2xl font-bold text-[var(--text-main)]">远程与定时</h1>
-          <div className="inline-flex p-1 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-soft)] text-xs font-medium">
+          <h1 className="font-editorial text-[22px] font-semibold text-[var(--text-main)]">远程与定时</h1>
+          <div role="tablist" aria-label="远程与定时分组" className="apple-segmented">
             {(
               [
                 ['channels', '消息通道'],
@@ -318,12 +318,10 @@ export function PatrolRemote({
               <button
                 key={id}
                 type="button"
+                role="tab"
+                aria-selected={remoteTab === id}
                 onClick={() => setRemoteTab(id)}
-                className={`px-3.5 py-1.5 rounded-lg transition-all cursor-pointer ${
-                  remoteTab === id
-                    ? 'bg-[var(--bg-surface)] text-[var(--text-main)] shadow-2xs'
-                    : 'text-[var(--text-muted)] hover:text-[var(--text-main)]'
-                }`}
+                className="apple-segmented-btn"
               >
                 {label}
               </button>
@@ -335,7 +333,7 @@ export function PatrolRemote({
         <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-5 space-y-4 shadow-[var(--shadow-card)]">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 font-semibold text-sm text-[var(--text-main)]">
-              <AlarmClock className="w-4 h-4 text-[var(--accent)]" /> 定时任务
+              <AlarmClock className="w-4 h-4 text-[var(--accent-text)]" /> 定时任务
             </div>
           </div>
 
@@ -353,21 +351,21 @@ export function PatrolRemote({
                   <div className="min-w-0 flex-1 space-y-1">
                     <div className="flex items-center gap-2 flex-wrap">
                       <span className="font-semibold text-[var(--text-main)]">{job.title}</span>
-                      <span className="px-2 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-[10.5px] font-medium">
+                      <span className="px-2 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent-text)] text-[11px] font-medium">
                         {job.humanSchedule || job.cron || job.runAt}
                       </span>
-                      <span className="px-2 py-0.5 rounded-full bg-[var(--bg-subtle)] text-[var(--text-secondary)] text-[10.5px]">
+                      <span className="px-2 py-0.5 rounded-full bg-[var(--bg-subtle)] text-[var(--text-secondary)] text-[11px]">
                         {job.action === 'agent_task' ? '自动干活并汇报' : '定时提醒'}
                       </span>
                       {!job.enabled && (
-                        <span className="px-2 py-0.5 rounded-full bg-[var(--bg-subtle)] text-[var(--text-muted)] text-[10.5px]">
+                        <span className="px-2 py-0.5 rounded-full bg-[var(--bg-subtle)] text-[var(--text-muted)] text-[11px]">
                           已暂停/完成
                         </span>
                       )}
                     </div>
                     <div className="text-[var(--text-secondary)] truncate">{job.prompt}</div>
                     {job.lastRunAt && (
-                      <div className="text-[10.5px] text-[var(--text-muted)]">
+                      <div className="text-[11px] text-[var(--text-muted)] tabular-nums">
                         已触发 {job.runCount} 次 · 最近：{new Date(job.lastRunAt).toLocaleString('zh-CN')}
                       </div>
                     )}
@@ -377,7 +375,7 @@ export function PatrolRemote({
                       type="button"
                       onClick={() => void runScheduleNow(job.id)}
                       disabled={schRunningId === job.id}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-soft)] hover:border-[var(--accent)] text-[11px] text-[var(--text-main)] cursor-pointer disabled:opacity-40"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-soft)] hover:border-[var(--accent-ring)] text-[11.5px] text-[var(--text-main)] cursor-pointer disabled:opacity-40"
                       title="立即测试触发一次"
                     >
                       <Play className="w-3 h-3" /> {schRunningId === job.id ? '执行中…' : '试跑'}
@@ -385,14 +383,15 @@ export function PatrolRemote({
                     <button
                       type="button"
                       onClick={() => void toggleSchedule(job.id, !job.enabled)}
-                      className="px-2.5 py-1 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-soft)] hover:bg-[var(--bg-subtle)] text-[11px] text-[var(--text-secondary)] cursor-pointer"
+                      className="px-2.5 py-1 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-soft)] hover:bg-[var(--bg-subtle)] text-[11.5px] text-[var(--text-secondary)] cursor-pointer"
                     >
                       {job.enabled ? '暂停' : '启用'}
                     </button>
                     <button
                       type="button"
                       onClick={() => void deleteSchedule(job.id)}
-                      className="p-1.5 rounded-lg text-[var(--text-muted)] hover:text-red-500 cursor-pointer"
+                      aria-label={`删除定时任务 ${job.title}`}
+                      className="p-1.5 rounded-lg text-[var(--text-muted)] hover:text-[var(--danger-text)] cursor-pointer"
                       title="删除"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
@@ -457,12 +456,12 @@ export function PatrolRemote({
               <button
                 type="button"
                 onClick={() => void createSchedule()}
-                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] cursor-pointer"
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-[10px] bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] cursor-pointer apple-press"
               >
                 <Plus className="w-3.5 h-3.5" /> 添加
               </button>
             </div>
-            {schError && <div className="text-red-500 text-xs">{schError}</div>}
+            {schError && <div className="text-[var(--danger-text)] text-xs">{schError}</div>}
           </div>
         </div>
         )}
@@ -471,7 +470,7 @@ export function PatrolRemote({
         <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-5 space-y-4 shadow-[var(--shadow-card)]">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 font-semibold text-sm text-[var(--text-main)]">
-              <MessageCircle className="w-4 h-4 text-[var(--sage)]" /> 消息通道
+              <MessageCircle className="w-4 h-4 text-[var(--sage-text)]" /> 消息通道
             </div>
             <label className="inline-flex items-center gap-2 text-xs text-[var(--text-main)] cursor-pointer">
               <input
@@ -556,7 +555,7 @@ export function PatrolRemote({
                         type="button"
                         onClick={() => void startWechatQr()}
                         disabled={qrLoading}
-                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-[var(--accent)] text-white text-xs font-medium hover:bg-[var(--accent-hover)] cursor-pointer disabled:opacity-50"
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-[10px] bg-[var(--accent)] text-white text-xs font-medium hover:bg-[var(--accent-hover)] cursor-pointer disabled:opacity-50 apple-press"
                       >
                         <QrCode className="w-3.5 h-3.5" />
                         {qrLoading ? '获取中…' : claw?.connected ? '重新扫码' : '微信扫码登录'}
@@ -565,7 +564,8 @@ export function PatrolRemote({
                         <button
                           type="button"
                           onClick={() => void disconnectClawbot()}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-[var(--border-soft)] text-[var(--text-muted)] hover:text-red-500 cursor-pointer"
+                          aria-label="解除微信绑定"
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-[10px] border border-[var(--border-soft)] text-[var(--text-muted)] hover:text-[var(--danger-text)] cursor-pointer"
                           title="解除微信绑定"
                         >
                           <Unlink className="w-3.5 h-3.5" />
@@ -575,7 +575,7 @@ export function PatrolRemote({
                   </div>
 
                   {claw?.qrSession && claw.qrSession.status !== 'confirmed' && (
-                    <div className="p-3.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--accent)]/30 flex flex-col items-center gap-2.5 text-center">
+                    <div className="p-3.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--accent-ring)]/30 flex flex-col items-center gap-2.5 text-center">
                       <div
                         className="w-44 h-44 rounded-xl overflow-hidden bg-white p-2 border border-black/5"
                         dangerouslySetInnerHTML={{ __html: claw.qrSession.qrcodeSvg }}
@@ -592,7 +592,7 @@ export function PatrolRemote({
                           <button
                             type="button"
                             onClick={() => void submitWechatVerify()}
-                            className="px-3 py-1.5 rounded-lg bg-[var(--accent)] text-white cursor-pointer"
+                            className="px-3 py-1.5 rounded-lg bg-[var(--accent)] text-white cursor-pointer apple-press"
                           >
                             提交
                           </button>
@@ -601,8 +601,8 @@ export function PatrolRemote({
                     </div>
                   )}
 
-                  {qrError && <div className="text-[11px] text-red-500">{qrError}</div>}
-                  {claw?.lastError && <div className="text-[11px] text-amber-600 dark:text-amber-400">{claw.lastError}</div>}
+                  {qrError && <div className="text-[11.5px] text-[var(--danger-text)]">{qrError}</div>}
+                  {claw?.lastError && <div className="text-[11.5px] text-[var(--amber-text)]">{claw.lastError}</div>}
                 </div>
               ) : config.remote.wechat.mode === 'wecom_app' ? (
                 <>
@@ -704,7 +704,7 @@ export function PatrolRemote({
                   </div>
                 </>
               )}
-              {pushStatus.wechat && <div className="text-[11px] text-[var(--accent)]">{pushStatus.wechat}</div>}
+              {pushStatus.wechat && <div className="text-[11.5px] text-[var(--accent-text)]">{pushStatus.wechat}</div>}
             </div>
 
             {/* 2. QQ Official Bot (Default: Zero-Tunnel Official WebSocket Gateway!) */}
@@ -829,7 +829,7 @@ export function PatrolRemote({
                       {renderCopyBadge('qq_url', `${baseOrigin}/api/remote/qq/webhook`)}
                     </div>
                   )}
-                  {qqWs?.lastError && <div className="text-[11px] text-amber-600 dark:text-amber-400">{qqWs.lastError}</div>}
+                  {qqWs?.lastError && <div className="text-[11.5px] text-[var(--amber-text)]">{qqWs.lastError}</div>}
                 </>
               ) : (
                 <>
@@ -861,7 +861,7 @@ export function PatrolRemote({
                   </div>
                 </>
               )}
-              {pushStatus.qq && <div className="text-[11px] text-[var(--accent)]">{pushStatus.qq}</div>}
+              {pushStatus.qq && <div className="text-[11.5px] text-[var(--accent-text)]">{pushStatus.qq}</div>}
             </div>
 
             {/* 3. Feishu Official Self-Built App + Custom Group Webhook */}
@@ -1000,7 +1000,7 @@ export function PatrolRemote({
                   />
                 </>
               )}
-              {pushStatus.feishu && <div className="text-[11px] text-[var(--accent)]">{pushStatus.feishu}</div>}
+              {pushStatus.feishu && <div className="text-[11.5px] text-[var(--accent-text)]">{pushStatus.feishu}</div>}
             </div>
 
             {/* 4. Telegram Official Bot API (Default: Zero-Tunnel Long Polling!) */}
@@ -1082,8 +1082,8 @@ export function PatrolRemote({
                   {renderCopyBadge('tg_url', `${baseOrigin}/api/remote/telegram/webhook?token=${config.remote.inboundToken}`)}
                 </div>
               )}
-              {tgPoll?.lastError && <div className="text-[11px] text-amber-600 dark:text-amber-400">{tgPoll.lastError}</div>}
-              {pushStatus.telegram && <div className="text-[11px] text-[var(--accent)]">{pushStatus.telegram}</div>}
+              {tgPoll?.lastError && <div className="text-[11.5px] text-[var(--amber-text)]">{tgPoll.lastError}</div>}
+              {pushStatus.telegram && <div className="text-[11.5px] text-[var(--accent-text)]">{pushStatus.telegram}</div>}
 
               <div className="pt-2 border-t border-[var(--border-soft)] space-y-2">
                 <label className="inline-flex items-center gap-2 font-medium text-[var(--text-main)] cursor-pointer">
@@ -1158,7 +1158,7 @@ export function PatrolRemote({
           <div className="space-y-5">
         <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-5 space-y-4 shadow-[var(--shadow-card)]">
           <div className="flex items-center gap-2 font-semibold text-sm text-[var(--text-main)]">
-            <Globe className="w-4 h-4 text-[var(--accent)]" /> 网页远控
+            <Globe className="w-4 h-4 text-[var(--accent-text)]" /> 网页远控
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 text-xs">
@@ -1170,13 +1170,13 @@ export function PatrolRemote({
                   void onSaveConfig({ remote: { ...config.remote, publicBaseUrl: e.target.value } })
                 }
                 placeholder="https://heron.yourdomain.com"
-                className="w-full h-9 px-3 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
+                className="w-full h-9 px-3 rounded-[10px] border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
               />
             </div>
 
             <div className="space-y-1.5">
               <label className="text-[var(--text-secondary)] font-medium inline-flex items-center gap-1">
-                <Lock className="w-3.5 h-3.5 text-[var(--sage)]" /> 外网访问 PIN
+                <Lock className="w-3.5 h-3.5 text-[var(--sage-text)]" /> 外网访问 PIN
               </label>
               <input
                 type="password"
@@ -1185,7 +1185,7 @@ export function PatrolRemote({
                   void onSaveConfig({ remote: { ...config.remote, webAccessPin: e.target.value } })
                 }
                 placeholder="留空不锁屏"
-                className="w-full h-9 px-3 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
+                className="w-full h-9 px-3 rounded-[10px] border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
               />
             </div>
           </div>
@@ -1210,12 +1210,12 @@ export function PatrolRemote({
         <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-5 space-y-4 shadow-[var(--shadow-card)]">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 font-semibold text-sm text-[var(--text-main)]">
-              <Bell className="w-4 h-4 text-[var(--accent)]" /> 定时主动巡检
+              <Bell className="w-4 h-4 text-[var(--accent-text)]" /> 定时主动巡检
             </div>
             <button
               type="button"
               onClick={() => void onPatrolNow()}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[var(--accent)] text-white text-xs font-medium hover:bg-[var(--accent-hover)] cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-[10px] bg-[var(--accent)] text-white text-xs font-medium hover:bg-[var(--accent-hover)] cursor-pointer apple-press"
             >
               <RefreshCw className="w-3.5 h-3.5" /> 立即巡检一次
             </button>
@@ -1261,7 +1261,8 @@ export function PatrolRemote({
                   <button
                     type="button"
                     onClick={() => void removeTopic(idx)}
-                    className="text-[var(--text-muted)] hover:text-red-500 cursor-pointer"
+                    aria-label={`移除主题 ${topic}`}
+                    className="text-[var(--text-muted)] hover:text-[var(--danger-text)] cursor-pointer"
                   >
                     <X className="w-3 h-3" />
                   </button>

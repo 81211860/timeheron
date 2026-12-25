@@ -1,5 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { MessageSquare, ListTodo, Brain, Radio, Sliders, FileText, Sun, Moon } from 'lucide-react';
+import {
+  MessageSquare,
+  ListTodo,
+  Brain,
+  Radio,
+  Sliders,
+  FileText,
+  Sun,
+  Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
+  X,
+} from 'lucide-react';
 import type {
   AppConfig,
   ApprovalRequest,
@@ -25,12 +37,22 @@ type NavTab = 'chat' | 'memory' | 'tasks' | 'patrol' | 'settings';
 
 export function App() {
   const [nav, setNav] = useState<NavTab>('chat');
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return window.innerWidth < 900;
+  });
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [browserModalOpen, setBrowserModalOpen] = useState(false);
-  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
-    if (typeof window === 'undefined') return 'light';
-    return localStorage.getItem('muse_theme') === 'dark' ? 'dark' : 'light';
+  const [themeOverride, setThemeOverride] = useState<'light' | 'dark' | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const saved = localStorage.getItem('muse_theme');
+    return saved === 'dark' || saved === 'light' ? saved : null;
   });
+  const [systemDark, setSystemDark] = useState<boolean>(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return false;
+    return window.matchMedia('(prefers-color-scheme: dark)').matches;
+  });
+  const theme: 'light' | 'dark' = themeOverride ?? (systemDark ? 'dark' : 'light');
 
   const [turns, setTurns] = useState<SessionTurn[]>([]);
   const [tasks, setTasks] = useState<TaskRecord[]>([]);
@@ -58,14 +80,58 @@ export function App() {
   const [wechatVerifyCode, setWechatVerifyCode] = useState('');
   const activeRunIdRef = useRef<string | null>(null);
 
+  // Follow system appearance automatically unless user explicitly overrides (Apple HIG: dark-mode.md)
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = (e: MediaQueryListEvent) => setSystemDark(e.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
     try {
-      localStorage.setItem('muse_theme', theme);
+      if (themeOverride) {
+        localStorage.setItem('muse_theme', themeOverride);
+      } else {
+        localStorage.removeItem('muse_theme');
+      }
     } catch {
       // ignore storage errors
     }
-  }, [theme]);
+  }, [theme, themeOverride]);
+
+  // Standard macOS keyboard shortcuts: ⌘, (Settings), ⌘\ (Sidebar), Esc (Dismiss topmost modal/drawer)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey) {
+        if (e.key === ',') {
+          e.preventDefault();
+          setNav('settings');
+          return;
+        }
+        if (e.key === '\\') {
+          e.preventDefault();
+          setSidebarCollapsed((v) => !v);
+          return;
+        }
+      }
+      if (e.key === 'Escape') {
+        if (wechatModalOpen) {
+          setWechatModalOpen(false);
+        } else if (browserModalOpen) {
+          setBrowserModalOpen(false);
+        } else if (modalArtifact) {
+          setModalArtifact(null);
+        } else if (drawerOpen) {
+          setDrawerOpen(false);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [wechatModalOpen, browserModalOpen, modalArtifact, drawerOpen]);
 
   const refreshAll = useCallback(async () => {
     const authResp = await fetch('/api/auth/status').then((r) => r.json()).catch(() => ({ locked: false }));
@@ -384,11 +450,11 @@ export function App() {
           className="w-full max-w-sm rounded-3xl bg-[var(--bg-surface)] border border-[var(--border-soft)] shadow-[var(--shadow-float)] p-7 space-y-5 text-center"
         >
           <div className="w-12 h-12 rounded-2xl bg-[var(--text-main)] text-[var(--bg-surface)] flex items-center justify-center mx-auto">
-            <HeronMark className="w-7 h-7" crownColor="var(--accent)" />
+            <HeronMark className="w-7 h-7" crownColor="var(--heron-crown)" />
           </div>
           <div>
-            <h1 className="font-editorial text-xl font-bold">TimeHeron 远程访问</h1>
-            <p className="text-xs text-[var(--text-muted)] mt-1">已开启公网口令保护，请输入访问 PIN 解锁</p>
+            <h1 className="font-editorial text-xl font-semibold">TimeHeron 远程访问</h1>
+            <p className="text-xs text-[var(--text-muted)] mt-1">请输入访问 PIN 解锁</p>
           </div>
           <input
             type="password"
@@ -396,12 +462,13 @@ export function App() {
             value={pinInput}
             onChange={(e) => setPinInput(e.target.value)}
             placeholder="输入远程访问口令"
-            className="w-full h-10 px-3.5 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-sm text-center outline-none focus:border-[var(--accent)]"
+            aria-label="远程访问口令"
+            className="w-full h-10 px-3.5 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-sm text-center outline-none focus:border-[var(--accent-ring)]"
           />
-          {pinError && <div className="text-xs text-red-500">{pinError}</div>}
+          {pinError && <div className="text-xs text-[var(--danger-text)]">{pinError}</div>}
           <button
             type="submit"
-            className="w-full h-10 rounded-xl bg-[var(--accent)] text-white text-sm font-medium hover:bg-[var(--accent-hover)] cursor-pointer"
+            className="w-full h-10 rounded-xl bg-[var(--accent)] text-white text-sm font-medium hover:bg-[var(--accent-hover)] apple-press cursor-pointer"
           >
             解锁进入
           </button>
@@ -412,19 +479,48 @@ export function App() {
 
   return (
     <div className="h-screen w-screen flex overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-main)]">
-      {/* Slim Editorial Left Rail */}
-      <nav className="w-[68px] shrink-0 bg-[var(--bg-surface)] border-r border-[var(--border-soft)] flex flex-col items-center py-4 justify-between z-20">
-        <div className="flex flex-col items-center gap-6 w-full">
-          <button
-            type="button"
-            onClick={() => setNav('chat')}
-            title="TimeHeron · 时间鹤"
-            className="w-10 h-10 rounded-2xl bg-[var(--text-main)] text-[var(--bg-surface)] flex items-center justify-center shadow-xs cursor-pointer transition-transform hover:scale-105"
-          >
-            <HeronMark className="w-6 h-6" crownColor="var(--accent)" />
-          </button>
+      {/* Collapsible macOS Translucent Sidebar (Apple HIG: sidebars.md & liquid-glass.md) */}
+      <nav
+        aria-label="主导航"
+        className={`shrink-0 apple-sidebar-glass border-r border-[var(--border-soft)] flex flex-col justify-between py-3.5 z-20 transition-[width] duration-200 ease-out ${
+          sidebarCollapsed ? 'w-[64px] items-center px-2' : 'w-[216px] px-3'
+        }`}
+      >
+        <div className={`flex flex-col gap-5 w-full ${sidebarCollapsed ? 'items-center' : ''}`}>
+          {/* Brand Lockup + Collapse Button */}
+          <div className={`flex items-center w-full ${sidebarCollapsed ? 'justify-center' : 'justify-between px-1'}`}>
+            <button
+              type="button"
+              onClick={() => setNav('chat')}
+              aria-label="返回 TimeHeron 对话"
+              title="TimeHeron · 时间鹤"
+              className="flex items-center gap-2.5 min-w-0 cursor-pointer rounded-xl py-0.5 pr-1 hover:opacity-90 transition-opacity"
+            >
+              <span className="w-8 h-8 rounded-[10px] bg-[var(--text-main)] text-[var(--bg-surface)] flex items-center justify-center shrink-0 shadow-2xs">
+                <HeronMark className="w-[19px] h-[19px]" crownColor="var(--heron-crown)" />
+              </span>
+              {!sidebarCollapsed && (
+                <span className="font-editorial text-[15px] font-semibold text-[var(--text-main)] truncate">
+                  TimeHeron
+                </span>
+              )}
+            </button>
 
-          <div className="flex flex-col gap-1.5 w-full px-2">
+            {!sidebarCollapsed && (
+              <button
+                type="button"
+                onClick={() => setSidebarCollapsed(true)}
+                aria-label="收起侧边栏"
+                title="收起侧边栏 (⌘\)"
+                className="w-7 h-7 rounded-lg flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-main)] hover:bg-[var(--bg-subtle)] transition-colors cursor-pointer shrink-0"
+              >
+                <PanelLeftClose className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+
+          {/* Primary Navigation Items */}
+          <div className="flex flex-col gap-1 w-full">
             {navItems.map((item) => {
               const Icon = item.icon;
               const active = nav === item.id;
@@ -433,16 +529,42 @@ export function App() {
                   key={item.id}
                   type="button"
                   onClick={() => setNav(item.id)}
-                  className={`relative w-full py-2.5 rounded-xl flex flex-col items-center gap-1 text-[11px] font-medium transition-all cursor-pointer ${
+                  aria-current={active ? 'page' : undefined}
+                  aria-label={item.label}
+                  title={
+                    sidebarCollapsed
+                      ? item.id === 'settings'
+                        ? `${item.label} (⌘,)`
+                        : item.label
+                      : item.id === 'settings'
+                        ? '设置 (⌘,)'
+                        : undefined
+                  }
+                  className={`relative w-full rounded-[10px] font-medium transition-colors cursor-pointer apple-press ${
+                    sidebarCollapsed
+                      ? 'h-10 flex items-center justify-center'
+                      : 'h-9 px-2.5 flex items-center justify-between gap-2.5 text-[13.5px]'
+                  } ${
                     active
-                      ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
-                      : 'text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-main)]'
+                      ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
+                      : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]/80 hover:text-[var(--text-main)]'
                   }`}
                 >
-                  <Icon className="w-[18px] h-[18px]" strokeWidth={active ? 2.1 : 1.75} />
-                  <span>{item.label}</span>
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <Icon
+                      className={`w-[17px] h-[17px] shrink-0 ${active ? 'text-[var(--accent-text)]' : 'text-[var(--text-muted)]'}`}
+                      strokeWidth={active ? 2.1 : 1.75}
+                    />
+                    {!sidebarCollapsed && <span className="truncate">{item.label}</span>}
+                  </span>
                   {item.badge ? (
-                    <span className="absolute top-1 right-1.5 min-w-4 h-4 px-1 rounded-full bg-[var(--accent)] text-white text-[10px] flex items-center justify-center font-semibold">
+                    <span
+                      className={`${
+                        sidebarCollapsed
+                          ? 'absolute top-1 right-1.5 min-w-4 h-4 px-1 text-[10px]'
+                          : 'min-w-[20px] h-[18px] px-1.5 text-[11px]'
+                      } rounded-full bg-[var(--accent)] text-white flex items-center justify-center font-semibold tabular-nums`}
+                    >
                       {item.badge}
                     </span>
                   ) : null}
@@ -452,15 +574,32 @@ export function App() {
           </div>
         </div>
 
-        {/* Theme Switcher */}
-        <button
-          type="button"
-          onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
-          title={theme === 'dark' ? '切换暖纸日间模式' : '切换深夜暖炭模式'}
-          className="w-9 h-9 rounded-xl flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-main)] hover:bg-[var(--bg-subtle)] transition-colors cursor-pointer"
-        >
-          {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-        </button>
+        {/* Quiet Sidebar Footer: Expand + Appearance */}
+        <div className={`flex items-center gap-1 w-full pt-2 border-t border-[var(--border-soft)] ${sidebarCollapsed ? 'flex-col' : 'justify-between px-1'}`}>
+          {sidebarCollapsed && (
+            <button
+              type="button"
+              onClick={() => setSidebarCollapsed(false)}
+              aria-label="展开侧边栏"
+              title="展开侧边栏 (⌘\)"
+              className="w-9 h-9 rounded-[10px] flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-main)] hover:bg-[var(--bg-subtle)] transition-colors cursor-pointer"
+            >
+              <PanelLeftOpen className="w-4 h-4" />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setThemeOverride(theme === 'dark' ? 'light' : 'dark')}
+            aria-label={theme === 'dark' ? '切换浅色外观' : '切换深色外观'}
+            title={theme === 'dark' ? '切换浅色外观' : '切换深色外观'}
+            className={`rounded-[10px] flex items-center text-[var(--text-muted)] hover:text-[var(--text-main)] hover:bg-[var(--bg-subtle)] transition-colors cursor-pointer ${
+              sidebarCollapsed ? 'w-9 h-9 justify-center' : 'h-8 px-2.5 gap-2 text-xs font-medium'
+            }`}
+          >
+            {theme === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+            {!sidebarCollapsed && <span>{theme === 'dark' ? '浅色外观' : '深色外观'}</span>}
+          </button>
+        </div>
       </nav>
 
       {/* Main Content Workspace */}
@@ -535,11 +674,11 @@ export function App() {
           <div className="flex-1 overflow-y-auto px-6 py-7 muse-scroll">
             <div className="max-w-5xl mx-auto space-y-6">
               <div>
-                <h1 className="font-editorial text-2xl font-bold text-[var(--text-main)]">交付</h1>
+                <h1 className="font-editorial text-[22px] font-semibold text-[var(--text-main)]">交付</h1>
               </div>
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                 {tasks.length === 0 ? (
-                  <div className="col-span-full bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-12 text-center text-sm text-[var(--text-muted)]">
+                  <div className="col-span-full bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-12 text-center text-[13px] text-[var(--text-muted)]">
                     暂无后台任务
                   </div>
                 ) : (
@@ -565,14 +704,14 @@ export function App() {
                       >
                         <div className="flex items-start justify-between gap-3">
                           <div className="min-w-0">
-                            <div className="font-semibold text-sm text-[var(--text-main)]">{t.title}</div>
-                            <div className="text-xs text-[var(--text-muted)] mt-1 line-clamp-2 leading-relaxed">{t.goal}</div>
+                            <div className="font-semibold text-[14px] text-[var(--text-main)]">{t.title}</div>
+                            <div className="text-[12.5px] text-[var(--text-muted)] mt-1 line-clamp-2 leading-relaxed">{t.goal}</div>
                           </div>
-                          <span className="text-[11px] px-2.5 py-0.5 rounded-full bg-[var(--bg-subtle)] text-[var(--text-secondary)] shrink-0">
+                          <span className="text-[11.5px] px-2.5 py-0.5 rounded-full bg-[var(--bg-subtle)] text-[var(--text-secondary)] shrink-0 font-medium">
                             {statusLabel}
                           </span>
                         </div>
-                        <div className="text-[11px] text-[var(--text-muted)]">
+                        <div className="text-[12px] text-[var(--text-muted)] tabular-nums">
                           执行 {t.currentStep} 步 · 峰值 {(t.peakContextTokens / 1000).toFixed(1)}K · 压缩 {t.compactionCount} 次 · 省下 ~{(t.tokensSavedEstimate / 1000).toFixed(1)}K tokens
                         </div>
                         {t.artifacts.length > 0 && (
@@ -580,10 +719,11 @@ export function App() {
                             {t.artifacts.map((a) => (
                               <button
                                 key={a.id}
+                                type="button"
                                 onClick={() => setModalArtifact(a)}
-                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[var(--bg-subtle)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)] text-xs font-medium cursor-pointer transition-colors"
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[10px] bg-[var(--bg-subtle)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent-text)] text-xs font-medium cursor-pointer transition-colors apple-press"
                               >
-                                <FileText className="w-3.5 h-3.5 text-[var(--accent)]" /> {a.title}
+                                <FileText className="w-3.5 h-3.5 text-[var(--accent-text)]" /> {a.title}
                               </button>
                             ))}
                           </div>
@@ -596,19 +736,20 @@ export function App() {
 
               {artifacts.length > 0 && (
                 <div className="space-y-3 pt-2">
-                  <h2 className="text-sm font-semibold text-[var(--text-main)]">全部交付文档 ({artifacts.length})</h2>
+                  <h2 className="text-[14px] font-semibold text-[var(--text-main)]">全部交付文档 ({artifacts.length})</h2>
                   <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                     {artifacts.map((a) => (
                       <button
                         key={a.id}
+                        type="button"
                         onClick={() => setModalArtifact(a)}
-                        className="text-left p-4 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-soft)] hover:border-[var(--accent)] shadow-[var(--shadow-card)] space-y-1.5 cursor-pointer transition-colors"
+                        className="text-left p-4 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-soft)] hover:border-[var(--accent-ring)] shadow-[var(--shadow-card)] space-y-1.5 cursor-pointer transition-colors apple-press"
                       >
-                        <div className="text-sm font-medium text-[var(--text-main)] flex items-center gap-1.5">
-                          <FileText className="w-4 h-4 text-[var(--accent)] shrink-0" />
+                        <div className="text-[13.5px] font-medium text-[var(--text-main)] flex items-center gap-1.5">
+                          <FileText className="w-4 h-4 text-[var(--accent-text)] shrink-0" />
                           <span className="truncate">{a.title}</span>
                         </div>
-                        <div className="text-[11px] text-[var(--text-muted)]">
+                        <div className="text-[12px] text-[var(--text-muted)] tabular-nums">
                           {a.kind.toUpperCase()} · {new Date(a.createdAt).toLocaleString('zh-CN')}
                         </div>
                       </button>
@@ -642,29 +783,35 @@ export function App() {
       {/* 1-Click Personal WeChat ClawBot QR Connect Modal */}
       {wechatModalOpen && (
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="wechat-modal-title"
           className="fixed inset-0 z-50 bg-black/35 backdrop-blur-[2px] flex items-center justify-center p-4"
           onClick={() => setWechatModalOpen(false)}
         >
           <div
-            className="w-full max-w-sm rounded-3xl bg-[var(--bg-surface)] border border-[var(--border-soft)] shadow-[var(--shadow-float)] p-6 space-y-4 text-center"
+            className="w-full max-w-sm rounded-[22px] bg-[var(--bg-surface)] border border-[var(--border-soft)] shadow-[var(--shadow-float)] p-6 space-y-4 text-center"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between">
               <div className="text-left">
-                <h2 className="font-editorial text-lg font-bold text-[var(--text-main)]">连接微信</h2>
+                <h2 id="wechat-modal-title" className="font-editorial text-[17px] font-semibold text-[var(--text-main)]">
+                  连接微信
+                </h2>
               </div>
               <button
                 type="button"
                 onClick={() => setWechatModalOpen(false)}
-                className="w-7 h-7 rounded-lg hover:bg-[var(--bg-subtle)] text-[var(--text-muted)] flex items-center justify-center cursor-pointer"
+                aria-label="关闭弹窗"
+                className="w-7 h-7 rounded-lg hover:bg-[var(--bg-subtle)] text-[var(--text-muted)] hover:text-[var(--text-main)] flex items-center justify-center cursor-pointer transition-colors"
               >
-                ✕
+                <X className="w-4 h-4" />
               </button>
             </div>
 
             {wechatConnected && wechatQrStatus !== 'wait' && wechatQrStatus !== 'scaned' ? (
               <div className="py-5 space-y-3">
-                <div className="w-12 h-12 rounded-full bg-[var(--sage-soft)] text-[var(--sage)] flex items-center justify-center mx-auto text-xl font-bold">
+                <div className="w-12 h-12 rounded-full bg-[var(--sage-soft)] text-[var(--sage-text)] flex items-center justify-center mx-auto text-xl font-bold">
                   ✓
                 </div>
                 <div className="text-sm font-semibold text-[var(--text-main)]">微信已连接</div>
@@ -672,7 +819,7 @@ export function App() {
                   <button
                     type="button"
                     onClick={() => void handleRefreshWechatQr()}
-                    className="px-3 py-1.5 rounded-xl border border-[var(--border-soft)] text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                    className="px-3 py-1.5 rounded-[10px] border border-[var(--border-soft)] text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] cursor-pointer apple-press"
                   >
                     重新扫码
                   </button>
@@ -682,7 +829,7 @@ export function App() {
                       setWechatModalOpen(false);
                       setNav('patrol');
                     }}
-                    className="px-3.5 py-1.5 rounded-xl bg-[var(--accent)] text-white text-xs font-medium hover:bg-[var(--accent-hover)] cursor-pointer"
+                    className="px-3.5 py-1.5 rounded-[10px] bg-[var(--accent)] text-white text-xs font-medium hover:bg-[var(--accent-hover)] cursor-pointer apple-press"
                   >
                     管理通道
                   </button>
@@ -692,11 +839,11 @@ export function App() {
               <div className="space-y-3">
                 <div className="w-52 h-52 mx-auto rounded-2xl bg-white border border-black/10 p-2.5 flex items-center justify-center shadow-2xs">
                   {wechatQrLoading ? (
-                    <span className="text-xs text-neutral-500">获取二维码中…</span>
+                    <span className="text-xs text-neutral-600">获取二维码中…</span>
                   ) : wechatQrSvg ? (
                     <div className="w-full h-full" dangerouslySetInnerHTML={{ __html: wechatQrSvg }} />
                   ) : (
-                    <span className="text-xs text-neutral-500">点击下方按钮获取二维码</span>
+                    <span className="text-xs text-neutral-600">点击下方按钮获取二维码</span>
                   )}
                 </div>
 
@@ -710,24 +857,24 @@ export function App() {
                       value={wechatVerifyCode}
                       onChange={(e) => setWechatVerifyCode(e.target.value)}
                       placeholder="输入手机微信显示的验证码"
-                      className="flex-1 h-9 px-3 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-xs"
+                      className="flex-1 h-9 px-3 rounded-[10px] border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-xs"
                     />
                     <button
                       type="button"
                       onClick={() => void handleSubmitWechatVerify()}
-                      className="px-3 h-9 rounded-xl bg-[var(--accent)] text-white text-xs cursor-pointer"
+                      className="px-3 h-9 rounded-[10px] bg-[var(--accent)] text-white text-xs hover:bg-[var(--accent-hover)] cursor-pointer apple-press"
                     >
                       提交
                     </button>
                   </div>
                 )}
 
-                <div className="flex items-center justify-between pt-2 border-t border-[var(--border-soft)] text-[11px]">
+                <div className="flex items-center justify-between pt-2.5 border-t border-[var(--border-soft)] text-xs">
                   <button
                     type="button"
                     onClick={() => void handleRefreshWechatQr()}
                     disabled={wechatQrLoading}
-                    className="text-[var(--text-muted)] hover:text-[var(--accent)] cursor-pointer"
+                    className="text-[var(--text-muted)] hover:text-[var(--accent-text)] cursor-pointer"
                   >
                     刷新二维码
                   </button>
@@ -737,7 +884,7 @@ export function App() {
                       setWechatModalOpen(false);
                       setNav('patrol');
                     }}
-                    className="text-[var(--accent)] hover:underline cursor-pointer"
+                    className="text-[var(--accent-text)] hover:underline cursor-pointer"
                   >
                     更多通道 →
                   </button>

@@ -173,22 +173,25 @@ export function BrowserControlModal({ onClose }: { onClose: () => void }) {
 
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="browser-modal-title"
       className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-center justify-center p-4"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-3xl rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-soft)] shadow-[var(--shadow-float)] p-5 space-y-4 max-h-[90vh] overflow-y-auto muse-scroll"
+        className="w-full max-w-3xl rounded-[22px] bg-[var(--bg-surface)] border border-[var(--border-soft)] shadow-[var(--shadow-float)] p-5 space-y-4 max-h-[90vh] overflow-y-auto muse-scroll"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text-main)]">
-            <Globe className="w-4 h-4 text-[var(--accent)]" />
-            <span>浏览器</span>
+            <Globe className="w-4 h-4 text-[var(--accent-text)]" />
+            <span id="browser-modal-title">浏览器</span>
             {status?.browserName && (
               <span className="text-xs font-normal text-[var(--text-muted)]">{status.browserName}</span>
             )}
             {status?.running && (
-              <span className="px-2 py-0.5 rounded-full text-xs font-medium bg-[var(--sage-soft)] text-[var(--sage)]">
+              <span className="px-2 py-0.5 rounded-full text-xs font-medium bg-[var(--sage-soft)] text-[var(--sage-text)]">
                 {status.headless ? '后台' : '窗口'}
               </span>
             )}
@@ -196,7 +199,9 @@ export function BrowserControlModal({ onClose }: { onClose: () => void }) {
           <button
             type="button"
             onClick={onClose}
-            className="p-1.5 rounded-lg text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-main)] cursor-pointer"
+            aria-label="关闭浏览器控制窗口"
+            title="关闭 (Esc)"
+            className="p-1.5 rounded-lg text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-main)] cursor-pointer transition-colors"
           >
             <X className="w-4 h-4" />
           </button>
@@ -207,7 +212,7 @@ export function BrowserControlModal({ onClose }: { onClose: () => void }) {
             type="button"
             disabled={busy || !status?.available}
             onClick={() => void launch(false)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] text-xs font-medium cursor-pointer disabled:opacity-40"
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-[10px] bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] text-xs font-medium cursor-pointer disabled:opacity-40 apple-press"
           >
             <Monitor className="w-3.5 h-3.5" /> 打开窗口
           </button>
@@ -215,7 +220,7 @@ export function BrowserControlModal({ onClose }: { onClose: () => void }) {
             type="button"
             disabled={busy || !status?.available}
             onClick={() => void launch(true)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-subtle)] text-xs text-[var(--text-main)] cursor-pointer disabled:opacity-40"
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-[10px] border border-[var(--border-soft)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-subtle)] text-xs text-[var(--text-main)] cursor-pointer disabled:opacity-40 apple-press"
           >
             <EyeOff className="w-3.5 h-3.5" /> 后台启动
           </button>
@@ -224,7 +229,7 @@ export function BrowserControlModal({ onClose }: { onClose: () => void }) {
               type="button"
               disabled={busy}
               onClick={() => void closeBrowser()}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-red-500/25 bg-red-500/8 text-red-600 dark:text-red-400 hover:bg-red-500/15 text-xs cursor-pointer disabled:opacity-40 ml-auto"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[10px] border border-[var(--danger-text)]/25 bg-[var(--danger-soft)] text-[var(--danger-text)] hover:opacity-90 text-xs font-medium cursor-pointer disabled:opacity-40 ml-auto apple-press"
             >
               <Power className="w-3.5 h-3.5" /> 关闭
             </button>
@@ -243,7 +248,8 @@ export function BrowserControlModal({ onClose }: { onClose: () => void }) {
             type="button"
             disabled={busy || !status?.running}
             onClick={() => void runAction({ action: 'back' })}
-            className="p-2 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)] disabled:opacity-35 cursor-pointer"
+            aria-label="后退"
+            className="p-2 rounded-[10px] border border-[var(--border-soft)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)] disabled:opacity-35 cursor-pointer"
             title="后退"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
@@ -252,7 +258,8 @@ export function BrowserControlModal({ onClose }: { onClose: () => void }) {
             type="button"
             disabled={busy || !status?.running}
             onClick={() => void runAction({ action: 'forward' })}
-            className="p-2 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)] disabled:opacity-35 cursor-pointer"
+            aria-label="前进"
+            className="p-2 rounded-[10px] border border-[var(--border-soft)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)] disabled:opacity-35 cursor-pointer"
             title="前进"
           >
             <ArrowRight className="w-3.5 h-3.5" />
@@ -261,7 +268,8 @@ export function BrowserControlModal({ onClose }: { onClose: () => void }) {
             type="button"
             disabled={busy || !status?.running}
             onClick={() => void runAction({ action: 'reload' })}
-            className="p-2 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)] disabled:opacity-35 cursor-pointer"
+            aria-label="刷新页面"
+            className="p-2 rounded-[10px] border border-[var(--border-soft)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)] disabled:opacity-35 cursor-pointer"
             title="刷新"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} />
@@ -270,12 +278,13 @@ export function BrowserControlModal({ onClose }: { onClose: () => void }) {
             value={urlInput}
             onChange={(e) => setUrlInput(e.target.value)}
             placeholder="输入网址，如 https://github.com"
-            className="flex-1 min-w-[200px] h-8 px-3 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-xs text-[var(--text-main)] font-mono outline-none focus:border-[var(--accent)]"
+            aria-label="网址"
+            className="flex-1 min-w-[200px] h-8 px-3 rounded-[10px] border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-xs text-[var(--text-main)] font-mono outline-none focus:border-[var(--accent-ring)]"
           />
           <button
             type="submit"
             disabled={busy || !status?.available}
-            className="h-8 px-3 rounded-lg bg-[var(--text-main)] text-[var(--bg-surface)] text-xs font-medium hover:opacity-90 disabled:opacity-35 cursor-pointer"
+            className="h-8 px-3 rounded-[10px] bg-[var(--text-main)] text-[var(--bg-surface)] text-xs font-medium hover:opacity-90 disabled:opacity-35 cursor-pointer apple-press"
           >
             前往
           </button>
@@ -283,7 +292,8 @@ export function BrowserControlModal({ onClose }: { onClose: () => void }) {
             type="button"
             disabled={busy || !status?.running}
             onClick={() => void runAction({ action: 'scroll', direction: 'up', amount: 550 })}
-            className="p-2 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)] disabled:opacity-35 cursor-pointer"
+            aria-label="向上滚动"
+            className="p-2 rounded-[10px] border border-[var(--border-soft)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)] disabled:opacity-35 cursor-pointer"
             title="向上滚动"
           >
             <ChevronUp className="w-3.5 h-3.5" />
@@ -292,7 +302,8 @@ export function BrowserControlModal({ onClose }: { onClose: () => void }) {
             type="button"
             disabled={busy || !status?.running}
             onClick={() => void runAction({ action: 'scroll', direction: 'down', amount: 550 })}
-            className="p-2 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)] disabled:opacity-35 cursor-pointer"
+            aria-label="向下滚动"
+            className="p-2 rounded-[10px] border border-[var(--border-soft)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)] disabled:opacity-35 cursor-pointer"
             title="向下滚动"
           >
             <ChevronDown className="w-3.5 h-3.5" />
@@ -301,7 +312,7 @@ export function BrowserControlModal({ onClose }: { onClose: () => void }) {
             type="button"
             disabled={busy || !status?.running}
             onClick={() => void runAction({ action: 'screenshot' })}
-            className="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-subtle)] text-xs text-[var(--text-secondary)] disabled:opacity-35 cursor-pointer"
+            className="inline-flex items-center gap-1 h-8 px-2.5 rounded-[10px] border border-[var(--border-soft)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-subtle)] text-xs text-[var(--text-secondary)] disabled:opacity-35 cursor-pointer"
             title="刷新实时画面"
           >
             <Camera className="w-3.5 h-3.5" /> 截屏
@@ -316,9 +327,9 @@ export function BrowserControlModal({ onClose }: { onClose: () => void }) {
                 key={tab.index}
                 type="button"
                 onClick={() => void runAction({ action: 'switch_tab', tabIndex: tab.index })}
-                className={`px-2.5 py-1 rounded-lg text-[11px] max-w-[180px] truncate border cursor-pointer transition-colors ${
+                className={`px-2.5 py-1 rounded-lg text-[11.5px] max-w-[180px] truncate border cursor-pointer transition-colors ${
                   tab.active
-                    ? 'bg-[var(--accent-soft)] border-[var(--accent)]/35 text-[var(--accent)] font-medium'
+                    ? 'bg-[var(--accent-soft)] border-[var(--accent-ring)]/35 text-[var(--accent-text)] font-medium'
                     : 'bg-[var(--bg-canvas)] border-[var(--border-soft)] text-[var(--text-muted)] hover:text-[var(--text-main)]'
                 }`}
                 title={tab.url}
@@ -330,7 +341,8 @@ export function BrowserControlModal({ onClose }: { onClose: () => void }) {
               type="button"
               disabled={busy}
               onClick={() => void runAction({ action: 'new_tab' })}
-              className="p-1 rounded-lg border border-dashed border-[var(--border-soft)] text-[var(--text-muted)] hover:text-[var(--accent)] cursor-pointer shrink-0"
+              aria-label="新建标签页"
+              className="p-1.5 rounded-lg border border-dashed border-[var(--border-strong)] text-[var(--text-muted)] hover:text-[var(--accent-text)] cursor-pointer shrink-0"
               title="新建标签页"
             >
               <Plus className="w-3.5 h-3.5" />
@@ -339,7 +351,7 @@ export function BrowserControlModal({ onClose }: { onClose: () => void }) {
         )}
 
         {error && (
-          <div className="p-2.5 rounded-xl bg-red-500/10 border border-red-500/20 text-xs text-red-600 dark:text-red-400">
+          <div className="p-2.5 rounded-xl bg-[var(--danger-soft)] border border-[var(--danger-text)]/25 text-xs text-[var(--danger-text)]">
             {error}
           </div>
         )}
@@ -368,7 +380,7 @@ export function BrowserControlModal({ onClose }: { onClose: () => void }) {
               {status.scroll?.scrollable && (
                 <div className="pointer-events-none absolute right-2 top-3 bottom-3 w-1.5 rounded-full bg-black/15 dark:bg-white/15">
                   <div
-                    className="w-full rounded-full bg-[var(--accent)] transition-all duration-150"
+                    className="w-full rounded-full bg-[var(--accent-ring)] transition-all duration-150"
                     style={{
                       height: '24%',
                       transform: `translateY(${Math.round((status.scroll.percent / 100) * 316)}%)`,

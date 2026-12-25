@@ -40,7 +40,7 @@ const markdownComponents: Components = {
       {...props}
       target="_blank"
       rel="noopener noreferrer"
-      className="text-[var(--accent)] underline decoration-[var(--accent)]/40 underline-offset-2 hover:decoration-[var(--accent)]"
+      className="text-[var(--accent-text)] underline decoration-[var(--accent-text)]/40 underline-offset-2 hover:decoration-[var(--accent-text)]"
     />
   ),
 };
@@ -156,9 +156,9 @@ export function ChatHall({
     el.style.height = `${Math.min(el.scrollHeight, 148)}px`;
   }, [input]);
 
-  // Close popovers on outside click
+  // Close popovers on outside click and lightbox/popovers on Escape
   useEffect(() => {
-    if (!ideasOpen && !thinkingMenuOpen) return;
+    if (!ideasOpen && !thinkingMenuOpen && !lightboxUrl) return;
     const onDocClick = (e: MouseEvent) => {
       if (ideasOpen && ideasPopoverRef.current && !ideasPopoverRef.current.contains(e.target as Node)) {
         setIdeasOpen(false);
@@ -167,9 +167,20 @@ export function ChatHall({
         setThinkingMenuOpen(false);
       }
     };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (lightboxUrl) setLightboxUrl(null);
+        else if (ideasOpen) setIdeasOpen(false);
+        else if (thinkingMenuOpen) setThinkingMenuOpen(false);
+      }
+    };
     document.addEventListener('mousedown', onDocClick);
-    return () => document.removeEventListener('mousedown', onDocClick);
-  }, [ideasOpen, thinkingMenuOpen]);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [ideasOpen, thinkingMenuOpen, lightboxUrl]);
 
   const currentThinkingMeta = THINKING_OPTIONS.find((o) => o.id === thinkingLevel) || THINKING_OPTIONS[0];
 
@@ -309,10 +320,11 @@ export function ChatHall({
 
   return (
     <div className="flex-1 flex flex-col h-full min-w-0 bg-[var(--bg-canvas)] relative">
-      <header className="h-14 px-6 flex items-center justify-between gap-3 shrink-0 z-10 bg-[var(--bg-canvas)]/90 backdrop-blur-xs">
+      {/* Translucent Liquid Glass Top Toolbar (Functional Chrome Layer) */}
+      <header className="h-[52px] px-5 sm:px-6 flex items-center justify-between gap-3 shrink-0 z-10 apple-glass border-b border-[var(--border-soft)]">
         <div className="flex items-center gap-2 min-w-0">
-          <span className="font-editorial text-[17px] font-semibold tracking-tight text-[var(--text-main)]">
-            TimeHeron
+          <span className="font-editorial text-[15px] font-semibold text-[var(--text-main)] truncate">
+            对话
           </span>
         </div>
 
@@ -321,7 +333,8 @@ export function ChatHall({
             <button
               type="button"
               onClick={onOpenBrowser}
-              className="inline-flex items-center gap-1.5 h-8 px-3 rounded-full text-xs font-medium whitespace-nowrap text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-main)] transition-colors cursor-pointer"
+              aria-label="打开内置浏览器"
+              className="inline-flex items-center gap-1.5 h-8 px-3 rounded-full text-xs font-medium whitespace-nowrap text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-main)] transition-colors cursor-pointer apple-press"
               title="浏览器"
             >
               <Globe className="w-3.5 h-3.5" />
@@ -333,16 +346,17 @@ export function ChatHall({
             <button
               type="button"
               onClick={onOpenWechatQr}
-              className={`inline-flex items-center gap-1.5 h-8 px-3 rounded-full text-xs font-medium whitespace-nowrap transition-all cursor-pointer ${
+              aria-label={wechatConnected ? '微信已连接' : '连接微信'}
+              className={`inline-flex items-center gap-1.5 h-8 px-3 rounded-full text-xs font-medium whitespace-nowrap transition-all cursor-pointer apple-press ${
                 wechatConnected
-                  ? 'bg-[var(--sage-soft)] text-[var(--sage)] hover:opacity-90'
+                  ? 'bg-[var(--sage-soft)] text-[var(--sage-text)] hover:opacity-90'
                   : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-main)]'
               }`}
               title={wechatConnected ? '微信已连接' : '连接微信'}
             >
               {wechatConnected ? (
                 <>
-                  <span className="w-1.5 h-1.5 rounded-full bg-[var(--sage)]" />
+                  <span className="w-1.5 h-1.5 rounded-full bg-[var(--sage-text)]" />
                   <span>微信已连</span>
                 </>
               ) : (
@@ -358,31 +372,33 @@ export function ChatHall({
             <button
               type="button"
               onClick={() => setIdeasOpen((v) => !v)}
-              className={`inline-flex items-center gap-1.5 h-8 px-3 rounded-full text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
+              aria-expanded={ideasOpen}
+              aria-label="灵感提议"
+              className={`inline-flex items-center gap-1.5 h-8 px-3 rounded-full text-xs font-medium whitespace-nowrap transition-colors cursor-pointer apple-press ${
                 ideasOpen
                   ? 'bg-[var(--bg-subtle)] text-[var(--text-main)]'
-                  : 'text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-main)]'
+                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-main)]'
               }`}
               title="灵感"
             >
-              <Sparkles className={`w-3.5 h-3.5 ${ideas.length > 0 ? 'text-[var(--accent)]' : ''}`} />
+              <Sparkles className={`w-3.5 h-3.5 ${ideas.length > 0 ? 'text-[var(--accent-text)]' : ''}`} />
               <span>灵感</span>
               {ideas.length > 0 && (
-                <span className="min-w-4 h-4 px-1 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] font-semibold inline-flex items-center justify-center">
+                <span className="min-w-4 h-4 px-1 rounded-full bg-[var(--accent-soft)] text-[var(--accent-text)] text-[11px] font-semibold inline-flex items-center justify-center tabular-nums">
                   {ideas.length}
                 </span>
               )}
             </button>
 
             {ideasOpen && (
-              <div className="absolute right-0 mt-2 w-80 max-w-[85vw] rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-soft)] shadow-[var(--shadow-float)] p-3.5 space-y-3 z-40">
+              <div className="absolute right-0 mt-2 w-80 max-w-[85vw] rounded-[18px] bg-[var(--bg-surface)] border border-[var(--border-soft)] shadow-[var(--shadow-float)] p-3.5 space-y-3 z-40">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-semibold text-[var(--text-main)]">灵感提议</span>
                   <button
                     type="button"
                     onClick={() => void handlePatrol()}
                     disabled={patrolling}
-                    className="inline-flex items-center gap-1 text-xs text-[var(--text-muted)] hover:text-[var(--accent)] cursor-pointer disabled:opacity-50"
+                    className="inline-flex items-center gap-1 text-xs text-[var(--text-muted)] hover:text-[var(--accent-text)] cursor-pointer disabled:opacity-50"
                   >
                     <RefreshCw className={`w-3 h-3 ${patrolling ? 'animate-spin' : ''}`} />
                     {patrolling ? '刷新中…' : '刷新'}
@@ -400,7 +416,7 @@ export function ChatHall({
                       >
                         <div>
                           <div className="text-xs font-medium text-[var(--text-main)]">{idea.title}</div>
-                          <div className="text-[11px] text-[var(--text-muted)] mt-0.5 leading-relaxed">
+                          <div className="text-[11.5px] text-[var(--text-muted)] mt-0.5 leading-relaxed">
                             {idea.description}
                           </div>
                         </div>
@@ -411,14 +427,14 @@ export function ChatHall({
                               onAcceptIdea(idea.id);
                               setIdeasOpen(false);
                             }}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--accent)] text-white text-[11px] font-medium hover:bg-[var(--accent-hover)] cursor-pointer"
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--accent)] text-white text-[11.5px] font-medium hover:bg-[var(--accent-hover)] cursor-pointer apple-press"
                           >
                             <Check className="w-3 h-3" /> 去办
                           </button>
                           <button
                             type="button"
                             onClick={() => onDismissIdea(idea.id)}
-                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11.5px] text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-main)] cursor-pointer"
                           >
                             <X className="w-3 h-3" /> 忽略
                           </button>
@@ -431,35 +447,37 @@ export function ChatHall({
             )}
           </div>
 
-          {/* Dynamic Task Activity Capsule (quiet when idle, glows smoothly when active!) */}
+          {/* Dynamic Task Activity Capsule */}
           <button
             type="button"
             onClick={onToggleDrawer}
-            className={`inline-flex items-center gap-1.5 h-8 px-3 rounded-full text-xs font-medium whitespace-nowrap transition-all cursor-pointer ${
+            aria-expanded={drawerOpen}
+            aria-label={drawerOpen ? '收起后台任务抽屉' : '展开后台任务与审批'}
+            className={`inline-flex items-center gap-1.5 h-8 px-3 rounded-full text-xs font-medium whitespace-nowrap transition-all cursor-pointer apple-press ${
               pendingApprovalCount > 0
-                ? 'bg-[var(--amber-bg)] border border-[var(--amber-border)] text-amber-700 dark:text-amber-300'
+                ? 'bg-[var(--amber-bg)] border border-[var(--amber-border)] text-[var(--amber-text)]'
                 : activeRunning
-                  ? 'bg-[var(--accent-soft)] text-[var(--accent)] border border-[var(--accent)]/25'
+                  ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] border border-[var(--accent-ring)]/25'
                   : drawerOpen
                     ? 'bg-[var(--bg-subtle)] text-[var(--text-main)]'
-                    : 'text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-main)]'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-main)]'
             }`}
             title={drawerOpen ? '收起后台任务抽屉' : '展开后台任务与审批'}
           >
             {pendingApprovalCount > 0 ? (
               <>
-                <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse" />
-                <span>待你确认 ({pendingApprovalCount})</span>
+                <span className="w-2 h-2 rounded-full bg-[var(--amber-text)] animate-pulse" />
+                <span className="tabular-nums">待你确认 ({pendingApprovalCount})</span>
               </>
             ) : activeRunning ? (
               <>
-                <span className="w-2 h-2 rounded-full bg-[var(--accent)] animate-pulse" />
+                <span className="w-2 h-2 rounded-full bg-[var(--accent-ring)] animate-pulse" />
                 <span className="max-w-[120px] truncate">{activeRunning.title}</span>
               </>
             ) : (
               <>
                 <Activity className="w-3.5 h-3.5" />
-                <span>后台{totalTaskCount > 0 ? ` (${totalTaskCount})` : ''}</span>
+                <span className="tabular-nums">后台{totalTaskCount > 0 ? ` (${totalTaskCount})` : ''}</span>
               </>
             )}
           </button>
@@ -470,13 +488,13 @@ export function ChatHall({
       <div className="flex-1 overflow-y-auto px-5 sm:px-8 pt-4 pb-44 muse-scroll">
         <div className="max-w-[740px] mx-auto space-y-7">
           {needsApiKey && (
-            <div className="rounded-xl bg-[var(--bg-surface)] border border-[var(--border-soft)] px-4 py-2.5 flex items-center justify-between gap-3">
-              <span className="text-xs text-[var(--text-secondary)]">尚未配置模型 API Key</span>
+            <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-soft)] px-4 py-3 flex items-center justify-between gap-3 shadow-[var(--shadow-card)]">
+              <span className="text-[13px] text-[var(--text-secondary)]">尚未配置模型 API Key</span>
               {onOpenSettings && (
                 <button
                   type="button"
                   onClick={onOpenSettings}
-                  className="px-3 py-1 rounded-lg bg-[var(--accent)] text-white text-xs font-medium hover:bg-[var(--accent-hover)] cursor-pointer shrink-0"
+                  className="px-3.5 py-1.5 rounded-[10px] bg-[var(--accent)] text-white text-xs font-medium hover:bg-[var(--accent-hover)] cursor-pointer shrink-0 apple-press"
                 >
                   去设置
                 </button>
@@ -486,11 +504,11 @@ export function ChatHall({
 
           {turns.length === 0 && !isGenerating && (
             <div className="pt-20 sm:pt-28 space-y-8">
-              <div className="text-center space-y-3">
-                <div className="w-11 h-11 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-soft)] text-[var(--text-main)] flex items-center justify-center mx-auto">
-                  <HeronMark className="w-6 h-6" />
+              <div className="text-center space-y-3.5">
+                <div className="w-12 h-12 rounded-[14px] bg-[var(--bg-surface)] border border-[var(--border-soft)] shadow-[var(--shadow-card)] text-[var(--text-main)] flex items-center justify-center mx-auto">
+                  <HeronMark className="w-7 h-7" crownColor="var(--heron-crown)" />
                 </div>
-                <h2 className="font-editorial text-2xl sm:text-[28px] font-semibold text-[var(--text-main)] tracking-tight">
+                <h2 className="font-editorial text-2xl sm:text-[26px] font-semibold text-[var(--text-main)]">
                   {getTimeGreeting()}
                 </h2>
               </div>
@@ -506,7 +524,7 @@ export function ChatHall({
                     key={item.label}
                     type="button"
                     onClick={() => setInput(item.text)}
-                    className="px-3.5 py-2 rounded-full bg-[var(--bg-surface)] border border-[var(--border-soft)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-subtle)]/60 text-xs text-[var(--text-secondary)] hover:text-[var(--text-main)] transition-colors cursor-pointer"
+                    className="px-3.5 py-2 rounded-full bg-[var(--bg-surface)] border border-[var(--border-soft)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-subtle)]/60 text-[12.5px] text-[var(--text-secondary)] hover:text-[var(--text-main)] transition-colors cursor-pointer shadow-[var(--shadow-card)] apple-press"
                   >
                     {item.label}
                   </button>
@@ -534,6 +552,7 @@ export function ChatHall({
                           onClick={() => setLightboxUrl(img.url)}
                           className="group/img relative rounded-xl overflow-hidden border border-[var(--border-soft)] bg-[var(--bg-surface)] shadow-2xs hover:opacity-95 transition-opacity cursor-pointer"
                           title={`点击查看大图：${img.name}`}
+                          aria-label={`查看大图：${img.name}`}
                         >
                           <img
                             src={img.url}
@@ -545,11 +564,11 @@ export function ChatHall({
                     </div>
                   )}
                   {turn.content && (
-                    <div className="max-w-[78%] rounded-2xl px-4 py-2.5 bg-[var(--bg-subtle)] text-[var(--text-main)] text-[14.5px] leading-relaxed whitespace-pre-wrap break-words">
+                    <div className="max-w-[78%] rounded-[18px] px-4 py-2.5 bg-[var(--bg-subtle)] text-[var(--text-main)] text-[14.5px] leading-relaxed whitespace-pre-wrap break-words">
                       {turn.content}
                     </div>
                   )}
-                  <div className="text-[11px] text-[var(--text-muted)] pr-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                  <div className="text-[11.5px] text-[var(--text-muted)] pr-1 tabular-nums opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100 transition-opacity">
                     {timeLabel}
                   </div>
                 </div>
@@ -557,40 +576,35 @@ export function ChatHall({
             }
 
             return (
-              <div key={turn.turnId} className="group flex items-start gap-3.5">
-                <div
-                  className="w-7 h-7 rounded-full bg-[var(--bg-surface)] border border-[var(--border-soft)] text-[var(--text-main)] flex items-center justify-center shrink-0 mt-0.5 select-none shadow-2xs"
-                  title="TimeHeron · 时间鹤"
-                >
-                  <HeronMark className="w-4 h-4" />
-                </div>
-                <div className="flex-1 min-w-0">
+              <div key={turn.turnId} className="group flex flex-col items-start min-w-0">
+                <div className="w-full min-w-0">
                   {turn.statusPills && turn.statusPills.length > 0 && (
-                    <div className="flex flex-wrap items-center gap-1.5 mb-1.5 text-[11px] text-[var(--text-muted)]">
-                      <span className="inline-block w-1.5 h-1.5 rounded-full bg-[var(--accent)]/60" />
+                    <div className="flex flex-wrap items-center gap-1.5 mb-2 text-[12px] text-[var(--text-muted)]">
+                      <span className="inline-block w-1.5 h-1.5 rounded-full bg-[var(--accent-ring)]" />
                       <span>{turn.statusPills.join(' · ')}</span>
                     </div>
                   )}
 
                   {turn.reasoning && turn.reasoning.trim().length > 0 && (
-                    <div className="mb-2">
+                    <div className="mb-2.5">
                       <button
                         type="button"
                         onClick={() =>
                           setExpandedReasoningIds((prev) => ({ ...prev, [turn.turnId]: !prev[turn.turnId] }))
                         }
-                        className="inline-flex items-center gap-1 text-[11.5px] text-[var(--text-muted)] hover:text-[var(--text-main)] transition-colors cursor-pointer"
+                        aria-expanded={Boolean(expandedReasoningIds[turn.turnId])}
+                        className="inline-flex items-center gap-1.5 text-[12px] text-[var(--text-muted)] hover:text-[var(--text-main)] transition-colors cursor-pointer"
                       >
                         {expandedReasoningIds[turn.turnId] ? (
                           <ChevronDown className="w-3.5 h-3.5" />
                         ) : (
                           <ChevronRight className="w-3.5 h-3.5" />
                         )}
-                        <Brain className="w-3 h-3 text-[var(--accent)]/80" />
-                        <span>思考过程（{turn.reasoning.trim().length} 字）</span>
+                        <Brain className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+                        <span className="tabular-nums">思考过程（{turn.reasoning.trim().length} 字）</span>
                       </button>
                       {expandedReasoningIds[turn.turnId] && (
-                        <div className="mt-1.5 pl-3 pr-2 py-2 border-l-2 border-[var(--accent)]/35 bg-[var(--bg-surface)]/70 rounded-r-xl text-xs text-[var(--text-muted)] whitespace-pre-wrap leading-relaxed max-h-64 overflow-y-auto muse-scroll">
+                        <div className="mt-1.5 pl-3.5 pr-3 py-2.5 border-l-2 border-[var(--accent-ring)]/40 bg-[var(--bg-surface)] rounded-r-xl text-[12.5px] text-[var(--text-secondary)] whitespace-pre-wrap leading-relaxed max-h-64 overflow-y-auto muse-scroll">
                           {turn.reasoning.trim()}
                         </div>
                       )}
@@ -603,32 +617,33 @@ export function ChatHall({
                     </ReactMarkdown>
                   </div>
 
-                  {/* Subtle Footer Row: Real Memory Whisper + Hover Time/Copy */}
-                  <div className="flex flex-wrap items-center justify-between gap-2 mt-2">
+                  {/* Subtle Footer Row: Memory Recall + Accessible Hover/Focus/Touch Time & Copy */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 mt-2.5">
                     <div className="flex flex-wrap items-center gap-2">
                       {turn.recalledMemories && turn.recalledMemories.length > 0 && (
                         <button
                           type="button"
                           onClick={onOpenMemory}
-                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--bg-subtle)]/75 hover:bg-[var(--accent-soft)] text-[11px] text-[var(--text-muted)] hover:text-[var(--accent)] transition-colors cursor-pointer"
-                          title="点击查看个人记忆档案"
+                          className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[var(--bg-subtle)] hover:bg-[var(--accent-soft)] text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--accent-text)] transition-colors cursor-pointer"
+                          title="查看个人记忆档案"
                         >
-                          <Layers className="w-3 h-3 text-[var(--accent)]/80" />
+                          <Layers className="w-3 h-3 text-[var(--accent-text)]" />
                           <span>联想到：{turn.recalledMemories.join(' · ')}</span>
                         </button>
                       )}
                     </div>
 
-                    <div className="flex items-center gap-3 text-[11px] text-[var(--text-muted)] opacity-0 group-hover:opacity-100 transition-opacity">
-                      <span>{timeLabel}</span>
+                    <div className="flex items-center gap-3 text-[11.5px] text-[var(--text-muted)] opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100 transition-opacity">
+                      <span className="tabular-nums">{timeLabel}</span>
                       <button
                         type="button"
                         onClick={() => handleCopy(turn.turnId, turn.content)}
+                        aria-label="复制回复内容"
                         className="inline-flex items-center gap-1 hover:text-[var(--text-main)] cursor-pointer"
                       >
                         {copiedId === turn.turnId ? (
                           <>
-                            <Check className="w-3 h-3 text-[var(--sage)]" /> 已复制
+                            <Check className="w-3 h-3 text-[var(--sage-text)]" /> 已复制
                           </>
                         ) : (
                           <>
@@ -644,14 +659,11 @@ export function ChatHall({
           })}
 
           {isGenerating && (
-            <div className="flex items-start gap-3.5">
-              <div className="w-7 h-7 rounded-full bg-[var(--bg-surface)] border border-[var(--border-soft)] text-[var(--text-main)] flex items-center justify-center shrink-0 mt-0.5 shadow-2xs">
-                <HeronMark className="w-4 h-4" />
-              </div>
-              <div className="flex-1 min-w-0 space-y-2">
+            <div className="flex flex-col items-start min-w-0">
+              <div className="w-full min-w-0 space-y-2">
                 {livePills.length > 0 && (
-                  <div className="inline-flex items-center gap-1.5 text-xs text-[var(--accent)]">
-                    <span className="inline-block w-1.5 h-1.5 rounded-full bg-[var(--accent)] animate-pulse" />
+                  <div className="inline-flex items-center gap-1.5 text-xs text-[var(--accent-text)] font-medium">
+                    <span className="inline-block w-1.5 h-1.5 rounded-full bg-[var(--accent-ring)] animate-pulse" />
                     <span>{livePills[livePills.length - 1]}…</span>
                   </div>
                 )}
@@ -660,18 +672,19 @@ export function ChatHall({
                     <button
                       type="button"
                       onClick={() => setLiveReasoningOpen((v) => !v)}
-                      className="inline-flex items-center gap-1 text-[11.5px] text-[var(--text-muted)] hover:text-[var(--text-main)] cursor-pointer"
+                      aria-expanded={liveReasoningOpen}
+                      className="inline-flex items-center gap-1.5 text-[12px] text-[var(--text-muted)] hover:text-[var(--text-main)] cursor-pointer"
                     >
                       {liveReasoningOpen ? (
                         <ChevronDown className="w-3.5 h-3.5" />
                       ) : (
                         <ChevronRight className="w-3.5 h-3.5" />
                       )}
-                      <Brain className="w-3 h-3 text-[var(--accent)] animate-pulse" />
-                      <span>正在思考（{streamingReasoning.length} 字 · 点击{liveReasoningOpen ? '收起' : '查看'}）</span>
+                      <Brain className="w-3.5 h-3.5 text-[var(--accent-text)] animate-pulse" />
+                      <span className="tabular-nums">正在思考（{streamingReasoning.length} 字 · {liveReasoningOpen ? '收起' : '查看'}）</span>
                     </button>
                     {liveReasoningOpen && (
-                      <div className="mt-1.5 pl-3 pr-2 py-2 border-l-2 border-[var(--accent)]/35 bg-[var(--bg-surface)]/70 rounded-r-xl text-xs text-[var(--text-muted)] whitespace-pre-wrap leading-relaxed max-h-52 overflow-y-auto muse-scroll">
+                      <div className="mt-1.5 pl-3.5 pr-3 py-2.5 border-l-2 border-[var(--accent-ring)]/40 bg-[var(--bg-surface)] rounded-r-xl text-[12.5px] text-[var(--text-secondary)] whitespace-pre-wrap leading-relaxed max-h-52 overflow-y-auto muse-scroll">
                         {streamingReasoning}
                       </div>
                     )}
@@ -686,9 +699,9 @@ export function ChatHall({
                 ) : (
                   <div className="flex items-center gap-2 text-sm text-[var(--text-muted)] py-0.5">
                     <span className="inline-flex gap-1">
-                      <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)]/60 animate-bounce" />
-                      <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)]/60 animate-bounce [animation-delay:120ms]" />
-                      <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)]/60 animate-bounce [animation-delay:240ms]" />
+                      <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent-ring)] animate-bounce" />
+                      <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent-ring)] animate-bounce [animation-delay:120ms]" />
+                      <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent-ring)] animate-bounce [animation-delay:240ms]" />
                     </span>
                     <span className="text-xs">{livePills.length > 0 ? '整理结果中…' : '思考中…'}</span>
                   </div>
@@ -700,8 +713,8 @@ export function ChatHall({
         </div>
       </div>
 
-      {/* Floating Xuan-Paper Composer */}
-      <div className="pointer-events-none absolute inset-x-0 bottom-0 px-4 sm:px-8 pb-5 pt-10 bg-gradient-to-t from-[var(--bg-canvas)] via-[var(--bg-canvas)]/92 to-transparent">
+      {/* Floating Liquid Glass Composer Capsule (Concentric outer 20px / inner 10px) */}
+      <div className="pointer-events-none absolute inset-x-0 bottom-0 px-4 sm:px-8 pb-5 pt-10 bg-gradient-to-t from-[var(--bg-canvas)] via-[var(--bg-canvas)]/90 to-transparent">
         <form
           onSubmit={handleSubmit}
           onDragOver={(e) => {
@@ -718,10 +731,10 @@ export function ChatHall({
               void handleFilesUpload(e.dataTransfer.files);
             }
           }}
-          className={`pointer-events-auto max-w-[740px] mx-auto rounded-2xl bg-[var(--bg-surface)] border transition-all px-4 pt-3 pb-2.5 space-y-2 shadow-[var(--shadow-float)] ${
+          className={`pointer-events-auto max-w-[740px] mx-auto rounded-[20px] apple-glass border transition-all px-4 pt-3 pb-2.5 space-y-2 shadow-[var(--shadow-float)] ${
             isDragging
-              ? 'border-[var(--accent)] ring-2 ring-[var(--accent)]/25'
-              : 'border-[var(--border-soft)] focus-within:border-[var(--accent)]/55'
+              ? 'border-[var(--accent-ring)] ring-2 ring-[var(--accent-soft)]'
+              : 'border-[var(--border-soft)] focus-within:border-[var(--accent-ring)]/60'
           }`}
         >
           <input
@@ -753,7 +766,8 @@ export function ChatHall({
                   <button
                     type="button"
                     onClick={() => setPendingImages((prev) => prev.filter((_, i) => i !== idx))}
-                    className="absolute top-1 right-1 w-4 h-4 rounded-full bg-black/65 text-white flex items-center justify-center opacity-85 hover:opacity-100 cursor-pointer"
+                    aria-label="移除图片"
+                    className="absolute top-1 right-1 w-4 h-4 rounded-full bg-black/70 text-white flex items-center justify-center opacity-90 hover:opacity-100 cursor-pointer"
                     title="移除图片"
                   >
                     <X className="w-2.5 h-2.5" />
@@ -764,7 +778,8 @@ export function ChatHall({
                 <button
                   type="button"
                   onClick={() => fileRef.current?.click()}
-                  className="w-16 h-16 rounded-xl border border-dashed border-[var(--border-soft)] hover:border-[var(--accent)]/50 text-[var(--text-muted)] hover:text-[var(--accent)] flex flex-col items-center justify-center gap-0.5 text-[10px] transition-colors cursor-pointer"
+                  aria-label="继续添加图片"
+                  className="w-16 h-16 rounded-xl border border-dashed border-[var(--border-strong)] hover:border-[var(--accent-ring)] text-[var(--text-muted)] hover:text-[var(--accent-text)] flex flex-col items-center justify-center gap-0.5 text-[10.5px] transition-colors cursor-pointer"
                   title="继续添加图片（最多 4 张）"
                 >
                   <ImagePlus className="w-4 h-4" />
@@ -787,16 +802,18 @@ export function ChatHall({
             }}
             rows={1}
             placeholder={isDragging ? '松开上传…' : '发消息…'}
-            className="w-full bg-transparent resize-none outline-none text-[14.5px] text-[var(--text-main)] placeholder:text-[var(--text-muted)]/75 leading-relaxed max-h-36 muse-scroll"
+            aria-label="消息输入框"
+            className="w-full bg-transparent resize-none outline-none focus-visible:outline-none text-[14.5px] text-[var(--text-main)] placeholder:text-[var(--text-muted)] leading-relaxed max-h-36 muse-scroll"
           />
 
           <div className="flex items-center justify-between gap-2 pt-0.5">
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1">
               <button
                 type="button"
                 onClick={() => fileRef.current?.click()}
                 disabled={uploading}
-                className="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg text-xs text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-main)] transition-colors cursor-pointer"
+                aria-label="上传文件或图片"
+                className="inline-flex items-center gap-1 h-8 px-2.5 rounded-[10px] text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-main)] transition-colors cursor-pointer apple-press"
                 title="上传文件"
               >
                 <Paperclip className="w-3.5 h-3.5" />
@@ -807,10 +824,11 @@ export function ChatHall({
                 <button
                   type="button"
                   onClick={handleToggleVoice}
-                  className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                  aria-label={isListening ? '停止语音输入' : '开始语音输入'}
+                  className={`inline-flex items-center gap-1 h-8 px-2.5 rounded-[10px] text-xs font-medium transition-colors cursor-pointer apple-press ${
                     isListening
-                      ? 'bg-red-500/15 text-red-600 dark:text-red-400 animate-pulse'
-                      : 'text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-main)]'
+                      ? 'bg-[var(--danger-soft)] text-[var(--danger-text)] animate-pulse'
+                      : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-main)]'
                   }`}
                   title={isListening ? '停止语音' : '语音输入'}
                 >
@@ -824,10 +842,10 @@ export function ChatHall({
                 type="button"
                 onClick={onTogglePermissionMode}
                 title={permissionMode === 'autonomous' ? '切换为标准护栏' : '切换为完全自主'}
-                className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-lg text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                className={`inline-flex items-center gap-1 h-8 px-2.5 rounded-[10px] text-xs font-medium whitespace-nowrap transition-colors cursor-pointer apple-press ${
                   permissionMode === 'autonomous'
-                    ? 'bg-[var(--accent-soft)] text-[var(--accent)] hover:opacity-90'
-                    : 'text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-main)]'
+                    ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] hover:opacity-90'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-main)]'
                 }`}
               >
                 {permissionMode === 'autonomous' ? (
@@ -836,7 +854,7 @@ export function ChatHall({
                   </>
                 ) : (
                   <>
-                    <Shield className="w-3.5 h-3.5 text-[var(--sage)]" />
+                    <Shield className="w-3.5 h-3.5 text-[var(--sage-text)]" />
                     {permissionMode === 'strict' ? '保守确认' : '标准护栏'}
                   </>
                 )}
@@ -847,13 +865,14 @@ export function ChatHall({
                 <button
                   type="button"
                   onClick={() => setThinkingMenuOpen((v) => !v)}
+                  aria-expanded={thinkingMenuOpen}
                   title="思考强度"
-                  className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-lg text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                  className={`inline-flex items-center gap-1 h-8 px-2.5 rounded-[10px] text-xs font-medium whitespace-nowrap transition-colors cursor-pointer apple-press ${
                     thinkingLevel === 'high' || thinkingLevel === 'medium'
-                      ? 'bg-[var(--accent-soft)] text-[var(--accent)] hover:opacity-90'
+                      ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] hover:opacity-90'
                       : thinkingLevel === 'off'
                         ? 'bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-main)]'
-                        : 'text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-main)]'
+                        : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-main)]'
                   }`}
                 >
                   <Brain className="w-3.5 h-3.5" />
@@ -861,7 +880,7 @@ export function ChatHall({
                 </button>
 
                 {thinkingMenuOpen && (
-                  <div className="absolute left-0 bottom-9 w-36 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-soft)] shadow-[var(--shadow-float)] p-1 z-40 space-y-0.5">
+                  <div className="absolute left-0 bottom-10 w-36 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-soft)] shadow-[var(--shadow-float)] p-1 z-40 space-y-0.5">
                     {THINKING_OPTIONS.map((opt) => {
                       const active = thinkingLevel === opt.id;
                       return (
@@ -874,7 +893,7 @@ export function ChatHall({
                           }}
                           className={`w-full text-left px-2.5 py-1.5 rounded-lg transition-colors cursor-pointer flex items-center justify-between gap-2 text-xs ${
                             active
-                              ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-medium'
+                              ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium'
                               : 'hover:bg-[var(--bg-subtle)] text-[var(--text-main)]'
                           }`}
                         >
@@ -892,7 +911,8 @@ export function ChatHall({
               <button
                 type="button"
                 onClick={onStop}
-                className="w-8 h-8 rounded-xl bg-[var(--text-main)] text-[var(--bg-surface)] flex items-center justify-center hover:opacity-90 cursor-pointer transition-transform active:scale-95"
+                aria-label="停止生成"
+                className="w-8 h-8 rounded-[10px] bg-[var(--text-main)] text-[var(--bg-surface)] flex items-center justify-center hover:opacity-90 cursor-pointer apple-press"
                 title="停止生成"
               >
                 <Square className="w-3.5 h-3.5 fill-current" />
@@ -901,7 +921,8 @@ export function ChatHall({
               <button
                 type="submit"
                 disabled={!input.trim() && pendingImages.length === 0}
-                className="w-8 h-8 rounded-xl bg-[var(--accent)] text-white flex items-center justify-center hover:bg-[var(--accent-hover)] disabled:opacity-35 cursor-pointer transition-all active:scale-95"
+                aria-label="发送消息"
+                className="w-8 h-8 rounded-[10px] bg-[var(--accent)] text-white flex items-center justify-center hover:bg-[var(--accent-hover)] disabled:opacity-35 cursor-pointer apple-press"
                 title="发送 (Enter)"
               >
                 <Send className="w-3.5 h-3.5" />
@@ -914,14 +935,18 @@ export function ChatHall({
       {/* Image Lightbox Modal */}
       {lightboxUrl && (
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="图片预览"
           onClick={() => setLightboxUrl(null)}
           className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-6 cursor-zoom-out"
         >
           <button
             type="button"
             onClick={() => setLightboxUrl(null)}
+            aria-label="关闭图片预览"
             className="absolute top-5 right-5 w-9 h-9 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center cursor-pointer"
-            title="关闭预览"
+            title="关闭预览 (Esc)"
           >
             <X className="w-5 h-5" />
           </button>

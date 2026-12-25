@@ -206,12 +206,13 @@ export function MemoryStudio({
     <div className="flex-1 overflow-y-auto px-6 py-7 muse-scroll">
       <div className="max-w-5xl mx-auto space-y-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <h1 className="font-editorial text-2xl font-bold text-[var(--text-main)]">记忆</h1>
+          <h1 className="font-editorial text-[22px] font-semibold text-[var(--text-main)]">记忆</h1>
           <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={() => setToolsOpen((v) => !v)}
-              className={`px-3 py-2 rounded-xl border text-xs font-medium cursor-pointer transition-colors ${
+              aria-expanded={toolsOpen}
+              className={`px-3 py-1.5 rounded-[10px] border text-xs font-medium cursor-pointer transition-colors apple-press ${
                 toolsOpen
                   ? 'border-[var(--border-strong)] bg-[var(--bg-subtle)] text-[var(--text-main)]'
                   : 'border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-main)]'
@@ -223,7 +224,7 @@ export function MemoryStudio({
               type="button"
               onClick={handleFlush}
               disabled={flushing}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[var(--accent)] text-white text-xs font-medium hover:bg-[var(--accent-hover)] cursor-pointer disabled:opacity-50 transition-colors"
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-[10px] bg-[var(--accent)] text-white text-xs font-medium hover:bg-[var(--accent-hover)] cursor-pointer disabled:opacity-50 apple-press"
             >
               <Sparkles className={`w-3.5 h-3.5 ${flushing ? 'animate-spin' : ''}`} />
               {flushing ? '整理中…' : '整理记忆'}
@@ -232,34 +233,40 @@ export function MemoryStudio({
         </div>
 
         {notice && (
-          <div className="px-4 py-2.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--accent)]/40 text-xs text-[var(--text-main)] flex items-center justify-between">
+          <div className="px-4 py-2.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--accent-ring)]/40 text-xs text-[var(--text-main)] flex items-center justify-between">
             <span>{notice}</span>
-            <button onClick={() => setNotice('')} className="text-[var(--text-muted)] hover:text-[var(--text-main)] cursor-pointer">
+            <button
+              type="button"
+              onClick={() => setNotice('')}
+              aria-label="关闭提示"
+              className="text-[var(--text-muted)] hover:text-[var(--text-main)] cursor-pointer"
+            >
               <X className="w-3.5 h-3.5" />
             </button>
           </div>
         )}
 
-        <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-soft)] p-6 space-y-2.5">
+        <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-soft)] shadow-[var(--shadow-card)] p-5 space-y-2">
           <div className="flex items-center gap-2">
-            <span className="w-2 h-2 rounded-full bg-[var(--accent)]" />
-            <span className="font-editorial text-base font-bold text-[var(--text-main)]">关于你</span>
+            <span className="w-2 h-2 rounded-full bg-[var(--accent-ring)]" />
+            <span className="text-[14px] font-semibold text-[var(--text-main)]">关于你</span>
           </div>
-          <p className="text-sm text-[var(--text-secondary)] leading-[1.85] font-editorial">
+          <p className="text-[13.5px] text-[var(--text-secondary)] leading-relaxed">
             {userSketch || '随着聊天增多，这里会逐渐记住你的偏好和习惯。'}
           </p>
         </div>
 
         {/* Inline Original Turn Drawer (when user clicks "原话" on any card or searches ref) */}
         {refResult && (
-          <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--accent)]/35 p-4 space-y-2 shadow-[var(--shadow-card)]">
+          <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--accent-ring)]/35 p-4 space-y-2 shadow-[var(--shadow-card)]">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-[var(--accent)] inline-flex items-center gap-1.5">
+              <span className="text-xs font-semibold text-[var(--accent-text)] inline-flex items-center gap-1.5">
                 <Quote className="w-3.5 h-3.5" /> 历史原话溯源 · {refTitle}
               </span>
               <button
                 type="button"
                 onClick={() => setRefResult('')}
+                aria-label="关闭溯源面板"
                 className="text-[var(--text-muted)] hover:text-[var(--text-main)] cursor-pointer"
               >
                 <X className="w-4 h-4" />
@@ -273,17 +280,19 @@ export function MemoryStudio({
 
         {/* Main Archive Tabs + Gallery */}
         <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-soft)] shadow-[var(--shadow-card)] overflow-hidden">
-          <div className="flex flex-wrap items-center justify-between gap-2 px-4 pt-3 border-b border-[var(--border-soft)] bg-[var(--bg-canvas)]/55">
-            <div className="flex flex-wrap gap-1">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-[var(--border-soft)] bg-[var(--bg-canvas)]/55">
+            <div role="tablist" aria-label="记忆分类" className="flex flex-wrap gap-1">
               {VOLUME_LABELS.map((v) => (
                 <button
                   key={v.key}
                   type="button"
+                  role="tab"
+                  aria-selected={activeTab === v.key}
                   onClick={() => setActiveTab(v.key)}
-                  className={`px-3 py-2 text-xs font-medium rounded-t-lg transition-colors cursor-pointer ${
+                  className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-colors cursor-pointer ${
                     activeTab === v.key
-                      ? 'bg-[var(--bg-surface)] border border-b-0 border-[var(--border-soft)] text-[var(--accent)]'
-                      : 'text-[var(--text-muted)] hover:text-[var(--text-main)]'
+                      ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
+                      : 'text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-main)]'
                   }`}
                 >
                   {v.label}
@@ -291,33 +300,39 @@ export function MemoryStudio({
               ))}
               <button
                 type="button"
+                role="tab"
+                aria-selected={activeTab === 'recap'}
                 onClick={() => setActiveTab('recap')}
-                className={`px-3 py-2 text-xs font-medium rounded-t-lg transition-colors cursor-pointer ${
+                className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-colors cursor-pointer ${
                   activeTab === 'recap'
-                    ? 'bg-[var(--bg-surface)] border border-b-0 border-[var(--border-soft)] text-[var(--accent)]'
-                    : 'text-[var(--text-muted)] hover:text-[var(--text-main)]'
+                    ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
+                    : 'text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-main)]'
                 }`}
               >
                 对话回顾
               </button>
               <button
                 type="button"
+                role="tab"
+                aria-selected={activeTab === 'details'}
                 onClick={() => setActiveTab('details')}
-                className={`px-3 py-2 text-xs font-medium rounded-t-lg transition-colors cursor-pointer ${
+                className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-colors cursor-pointer tabular-nums ${
                   activeTab === 'details'
-                    ? 'bg-[var(--bg-surface)] border border-b-0 border-[var(--border-soft)] text-[var(--accent)]'
-                    : 'text-[var(--text-muted)] hover:text-[var(--text-main)]'
+                    ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
+                    : 'text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-main)]'
                 }`}
               >
                 任务详单 ({memory?.details.length || 0})
               </button>
               <button
                 type="button"
+                role="tab"
+                aria-selected={activeTab === 'git'}
                 onClick={() => setActiveTab('git')}
-                className={`px-3 py-2 text-xs font-medium rounded-t-lg inline-flex items-center gap-1 transition-colors cursor-pointer ${
+                className={`px-3 py-1.5 text-xs font-medium rounded-lg inline-flex items-center gap-1 transition-colors cursor-pointer ${
                   activeTab === 'git'
-                    ? 'bg-[var(--bg-surface)] border border-b-0 border-[var(--border-soft)] text-[var(--accent)]'
-                    : 'text-[var(--text-muted)] hover:text-[var(--text-main)]'
+                    ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
+                    : 'text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-main)]'
                 }`}
               >
                 <GitBranch className="w-3.5 h-3.5" /> 时光机
@@ -328,7 +343,7 @@ export function MemoryStudio({
               <button
                 type="button"
                 onClick={() => setRawMode((v) => !v)}
-                className="mb-1.5 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)] text-[11px] text-[var(--text-muted)] cursor-pointer"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)] text-xs text-[var(--text-secondary)] cursor-pointer apple-press"
               >
                 {rawMode ? (
                   <>
@@ -373,14 +388,14 @@ export function MemoryStudio({
                             </div>
                             <p className="text-xs text-[var(--text-secondary)] leading-relaxed">{card.fact}</p>
                             {card.constraint && card.constraint !== '无' && (
-                              <div className="inline-flex items-start gap-1.5 px-2.5 py-1.5 rounded-lg bg-[var(--accent-soft)] text-[11px] text-[var(--accent)] leading-snug">
+                              <div className="inline-flex items-start gap-1.5 px-2.5 py-1.5 rounded-lg bg-[var(--accent-soft)] text-[11.5px] text-[var(--accent-text)] leading-snug">
                                 <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
                                 <span>{card.constraint}</span>
                               </div>
                             )}
                           </div>
 
-                          <div className="flex items-center justify-between pt-2 border-t border-[var(--border-soft)] text-[11px] text-[var(--text-muted)]">
+                          <div className="flex items-center justify-between pt-2 border-t border-[var(--border-soft)] text-[11.5px] text-[var(--text-muted)]">
                             <span className="truncate">
                               {card.relation && card.relation !== '无' ? card.relation : '已长期记住'}
                             </span>
@@ -388,7 +403,7 @@ export function MemoryStudio({
                               <button
                                 type="button"
                                 onClick={() => void handleLookupRef(card.ref)}
-                                className="inline-flex items-center gap-1 text-[var(--text-muted)] hover:text-[var(--accent)] shrink-0 cursor-pointer"
+                                className="inline-flex items-center gap-1 text-[var(--text-muted)] hover:text-[var(--accent-text)] shrink-0 cursor-pointer"
                               >
                                 <Quote className="w-3 h-3" /> 原话
                               </button>
@@ -455,8 +470,8 @@ export function MemoryStudio({
                         onClick={() => void handleOpenDetail(d.name)}
                         className={`w-full text-left px-3 py-2 rounded-xl border text-xs cursor-pointer transition-colors ${
                           selectedDetailName === d.name
-                            ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-main)]'
-                            : 'border-[var(--border-soft)] bg-[var(--bg-canvas)] hover:border-[var(--accent)]/40 text-[var(--text-secondary)]'
+                            ? 'border-[var(--accent-ring)] bg-[var(--accent-soft)] text-[var(--text-main)]'
+                            : 'border-[var(--border-soft)] bg-[var(--bg-canvas)] hover:border-[var(--accent-ring)]/40 text-[var(--text-secondary)]'
                         }`}
                       >
                         <div className="font-medium truncate">{d.name}</div>
@@ -477,7 +492,7 @@ export function MemoryStudio({
                       key={h.hash}
                       className={`p-3 rounded-xl border flex items-center justify-between gap-2 transition-colors ${
                         selectedCommitHash === h.hash
-                          ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                          ? 'border-[var(--accent-ring)] bg-[var(--accent-soft)]'
                           : 'border-[var(--border-soft)] bg-[var(--bg-canvas)]'
                       }`}
                     >
@@ -516,9 +531,9 @@ export function MemoryStudio({
 
         {toolsOpen && (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-4 space-y-2.5">
+            <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-4 space-y-2.5 shadow-[var(--shadow-card)]">
               <div className="text-xs font-semibold text-[var(--text-main)] flex items-center gap-1.5">
-                <FolderSearch className="w-4 h-4 text-[var(--sage)]" /> 索引文件夹
+                <FolderSearch className="w-4 h-4 text-[var(--sage-text)]" /> 索引文件夹
               </div>
               <div className="flex gap-2">
                 <input
@@ -531,22 +546,23 @@ export function MemoryStudio({
                     }
                   }}
                   placeholder="/path/to/folder"
-                  className="flex-1 px-3 py-2 text-xs rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)] placeholder:text-[var(--text-muted)] outline-none focus:border-[var(--accent)]"
+                  aria-label="文件夹路径"
+                  className="flex-1 px-3 py-2 text-xs rounded-[10px] border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)] placeholder:text-[var(--text-muted)] outline-none focus:border-[var(--accent-ring)]"
                 />
                 <button
                   type="button"
                   onClick={() => void handleIndexFolder()}
                   disabled={indexing || !folderInput.trim()}
-                  className="px-3.5 py-2 rounded-xl bg-[var(--text-main)] text-[var(--bg-surface)] text-xs font-medium hover:opacity-85 disabled:opacity-40 cursor-pointer shrink-0"
+                  className="px-3.5 py-2 rounded-[10px] bg-[var(--text-main)] text-[var(--bg-surface)] text-xs font-medium hover:opacity-85 disabled:opacity-40 cursor-pointer shrink-0 apple-press"
                 >
                   {indexing ? '索引中…' : '索引'}
                 </button>
               </div>
             </div>
 
-            <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-4 space-y-2.5">
+            <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-4 space-y-2.5 shadow-[var(--shadow-card)]">
               <div className="text-xs font-semibold text-[var(--text-main)] flex items-center gap-1.5">
-                <Search className="w-4 h-4 text-[var(--accent)]" /> 原话溯源
+                <Search className="w-4 h-4 text-[var(--accent-text)]" /> 原话溯源
               </div>
               <div className="flex gap-2">
                 <input
@@ -559,12 +575,13 @@ export function MemoryStudio({
                     }
                   }}
                   placeholder="boss#turn_0001"
-                  className="flex-1 px-3 py-2 text-xs rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)] placeholder:text-[var(--text-muted)] outline-none focus:border-[var(--accent)]"
+                  aria-label="对话编号"
+                  className="flex-1 px-3 py-2 text-xs rounded-[10px] border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)] placeholder:text-[var(--text-muted)] outline-none focus:border-[var(--accent-ring)]"
                 />
                 <button
                   type="button"
                   onClick={() => void handleLookupRef()}
-                  className="px-3.5 py-2 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-subtle)] text-xs font-medium text-[var(--text-main)] cursor-pointer shrink-0"
+                  className="px-3.5 py-2 rounded-[10px] border border-[var(--border-soft)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-subtle)] text-xs font-medium text-[var(--text-main)] cursor-pointer shrink-0 apple-press"
                 >
                   查询
                 </button>
