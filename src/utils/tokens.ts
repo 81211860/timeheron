@@ -37,14 +37,37 @@ export function estimateMessagesTokens(
 }
 
 export function stripThinkTags(text: string): { clean: string; thinking: string } {
+  if (!text) return { clean: '', thinking: '' };
   const thinkingParts: string[] = [];
-  const clean = text
-    .replace(/<think>([\s\S]*?)<\/think>/gi, (_m, inner) => {
+
+  // 1. Strip matched closed <think>...</think> and <thinking>...</thinking> blocks
+  let remaining = text.replace(
+    /<(think|thinking)(?:\s[^>]*)?>([\s\S]*?)<\/\1\s*>/gi,
+    (_m, _tag, inner: string) => {
       if (inner && inner.trim()) thinkingParts.push(inner.trim());
       return '';
-    })
-    .trim();
-  return { clean, thinking: thinkingParts.join('\n') };
+    }
+  );
+
+  // 2. Strip rare cross-closed blocks (e.g. <think>...</thinking> or <thinking>...</think>)
+  remaining = remaining.replace(
+    /<(?:think|thinking)(?:\s[^>]*)?>([\s\S]*?)<\/(?:think|thinking)\s*>/gi,
+    (_m, inner: string) => {
+      if (inner && inner.trim()) thinkingParts.push(inner.trim());
+      return '';
+    }
+  );
+
+  // 3. Protect against unclosed trailing <think> or <thinking> blocks (e.g. truncated at max_tokens)
+  remaining = remaining.replace(
+    /<(?:think|thinking)(?:\s[^>]*)?>([\s\S]*)$/i,
+    (_m, inner: string) => {
+      if (inner && inner.trim()) thinkingParts.push(inner.trim());
+      return '';
+    }
+  );
+
+  return { clean: remaining.trim(), thinking: thinkingParts.join('\n') };
 }
 
 /**
@@ -96,8 +119,24 @@ export function todayDateStr(): string {
   return `${y}-${m}-${d}`;
 }
 
+export function isMaskedSecret(val: string | undefined | null): boolean {
+  if (!val) return false;
+  const trimmed = val.trim();
+  if (!trimmed) return false;
+  if (trimmed === '****' || /^[*•]{3,}$/.test(trimmed)) return true;
+  if (trimmed.includes('****')) return true;
+  if (trimmed.includes('...') || trimmed.includes('…')) return true;
+  return false;
+}
+
+export function maskSecret(secret: string | undefined | null): string {
+  if (!secret) return '';
+  if (isMaskedSecret(secret)) return secret;
+  if (secret.length <= 10) return '****';
+  if (secret.length <= 14) return `${secret.slice(0, 3)}...${secret.slice(-2)}`;
+  return `${secret.slice(0, 6)}...${secret.slice(-4)}`;
+}
+
 export function maskApiKey(key: string): string {
-  if (!key) return '';
-  if (key.length <= 10) return '****';
-  return `${key.slice(0, 6)}...${key.slice(-4)}`;
+  return maskSecret(key);
 }

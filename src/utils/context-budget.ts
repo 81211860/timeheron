@@ -29,6 +29,8 @@ export interface BudgetAuditRecord {
   actualPromptTokens?: number;
 }
 
+const INLINE_BASE64_IMAGE_RE = /data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=\s]{256,}/g;
+
 /**
  * Single-exit, self-calibrating Context Budget Gate.
  * Guarantees that EVERY outbound LLM request satisfies:
@@ -64,10 +66,98 @@ export class ContextBudgetGate {
     }
   }
 
+  private stripMessageImages(
+    msg: ChatMessage,
+    stripStructuredImages: boolean
+  ): { message: ChatMessage; changed: boolean } {
+    let changed = false;
+    let nextContent: unknown = msg.content;
+    let nextImages = msg.images;
+    let strippedNote = '';
+
+    if (stripStructuredImages && nextImages && nextImages.length > 0) {
+      const names = nextImages.map((img, idx) => img.name || `image_${idx + 1}`).join('、');
+      strippedNote = `\n[历史图片已按上下文预算剥离：${names}]`;
+      nextImages = undefined;
+      changed = true;
+    }
+
+    if (typeof nextContent === 'string') {
+      INLINE_BASE64_IMAGE_RE.lastIndex = 0;
+      if (INLINE_BASE64_IMAGE_RE.test(nextContent)) {
+        INLINE_BASE64_IMAGE_RE.lastIndex = 0;
+        nextContent = nextContent.replace(INLINE_BASE64_IMAGE_RE, '[历史图片 base64 已按上下文预算剥离]');
+        changed = true;
+      }
+      if (strippedNote) {
+        nextContent = `${nextContent as string}${strippedNote}`;
+      }
+    } else if (Array.isArray(nextContent)) {
+      const mapped = nextContent.map((part: unknown) => {
+        if (!part || typeof part !== 'object') return part;
+        const p = part as Record<string, unknown>;
+        if (p.type === 'image_url') {
+          const url = typeof p.image_url === 'string'
+            ? p.image_url
+            : typeof (p.image_url as Record<string, unknown> | undefined)?.url === 'string'
+              ? String((p.image_url as Record<string, unknown>).url)
+              : '';
+          if (stripStructuredImages || (url.startsWith('data:image/') && url.length > 256)) {
+            changed = true;
+            return { type: 'text', text: '[历史图片 image_url 已按上下文预算剥离]' };
+          }
+        }
+        if (p.type === 'text' && typeof p.text === 'string') {
+          INLINE_BASE64_IMAGE_RE.lastIndex = 0;
+          if (INLINE_BASE64_IMAGE_RE.test(p.text)) {
+            INLINE_BASE64_IMAGE_RE.lastIndex = 0;
+            changed = true;
+            return { ...p, text: p.text.replace(INLINE_BASE64_IMAGE_RE, '[历史图片 base64 已按上下文预算剥离]') };
+          }
+        }
+        return part;
+      });
+      if (strippedNote) {
+        mapped.push({ type: 'text', text: strippedNote.trim() });
+      }
+      if (changed) {
+        nextContent = mapped;
+      }
+    }
+
+    if (!changed) {
+      return { message: msg, changed: false };
+    }
+
+    const updated: ChatMessage = {
+      ...msg,
+      content: nextContent as string,
+    };
+    if (!nextImages) {
+      delete updated.images;
+    } else {
+      updated.images = nextImages;
+    }
+    return { message: updated, changed: true };
+  }
+
   estimateRawRequestTokens(messages: ChatMessage[], tools?: ToolDefinition[]): number {
     let total = 32; // request envelope overhead
     for (const m of messages) {
-      total += 8 + estimateTokens(m.content || '');
+      total += 8;
+      if (typeof m.content === 'string') {
+        total += estimateTokens(m.content);
+      } else if (Array.isArray(m.content as unknown)) {
+        for (const part of m.content as unknown as Array<Record<string, unknown>>) {
+          if (part?.type === 'image_url') {
+            total += 420;
+          } else if (typeof part?.text === 'string') {
+            total += estimateTokens(part.text);
+          } else {
+            total += estimateTokens(JSON.stringify(part));
+          }
+        }
+      }
       if (m.images && m.images.length > 0) total += m.images.length * 420;
       if (m.name) total += estimateTokens(m.name) + 2;
       if (m.tool_call_id) total += 6;
@@ -103,6 +193,7 @@ export class ContextBudgetGate {
 
     const msgs: ChatMessage[] = inputMessages.map((m) => ({
       ...m,
+      ...(m.images ? { images: m.images.map((img) => ({ ...img })) } : {}),
       ...(m.tool_calls ? { tool_calls: m.tool_calls.map((tc) => ({ ...tc })) } : {}),
     }));
 
@@ -130,6 +221,7 @@ export class ContextBudgetGate {
 
     // Stage 2: Evict oldest non-system conversation turns in protocol-valid groups
     // Keep all leading system messages intact + keep at least the final turn/tool-group
+    // Guarantee the first non-system message is never an orphaned assistant/tool message
     if (currentTokens() > maxPromptTokens) {
       let firstConvIdx = 0;
       while (firstConvIdx < msgs.length && msgs[firstConvIdx].role === 'system') {
@@ -142,28 +234,67 @@ export class ContextBudgetGate {
         protectedStart--;
       }
 
-      while (currentTokens() > maxPromptTokens && firstConvIdx < protectedStart) {
-        const head = msgs[firstConvIdx];
-        let removeCount = 1;
+      const countRemovalGroup = (idx: number, limitIdx: number): number => {
+        let count = 1;
+        const head = msgs[idx];
         if (head.role === 'assistant' && head.tool_calls && head.tool_calls.length > 0) {
-          while (
-            firstConvIdx + removeCount < protectedStart &&
-            msgs[firstConvIdx + removeCount].role === 'tool'
-          ) {
-            removeCount++;
+          while (idx + count < limitIdx && msgs[idx + count].role === 'tool') {
+            count++;
           }
         }
-        msgs.splice(firstConvIdx, removeCount);
+        return count;
+      };
+
+      const hasLaterUser = (afterIdx: number, limitIdx: number): boolean => {
+        for (let k = afterIdx + 1; k <= limitIdx && k < msgs.length; k++) {
+          if (msgs[k].role === 'user') return true;
+        }
+        return false;
+      };
+
+      while (currentTokens() > maxPromptTokens && firstConvIdx < protectedStart) {
+        while (firstConvIdx < protectedStart && msgs[firstConvIdx].role === 'system') {
+          firstConvIdx++;
+        }
+        if (firstConvIdx >= protectedStart) break;
+
+        // If msgs[firstConvIdx] is the only user message before/at protectedStart,
+        // keep it anchored and evict the oldest assistant/tool round after it instead.
+        let evictIdx = firstConvIdx;
+        if (msgs[firstConvIdx].role === 'user' && !hasLaterUser(firstConvIdx, protectedStart)) {
+          evictIdx = firstConvIdx + 1;
+          if (evictIdx >= protectedStart) break;
+        }
+
+        const removeCount = countRemovalGroup(evictIdx, protectedStart);
+        msgs.splice(evictIdx, removeCount);
         protectedStart -= removeCount;
         droppedMessages += removeCount;
         trimmed = true;
+      }
+
+      // Post-Stage 2 invariant: ensure the first non-system message is not an orphaned assistant/tool
+      while (firstConvIdx < protectedStart) {
+        if (msgs[firstConvIdx].role === 'system') {
+          firstConvIdx++;
+          continue;
+        }
+        if (msgs[firstConvIdx].role === 'assistant' || msgs[firstConvIdx].role === 'tool') {
+          const removeCount = countRemovalGroup(firstConvIdx, protectedStart);
+          msgs.splice(firstConvIdx, removeCount);
+          protectedStart -= removeCount;
+          droppedMessages += removeCount;
+          trimmed = true;
+          continue;
+        }
+        break;
       }
     }
 
     // Stage 3: Trim dynamic system messages (e.g. recap / recalled memory / status board) before touching latest user turn
     if (currentTokens() > maxPromptTokens) {
       for (let i = msgs.length - 1; i >= 1 && currentTokens() > maxPromptTokens; i--) {
-        if (msgs[i].role === 'system' && msgs[i].content.length > 400) {
+        if (msgs[i].role === 'system' && typeof msgs[i].content === 'string' && msgs[i].content.length > 400) {
           const over = currentTokens() - maxPromptTokens;
           const cutChars = Math.min(msgs[i].content.length - 250, Math.ceil(over * 1.1));
           if (cutChars > 0) {
@@ -177,12 +308,43 @@ export class ContextBudgetGate {
       }
     }
 
-    // Stage 4: Hard safety trim on largest remaining message (latest tool result or massive single user input)
+    // Stage 4: Strip historical large base64 images / image_url payloads and hard-trim largest remaining messages
+    if (currentTokens() > maxPromptTokens) {
+      let lastUserIdx = -1;
+      for (let i = msgs.length - 1; i >= 0; i--) {
+        if (msgs[i].role === 'user') {
+          lastUserIdx = i;
+          break;
+        }
+      }
+
+      // Stage 4a: Strip structured images & base64 image_url payloads from older messages first
+      const olderBound = lastUserIdx >= 0 ? lastUserIdx : Math.max(0, msgs.length - 1);
+      for (let i = 0; i < olderBound && currentTokens() > maxPromptTokens; i++) {
+        const res = this.stripMessageImages(msgs[i], true);
+        if (res.changed) {
+          msgs[i] = res.message;
+          trimmed = true;
+        }
+      }
+
+      // Strip oversized inline base64 image_url blobs across any remaining message if still over budget
+      if (currentTokens() > maxPromptTokens) {
+        for (let i = 0; i < msgs.length && currentTokens() > maxPromptTokens; i++) {
+          const res = this.stripMessageImages(msgs[i], i !== lastUserIdx);
+          if (res.changed) {
+            msgs[i] = res.message;
+            trimmed = true;
+          }
+        }
+      }
+    }
+
     for (let guard = 0; guard < 12 && currentTokens() > maxPromptTokens; guard++) {
       let largestIdx = -1;
       let largestLen = 0;
       for (let i = 0; i < msgs.length; i++) {
-        const len = msgs[i].content.length;
+        const len = typeof msgs[i].content === 'string' ? msgs[i].content.length : 0;
         // Prefer trimming non-primary system or huge tool/user text
         const weight = i === 0 && msgs[i].role === 'system' ? len * 0.4 : len;
         if (weight > largestLen && len > 200) {
@@ -190,7 +352,26 @@ export class ContextBudgetGate {
           largestIdx = i;
         }
       }
-      if (largestIdx === -1) break;
+      if (largestIdx === -1) {
+        // Last resort: if remaining images on the latest turn still push over hard limit, strip them
+        let strippedAny = false;
+        for (let i = 0; i < msgs.length && currentTokens() > maxPromptTokens; i++) {
+          const res = this.stripMessageImages(msgs[i], true);
+          if (res.changed) {
+            msgs[i] = res.message;
+            trimmed = true;
+            strippedAny = true;
+          }
+        }
+        if (!strippedAny) break;
+        continue;
+      }
+      const imgRes = this.stripMessageImages(msgs[largestIdx], false);
+      if (imgRes.changed) {
+        msgs[largestIdx] = imgRes.message;
+        trimmed = true;
+        if (currentTokens() <= maxPromptTokens) break;
+      }
       const targetMsg = msgs[largestIdx];
       const keepLen = Math.max(160, Math.floor(targetMsg.content.length * 0.65));
       msgs[largestIdx] = {

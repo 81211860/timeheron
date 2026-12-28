@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import {
   MessageSquare,
   ListTodo,
@@ -11,6 +11,10 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   X,
+  Plus,
+  RotateCcw,
+  Ban,
+  AlertCircle,
 } from 'lucide-react';
 import type {
   AppConfig,
@@ -19,28 +23,51 @@ import type {
   IdeaCard,
   ImageAttachment,
   MemorySnapshot,
+  ScheduleJob,
+  SessionSummary,
   SessionTurn,
   TaskRecord,
   ThinkingLevel,
   UsageMetrics,
+  WatcherRule,
 } from './types';
 import { ChatHall } from './components/ChatHall';
-import { TaskDrawer } from './components/TaskDrawer';
-import { MemoryStudio } from './components/MemoryStudio';
-import { PatrolRemote } from './components/PatrolRemote';
-import { SettingsCenter } from './components/SettingsCenter';
-import { ArtifactModal } from './components/ArtifactModal';
-import { BrowserControlModal } from './components/BrowserControlModal';
+import { ApprovalCard, TaskDrawer, TaskSnapshotsSection } from './components/TaskDrawer';
 import { HeronMark } from './components/HeronMark';
+
+const SettingsCenter = lazy(() =>
+  import('./components/SettingsCenter').then(({ SettingsCenter }) => ({ default: SettingsCenter }))
+);
+const PatrolRemote = lazy(() =>
+  import('./components/PatrolRemote').then(({ PatrolRemote }) => ({ default: PatrolRemote }))
+);
+const MemoryStudio = lazy(() =>
+  import('./components/MemoryStudio').then(({ MemoryStudio }) => ({ default: MemoryStudio }))
+);
+const BrowserControlModal = lazy(() =>
+  import('./components/BrowserControlModal').then(({ BrowserControlModal }) => ({ default: BrowserControlModal }))
+);
+const ArtifactModal = lazy(() =>
+  import('./components/ArtifactModal').then(({ ArtifactModal }) => ({ default: ArtifactModal }))
+);
+const QuickBar = lazy(() => import('./components/QuickBar').then(({ QuickBar }) => ({ default: QuickBar })));
+
+const LazyFallback = () => (
+  <div className="absolute inset-0 z-50 grid place-items-center text-xs text-[var(--text-secondary)]" role="status">
+    加载中…
+  </div>
+);
 
 type NavTab = 'chat' | 'memory' | 'tasks' | 'patrol' | 'settings';
 
 export function App() {
+  const isQuickBarMode =
+    typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('mode') === 'quickbar';
+
   const [nav, setNav] = useState<NavTab>('chat');
-  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
-    if (typeof window === 'undefined') return false;
-    return window.innerWidth < 900;
-  });
+  const [narrowScreen, setNarrowScreen] = useState(() => typeof window !== 'undefined' && window.innerWidth < 900);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(narrowScreen);
+  const showHeaderNewSession = nav === 'chat' && (sidebarCollapsed || narrowScreen);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [browserModalOpen, setBrowserModalOpen] = useState(false);
   const [themeOverride, setThemeOverride] = useState<'light' | 'dark' | null>(() => {
@@ -54,6 +81,10 @@ export function App() {
   });
   const theme: 'light' | 'dark' = themeOverride ?? (systemDark ? 'dark' : 'light');
 
+  const [sessions, setSessions] = useState<SessionSummary[]>([
+    { id: 'boss', title: '默认对话', updatedAt: new Date().toISOString(), turnCount: 0 },
+  ]);
+  const [activeSessionId, setActiveSessionId] = useState<string>('boss');
   const [turns, setTurns] = useState<SessionTurn[]>([]);
   const [tasks, setTasks] = useState<TaskRecord[]>([]);
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
@@ -62,15 +93,21 @@ export function App() {
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [metrics, setMetrics] = useState<UsageMetrics | null>(null);
   const [artifacts, setArtifacts] = useState<ArtifactRecord[]>([]);
+  const [schedules, setSchedules] = useState<ScheduleJob[]>([]);
+  const [watchers, setWatchers] = useState<WatcherRule[]>([]);
 
   const [streamingText, setStreamingText] = useState('');
   const [streamingReasoning, setStreamingReasoning] = useState('');
   const [livePills, setLivePills] = useState<string[]>([]);
   const [isGenerating, setIsGenerating] = useState(false);
   const [modalArtifact, setModalArtifact] = useState<ArtifactRecord | null>(null);
+
+  // Auth gate state (P0-4: only open EventSource when unlocked!)
+  const [authChecked, setAuthChecked] = useState(false);
   const [pinLocked, setPinLocked] = useState(false);
   const [pinInput, setPinInput] = useState('');
   const [pinError, setPinError] = useState('');
+
   const [wechatModalOpen, setWechatModalOpen] = useState(false);
   const [wechatConnected, setWechatConnected] = useState(false);
   const [wechatQrSvg, setWechatQrSvg] = useState('');
@@ -78,9 +115,35 @@ export function App() {
   const [wechatQrStatus, setWechatQrStatus] = useState('');
   const [wechatQrLoading, setWechatQrLoading] = useState(false);
   const [wechatVerifyCode, setWechatVerifyCode] = useState('');
-  const activeRunIdRef = useRef<string | null>(null);
+  const [retryingTaskId, setRetryingTaskId] = useState<string | null>(null);
 
-  // Follow system appearance automatically unless user explicitly overrides (Apple HIG: dark-mode.md)
+  const activeRunIdRef = useRef<string | null>(null);
+  const activeSessionIdRef = useRef<string>('boss');
+  const historyRequestVersionRef = useRef(0);
+  const historyAbortControllerRef = useRef<AbortController | null>(null);
+  const configRef = useRef<AppConfig | null>(null);
+  const tasksStatusMapRef = useRef<Map<string, TaskRecord['status']>>(new Map());
+  const sseHadErrorRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    if (!window.matchMedia) return;
+    const mq = window.matchMedia('(width < 900px)');
+    const onChange = (e: MediaQueryListEvent) => setNarrowScreen(e.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  useEffect(() => {
+    configRef.current = config;
+  }, [config]);
+
+  useEffect(() => {
+    const nextMap = new Map<string, TaskRecord['status']>();
+    for (const t of tasks) nextMap.set(t.id, t.status);
+    tasksStatusMapRef.current = nextMap;
+  }, [tasks]);
+
+  // Follow system appearance automatically unless user explicitly overrides
   useEffect(() => {
     if (typeof window === 'undefined' || !window.matchMedia) return;
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
@@ -102,8 +165,29 @@ export function App() {
     }
   }, [theme, themeOverride]);
 
+  // Electron Desktop navigation bridge (onNavigate from tray / QuickBar / notifications)
+  useEffect(() => {
+    if (isQuickBarMode) return;
+    const applyRoute = (rawRoute: string) => {
+      const cleaned = rawRoute.replace(/^[#/]+/, '').trim().toLowerCase();
+      if (cleaned === 'approvals' || cleaned === 'tasks') setNav('tasks');
+      else if (cleaned === 'memory') setNav('memory');
+      else if (cleaned === 'patrol' || cleaned === 'remote' || cleaned === 'schedule' || cleaned === 'watchers') {
+        setNav('patrol');
+      } else if (cleaned === 'settings') setNav('settings');
+      else if (cleaned === 'chat') setNav('chat');
+    };
+
+    if (window.location.hash) {
+      applyRoute(window.location.hash);
+    }
+    const unsub = window.timeheronDesktop?.onNavigate?.(applyRoute);
+    return () => unsub?.();
+  }, [isQuickBarMode]);
+
   // Standard macOS keyboard shortcuts: ⌘, (Settings), ⌘\ (Sidebar), Esc (Dismiss topmost modal/drawer)
   useEffect(() => {
+    if (isQuickBarMode) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey) {
         if (e.key === ',') {
@@ -131,34 +215,86 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [wechatModalOpen, browserModalOpen, modalArtifact, drawerOpen]);
+  }, [isQuickBarMode, wechatModalOpen, browserModalOpen, modalArtifact, drawerOpen]);
+
+  const loadSessionHistory = useCallback(async (sid: string) => {
+    // A late regeneration from another session must not cancel the active request.
+    if (sid !== activeSessionIdRef.current) return;
+    const requestVersion = ++historyRequestVersionRef.current;
+    historyAbortControllerRef.current?.abort();
+    const controller = new AbortController();
+    historyAbortControllerRef.current = controller;
+    try {
+      const r = await fetch(`/api/chat/history?sessionId=${encodeURIComponent(sid)}`, { signal: controller.signal });
+      if (!r.ok) return;
+      const h = await r.json();
+      if (requestVersion !== historyRequestVersionRef.current || sid !== activeSessionIdRef.current) return;
+      if (h.sessionId !== undefined && h.sessionId !== sid) return;
+      setTurns(h.turns || []);
+      if (typeof h.isGenerating === 'boolean') setIsGenerating(h.isGenerating);
+    } catch {
+      // ignore transient history errors and aborted requests
+    } finally {
+      if (historyAbortControllerRef.current === controller) {
+        historyAbortControllerRef.current = null;
+      }
+    }
+  }, []);
+
+  const refreshSessions = useCallback(async () => {
+    try {
+      const r = await fetch('/api/sessions');
+      if (!r.ok) return;
+      const d = await r.json();
+      const list = Array.isArray(d.sessions) ? (d.sessions as SessionSummary[]) : [];
+      if (list.length > 0) setSessions(list);
+    } catch {
+      // ignore
+    }
+  }, []);
 
   const refreshAll = useCallback(async () => {
-    const authResp = await fetch('/api/auth/status').then((r) => r.json()).catch(() => ({ locked: false }));
+    const authResp = await fetch('/api/auth/status')
+      .then((r) => r.json())
+      .catch(() => ({ locked: false }));
+    setAuthChecked(true);
     if (authResp.locked) {
       setPinLocked(true);
       return;
     }
     setPinLocked(false);
-    const [h, t, a, i, m, c, mt, ar] = await Promise.all([
-      fetch('/api/chat/history').then((r) => r.json()),
-      fetch('/api/tasks').then((r) => r.json()),
-      fetch('/api/approvals').then((r) => r.json()),
-      fetch('/api/ideas').then((r) => r.json()),
-      fetch('/api/memory').then((r) => r.json()),
-      fetch('/api/config').then((r) => r.json()),
-      fetch('/api/metrics').then((r) => r.json()),
-      fetch('/api/artifacts').then((r) => r.json()),
+
+    const [, s, t, a, i, m, c, mt, ar, sc, wa] = await Promise.all([
+      loadSessionHistory(activeSessionIdRef.current),
+      fetch('/api/sessions').then((r) => r.json()).catch(() => ({ sessions: [] })),
+      fetch('/api/tasks').then((r) => r.json()).catch(() => ({ tasks: [] })),
+      fetch('/api/approvals').then((r) => r.json()).catch(() => ({ approvals: [] })),
+      fetch('/api/ideas').then((r) => r.json()).catch(() => ({ ideas: [] })),
+      fetch('/api/memory').then((r) => r.json()).catch(() => null),
+      fetch('/api/config').then((r) => r.json()).catch(() => ({ config: null })),
+      fetch('/api/metrics').then((r) => r.json()).catch(() => ({ metrics: null })),
+      fetch('/api/artifacts').then((r) => r.json()).catch(() => ({ artifacts: [] })),
+      fetch('/api/schedules').then((r) => r.json()).catch(() => ({ jobs: [] })),
+      fetch('/api/watchers').then((r) => r.json()).catch(() => ({ watchers: [] })),
     ]);
-    setTurns(h.turns || []);
+
+    if (Array.isArray(s.sessions) && s.sessions.length > 0) setSessions(s.sessions);
     setTasks(t.tasks || []);
     setApprovals(a.approvals || []);
     setIdeas(i.ideas || []);
-    setMemory(m);
-    setConfig(c.config);
-    setMetrics(mt.metrics);
+    if (m) setMemory(m);
+    if (c.config) setConfig(c.config);
+    if (mt.metrics) setMetrics(mt.metrics);
     setArtifacts(ar.artifacts || []);
-  }, []);
+    if (Array.isArray(sc.jobs)) setSchedules(sc.jobs);
+    const watcherList = Array.isArray(wa.watchers) ? wa.watchers : Array.isArray(wa.rules) ? wa.rules : [];
+    setWatchers(watcherList);
+  }, [loadSessionHistory]);
+
+  useEffect(() => {
+    if (isQuickBarMode) return;
+    void refreshAll();
+  }, [isQuickBarMode, refreshAll]);
 
   const handleUnlockPin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -178,72 +314,208 @@ export function App() {
     }
   };
 
+  // P0-4: Only connect EventSource when unlocked, and reconcile state silently on reconnect
   useEffect(() => {
-    void refreshAll();
+    if (isQuickBarMode || !authChecked || pinLocked) return;
+
+    sseHadErrorRef.current = false;
     const es = new EventSource('/api/events');
+
+    es.onopen = () => {
+      if (sseHadErrorRef.current) {
+        sseHadErrorRef.current = false;
+        void refreshAll();
+      }
+    };
+
+    es.onerror = () => {
+      sseHadErrorRef.current = true;
+    };
+
+    const matchesActiveSession = (sid?: string) => (sid || 'boss') === (activeSessionIdRef.current || 'boss');
+
+    es.addEventListener('boss:state', (e) => {
+      try {
+        const data = JSON.parse((e as MessageEvent).data) as {
+          isGenerating?: boolean;
+          generating?: boolean;
+          sessionId?: string;
+        };
+        if (data.sessionId && !matchesActiveSession(data.sessionId)) return;
+        const gen = Boolean(data.isGenerating ?? data.generating);
+        setIsGenerating(gen);
+        if (!gen) {
+          activeRunIdRef.current = null;
+          setStreamingText('');
+          setStreamingReasoning('');
+          setLivePills([]);
+        }
+      } catch {
+        // ignore
+      }
+    });
+
+    es.addEventListener('boss:regenerated', (e) => {
+      try {
+        const data = JSON.parse((e as MessageEvent).data) as { sessionId?: string };
+        if (matchesActiveSession(data.sessionId)) {
+          setStreamingText('');
+          setStreamingReasoning('');
+          setLivePills([]);
+          void loadSessionHistory(activeSessionIdRef.current);
+        }
+      } catch {
+        // ignore
+      }
+    });
 
     es.addEventListener('boss:turn', (e) => {
       const turn = JSON.parse((e as MessageEvent).data) as SessionTurn & { runId?: string };
+      if (!matchesActiveSession(turn.sessionId)) {
+        void refreshSessions();
+        return;
+      }
       if (turn.role === 'user' && turn.runId) {
         activeRunIdRef.current = turn.runId;
       }
       setTurns((prev) => (prev.some((x) => x.turnId === turn.turnId) ? prev : [...prev, turn]));
     });
+
     es.addEventListener('boss:token', (e) => {
-      const { delta, runId } = JSON.parse((e as MessageEvent).data) as { delta: string; runId?: string };
+      const { delta, runId, sessionId } = JSON.parse((e as MessageEvent).data) as {
+        delta: string;
+        runId?: string;
+        sessionId?: string;
+      };
+      if (!matchesActiveSession(sessionId)) return;
       if (runId && activeRunIdRef.current && runId !== activeRunIdRef.current) return;
       if (runId && !activeRunIdRef.current) activeRunIdRef.current = runId;
       setStreamingText((prev) => prev + delta);
     });
+
     es.addEventListener('boss:reasoning', (e) => {
-      const { delta, runId } = JSON.parse((e as MessageEvent).data) as { delta: string; runId?: string };
+      const { delta, runId, sessionId } = JSON.parse((e as MessageEvent).data) as {
+        delta: string;
+        runId?: string;
+        sessionId?: string;
+      };
+      if (!matchesActiveSession(sessionId)) return;
       if (runId && activeRunIdRef.current && runId !== activeRunIdRef.current) return;
       if (runId && !activeRunIdRef.current) activeRunIdRef.current = runId;
       setStreamingReasoning((prev) => prev + delta);
     });
+
     es.addEventListener('boss:stream_reset', (e) => {
-      const { runId } = JSON.parse((e as MessageEvent).data) as { runId?: string };
+      const { runId, sessionId } = JSON.parse((e as MessageEvent).data) as { runId?: string; sessionId?: string };
+      if (!matchesActiveSession(sessionId)) return;
       if (runId && activeRunIdRef.current && runId !== activeRunIdRef.current) return;
       setStreamingText('');
     });
+
     es.addEventListener('boss:pill', (e) => {
-      const { label, runId } = JSON.parse((e as MessageEvent).data) as { label: string; runId?: string };
+      const { label, runId, sessionId } = JSON.parse((e as MessageEvent).data) as {
+        label: string;
+        runId?: string;
+        sessionId?: string;
+      };
+      if (!matchesActiveSession(sessionId)) return;
       if (runId && activeRunIdRef.current && runId !== activeRunIdRef.current) return;
       setLivePills((prev) => (prev.includes(label) ? prev : [...prev, label]));
     });
+
     es.addEventListener('boss:done', (e) => {
       const turn = JSON.parse((e as MessageEvent).data) as SessionTurn & { runId?: string };
-      if (!turn.runId || !activeRunIdRef.current || turn.runId === activeRunIdRef.current) {
-        activeRunIdRef.current = null;
-        setIsGenerating(false);
-        setStreamingText('');
-        setStreamingReasoning('');
-        setLivePills([]);
+      if (matchesActiveSession(turn.sessionId)) {
+        if (!turn.runId || !activeRunIdRef.current || turn.runId === activeRunIdRef.current) {
+          activeRunIdRef.current = null;
+          setIsGenerating(false);
+          setStreamingText('');
+          setStreamingReasoning('');
+          setLivePills([]);
+        }
+        setTurns((prev) => (prev.some((x) => x.turnId === turn.turnId) ? prev : [...prev, turn]));
       }
-      setTurns((prev) => (prev.some((x) => x.turnId === turn.turnId) ? prev : [...prev, turn]));
-      void fetch('/api/metrics').then((r) => r.json()).then((d) => setMetrics(d.metrics));
+      void fetch('/api/metrics').then((r) => r.json()).then((d) => d.metrics && setMetrics(d.metrics));
+      void refreshSessions();
     });
+
+    es.addEventListener('sessions:updated', (e) => {
+      try {
+        const data = JSON.parse((e as MessageEvent).data);
+        const list = Array.isArray(data) ? data : Array.isArray(data?.sessions) ? data.sessions : null;
+        if (list) setSessions(list as SessionSummary[]);
+      } catch {
+        // ignore
+      }
+    });
+
+    es.addEventListener('schedules:updated', (e) => {
+      try {
+        const data = JSON.parse((e as MessageEvent).data);
+        const list = Array.isArray(data) ? data : Array.isArray(data?.jobs) ? data.jobs : null;
+        if (list) setSchedules(list as ScheduleJob[]);
+      } catch {
+        // ignore
+      }
+    });
+
+    es.addEventListener('watchers:updated', (e) => {
+      try {
+        const data = JSON.parse((e as MessageEvent).data);
+        const list = Array.isArray(data) ? data : Array.isArray(data?.watchers) ? data.watchers : null;
+        if (list) setWatchers(list as WatcherRule[]);
+      } catch {
+        // ignore
+      }
+    });
+
     es.addEventListener('task:created', (e) => {
       const task = JSON.parse((e as MessageEvent).data) as TaskRecord;
       setTasks((prev) => [task, ...prev.filter((x) => x.id !== task.id)]);
     });
+
     es.addEventListener('task:updated', (e) => {
       const task = JSON.parse((e as MessageEvent).data) as TaskRecord;
-      setTasks((prev) => prev.map((x) => (x.id === task.id ? task : x)));
+      const prevStatus = tasksStatusMapRef.current.get(task.id);
+      if (
+        prevStatus &&
+        prevStatus !== task.status &&
+        (task.status === 'completed' || task.status === 'failed') &&
+        window.timeheronDesktop?.isDesktop &&
+        configRef.current?.desktop?.notifyOnTaskDone !== false
+      ) {
+        window.timeheronDesktop.notify(
+          task.status === 'completed' ? 'TimeHeron 任务已完成' : 'TimeHeron 任务未完成',
+          task.title
+        );
+      }
+      setTasks((prev) => {
+        const exists = prev.some((x) => x.id === task.id);
+        return exists ? prev.map((x) => (x.id === task.id ? task : x)) : [task, ...prev];
+      });
     });
+
     es.addEventListener('approval:created', (e) => {
       const apr = JSON.parse((e as MessageEvent).data) as ApprovalRequest;
       setApprovals((prev) => [apr, ...prev.filter((x) => x.id !== apr.id)]);
-      // Auto-reveal floating task drawer whenever a yellow approval needs user action!
       setDrawerOpen(true);
+      if (window.timeheronDesktop?.isDesktop && configRef.current?.desktop?.notifyOnApproval !== false) {
+        window.timeheronDesktop.notify(
+          `TimeHeron 需要确认${apr.shortCode ? ` #${apr.shortCode}` : ''}`,
+          apr.actionSummary
+        );
+      }
     });
+
     es.addEventListener('approval:resolved', (e) => {
       const apr = JSON.parse((e as MessageEvent).data) as ApprovalRequest;
       setApprovals((prev) => prev.map((x) => (x.id === apr.id ? apr : x)));
     });
+
     es.addEventListener('ideas:updated', (e) => {
       setIdeas(JSON.parse((e as MessageEvent).data) as IdeaCard[]);
     });
+
     es.addEventListener('artifact:created', (e) => {
       const art = JSON.parse((e as MessageEvent).data) as ArtifactRecord;
       setArtifacts((prev) => [art, ...prev.filter((x) => x.id !== art.id)]);
@@ -257,42 +529,148 @@ export function App() {
         );
       }
     });
+
     es.addEventListener('memory:updated', () => {
       void fetch('/api/memory').then((r) => r.json()).then(setMemory);
     });
 
     return () => es.close();
-  }, [refreshAll]);
+  }, [isQuickBarMode, authChecked, pinLocked, refreshAll, loadSessionHistory, refreshSessions]);
 
-  const handleSendMessage = async (message: string, images?: ImageAttachment[]) => {
+  // Multi-session actions
+  const handleSelectSession = (id: string) => {
+    if (id === activeSessionIdRef.current) {
+      setNav('chat');
+      return;
+    }
+    setActiveSessionId(id);
+    activeSessionIdRef.current = id;
+    activeRunIdRef.current = null;
+    setTurns([]);
+    setStreamingText('');
+    setStreamingReasoning('');
+    setLivePills([]);
+    setIsGenerating(false);
+    setNav('chat');
+    void loadSessionHistory(id);
+  };
+
+  const handleCreateSession = async () => {
+    try {
+      const r = await fetch('/api/sessions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      if (!r.ok) return;
+      const d = await r.json();
+      const created = (d.session || d) as SessionSummary;
+      if (created?.id) {
+        setSessions((prev) => [created, ...prev.filter((s) => s.id !== created.id)]);
+        handleSelectSession(created.id);
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleRenameSession = async (id: string, title: string) => {
+    const r = await fetch(`/api/sessions/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title }),
+    });
+    if (r.ok) {
+      setSessions((prev) => prev.map((s) => (s.id === id ? { ...s, title } : s)));
+    }
+  };
+
+  const handleDeleteSession = async (id: string) => {
+    if (id === 'boss') return;
+    const r = await fetch(`/api/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    if (r.ok) {
+      setSessions((prev) => prev.filter((s) => s.id !== id));
+      if (activeSessionIdRef.current === id) {
+        handleSelectSession('boss');
+      }
+    }
+  };
+
+  const handleSendMessage = async (
+    message: string,
+    images?: ImageAttachment[]
+  ): Promise<{ ok: boolean; error?: string }> => {
     setIsGenerating(true);
     setStreamingText('');
     setStreamingReasoning('');
     setLivePills([]);
     const thinkingLevel = config?.roles.boss.thinkingLevel || 'auto';
+    const sessionId = activeSessionIdRef.current || 'boss';
     try {
       const resp = await fetch('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           message,
+          sessionId,
           thinkingLevel,
           ...(images && images.length > 0 ? { images } : {}),
         }),
       });
       if (!resp.ok) {
         const errData = await resp.json().catch(() => ({}));
-        throw new Error((errData as { error?: string }).error || `请求失败 (${resp.status})`);
+        const errMsg = (errData as { error?: string }).error || `请求失败 (${resp.status})`;
+        return { ok: false, error: errMsg };
       }
+      void refreshSessions();
+      return { ok: true };
     } catch (err) {
-      console.error('[TimeHeron Chat Error]', err);
+      return { ok: false, error: err instanceof Error ? err.message : '网络异常，请检查服务是否运行' };
     } finally {
-      setIsGenerating(false);
+      if (sessionId === activeSessionIdRef.current) setIsGenerating(false);
+    }
+  };
+
+  const handleRegenerateTurn = async (
+    turnId: string,
+    editedMessage?: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    setIsGenerating(true);
+    setStreamingText('');
+    setStreamingReasoning('');
+    setLivePills([]);
+    const thinkingLevel = config?.roles.boss.thinkingLevel || 'auto';
+    const sessionId = activeSessionIdRef.current || 'boss';
+    try {
+      const resp = await fetch('/api/chat/regenerate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId,
+          turnId,
+          ...(editedMessage !== undefined ? { editedMessage } : {}),
+          thinkingLevel,
+        }),
+      });
+      if (!resp.ok) {
+        const errData = await resp.json().catch(() => ({}));
+        return { ok: false, error: (errData as { error?: string }).error || `重新生成失败 (${resp.status})` };
+      }
+      await loadSessionHistory(sessionId);
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : '请求失败' };
+    } finally {
+      if (sessionId === activeSessionIdRef.current) setIsGenerating(false);
     }
   };
 
   const handleStop = () => {
-    void fetch('/api/chat/stop', { method: 'POST' });
+    void fetch('/api/chat/stop', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId: activeSessionIdRef.current || 'boss' }),
+    });
   };
 
   const handleApprove = async (id: string) => {
@@ -313,6 +691,40 @@ export function App() {
 
   const handleCancelTask = async (id: string) => {
     await fetch(`/api/tasks/${id}/cancel`, { method: 'POST' });
+  };
+
+  const handleRetryTask = async (id: string) => {
+    setRetryingTaskId(id);
+    try {
+      const r = await fetch(`/api/tasks/${id}/retry`, { method: 'POST' });
+      if (r.ok) {
+        const d = await r.json().catch(() => ({}));
+        if (d.task) {
+          setTasks((prev) => [d.task as TaskRecord, ...prev.filter((t) => t.id !== (d.task as TaskRecord).id)]);
+        }
+      }
+    } finally {
+      setRetryingTaskId(null);
+    }
+  };
+
+  const handleRollbackTask = async (
+    id: string
+  ): Promise<{ ok: boolean; error?: string; restoredCount?: number }> => {
+    try {
+      const r = await fetch(`/api/tasks/${id}/rollback`, { method: 'POST' });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || d.ok === false) {
+        const errMsg =
+          d.error ||
+          (Array.isArray(d.errors) && d.errors.length > 0 ? d.errors.join('；') : `撤回失败 (${r.status})`);
+        return { ok: false, error: errMsg };
+      }
+      setTasks((prev) => prev.map((t) => (t.id === id ? { ...t, rolledBack: true } : t)));
+      return { ok: true, restoredCount: d.restoredCount ?? d.restored?.length };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : '撤回失败' };
+    }
   };
 
   const handleSteerTask = async (id: string, instruction: string) => {
@@ -347,23 +759,13 @@ export function App() {
     if (d.config) setConfig(d.config);
   };
 
-  const runningTasks = tasks.filter((t) => ['running', 'waiting_approval', 'queued'].includes(t.status));
-  const pendingApprovalCount = approvals.filter((a) => a.status === 'pending').length;
-  const activeTaskBadge = runningTasks.length + pendingApprovalCount;
-
-  const navItems: Array<{ id: NavTab; label: string; icon: typeof MessageSquare; badge?: number }> = [
-    { id: 'chat', label: '对话', icon: MessageSquare },
-    { id: 'memory', label: '记忆', icon: Brain },
-    { id: 'tasks', label: '交付', icon: ListTodo, badge: activeTaskBadge || undefined },
-    { id: 'patrol', label: '远程', icon: Radio },
-    { id: 'settings', label: '设置', icon: Sliders },
-  ];
-
-  // Keep lightweight WeChat ClawBot status in sync (and poll faster while QR modal is open)
+  // Keep lightweight WeChat ClawBot status in sync (only when unlocked & not quickbar)
   useEffect(() => {
+    if (isQuickBarMode || !authChecked || pinLocked) return;
     const loadBridge = async () => {
       try {
         const r = await fetch('/api/remote/bridges/status');
+        if (!r.ok) return;
         const d = await r.json();
         const wx = d.status?.wechatClawbot;
         if (wx) {
@@ -384,7 +786,29 @@ export function App() {
     void loadBridge();
     const iv = setInterval(() => void loadBridge(), wechatModalOpen ? 1800 : 12000);
     return () => clearInterval(iv);
-  }, [wechatModalOpen]);
+  }, [isQuickBarMode, authChecked, pinLocked, wechatModalOpen]);
+
+  // FEAT-3: Global Quick Bar spotlight window (`/?mode=quickbar`)
+  if (isQuickBarMode) {
+    return (
+      <Suspense fallback={<LazyFallback />}>
+        <QuickBar />
+      </Suspense>
+    );
+  }
+
+  const runningTasks = tasks.filter((t) => ['running', 'waiting_approval', 'queued'].includes(t.status));
+  const pendingApprovals = approvals.filter((a) => a.status === 'pending');
+  const pendingApprovalCount = pendingApprovals.length;
+  const activeTaskBadge = runningTasks.length + pendingApprovalCount;
+
+  const navItems: Array<{ id: NavTab; label: string; icon: typeof MessageSquare; badge?: number }> = [
+    { id: 'chat', label: '对话', icon: MessageSquare },
+    { id: 'memory', label: '记忆', icon: Brain },
+    { id: 'tasks', label: '交付', icon: ListTodo, badge: activeTaskBadge || undefined },
+    { id: 'patrol', label: '远程', icon: Radio },
+    { id: 'settings', label: '设置', icon: Sliders },
+  ];
 
   const handleOpenWechatModal = async () => {
     setWechatModalOpen(true);
@@ -479,16 +903,15 @@ export function App() {
 
   return (
     <div className="h-screen w-screen flex overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-main)]">
-      {/* Collapsible macOS Translucent Sidebar (Apple HIG: sidebars.md & liquid-glass.md) */}
+      {/* Collapsible macOS Translucent Sidebar */}
       <nav
         aria-label="主导航"
         className={`shrink-0 apple-sidebar-glass border-r border-[var(--border-soft)] flex flex-col justify-between py-3.5 z-20 transition-[width] duration-200 ease-out ${
-          sidebarCollapsed ? 'w-[64px] items-center px-2' : 'w-[216px] px-3'
+          sidebarCollapsed ? 'w-[60px] sm:w-[64px] items-center px-1.5 sm:px-2' : 'w-[216px] px-3'
         }`}
       >
-        <div className={`flex flex-col gap-5 w-full ${sidebarCollapsed ? 'items-center' : ''}`}>
-          {/* Brand Lockup + Collapse Button */}
-          <div className={`flex items-center w-full ${sidebarCollapsed ? 'justify-center' : 'justify-between px-1'}`}>
+        <div className={`flex flex-col gap-5 w-full min-h-0 flex-1 ${sidebarCollapsed ? 'items-center' : ''}`}>
+          <div className={`flex items-center w-full shrink-0 ${sidebarCollapsed ? 'justify-center' : 'justify-between px-1'}`}>
             <button
               type="button"
               onClick={() => setNav('chat')}
@@ -519,8 +942,7 @@ export function App() {
             )}
           </div>
 
-          {/* Primary Navigation Items */}
-          <div className="flex flex-col gap-1 w-full">
+          <div className="flex flex-col gap-1 w-full shrink-0">
             {navItems.map((item) => {
               const Icon = item.icon;
               const active = nav === item.id;
@@ -572,10 +994,49 @@ export function App() {
               );
             })}
           </div>
+
+          {/* UX-1: Clean Multi-Session List in Expanded Sidebar */}
+          {!sidebarCollapsed && (
+            <div className="flex flex-col gap-1 min-h-0 flex-1 pt-2 border-t border-[var(--border-soft)]">
+              <div className="flex items-center justify-between px-2 py-1">
+                <span className="text-[11px] font-semibold text-[var(--text-muted)]">话题</span>
+                {!showHeaderNewSession && (
+                  <button
+                    type="button"
+                    onClick={() => void handleCreateSession()}
+                    aria-label="新建话题"
+                    title="新话题"
+                    className="p-0.5 rounded text-[var(--text-muted)] hover:text-[var(--accent-text)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+              <div className="flex-1 overflow-y-auto muse-scroll space-y-0.5 pr-0.5">
+                {sessions.slice(0, 12).map((s) => {
+                  const selected = nav === 'chat' && s.id === activeSessionId;
+                  return (
+                    <button
+                      key={s.id}
+                      type="button"
+                      onClick={() => handleSelectSession(s.id)}
+                      className={`w-full text-left h-8 px-2.5 rounded-lg text-xs truncate transition-colors cursor-pointer ${
+                        selected
+                          ? 'bg-[var(--bg-subtle)] text-[var(--text-main)] font-medium'
+                          : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]/60 hover:text-[var(--text-main)]'
+                      }`}
+                      title={s.title}
+                    >
+                      {s.title}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
 
-        {/* Quiet Sidebar Footer: Expand + Appearance */}
-        <div className={`flex items-center gap-1 w-full pt-2 border-t border-[var(--border-soft)] ${sidebarCollapsed ? 'flex-col' : 'justify-between px-1'}`}>
+        <div className={`flex items-center gap-1 w-full pt-2 border-t border-[var(--border-soft)] shrink-0 ${sidebarCollapsed ? 'flex-col' : 'justify-between px-1'}`}>
           {sidebarCollapsed && (
             <button
               type="button"
@@ -608,6 +1069,8 @@ export function App() {
           <>
             <ChatHall
               turns={turns}
+              sessions={sessions}
+              activeSessionId={activeSessionId}
               streamingText={streamingText}
               streamingReasoning={streamingReasoning}
               livePills={livePills}
@@ -619,6 +1082,13 @@ export function App() {
               totalTaskCount={tasks.length}
               permissionMode={config?.permissionMode || 'balanced'}
               thinkingLevel={config?.roles.boss.thinkingLevel || 'auto'}
+              ttsMode={config?.voice?.ttsMode || 'browser'}
+              ttsVoice={config?.voice?.ttsVoice}
+              onSelectSession={handleSelectSession}
+              onCreateSession={handleCreateSession}
+              showHeaderNewSession={showHeaderNewSession}
+              onRenameSession={handleRenameSession}
+              onDeleteSession={handleDeleteSession}
               onChangeThinkingLevel={(level: ThinkingLevel) => {
                 if (!config) return;
                 void handleSaveConfig({
@@ -641,13 +1111,13 @@ export function App() {
               onOpenWechatQr={() => void handleOpenWechatModal()}
               onOpenBrowser={() => setBrowserModalOpen(true)}
               onSendMessage={handleSendMessage}
+              onRegenerateTurn={handleRegenerateTurn}
               onStop={handleStop}
               onAcceptIdea={handleAcceptIdea}
               onDismissIdea={handleDismissIdea}
               onPatrolNow={handlePatrolNow}
             />
 
-            {/* Floating Slide-Over Task & Approval Drawer (zero wasted whitespace when idle!) */}
             {drawerOpen && (
               <>
                 <div
@@ -662,8 +1132,14 @@ export function App() {
                   onApprove={handleApprove}
                   onReject={handleReject}
                   onCancelTask={handleCancelTask}
+                  onRetryTask={handleRetryTask}
+                  onRollbackTask={handleRollbackTask}
                   onSteerTask={handleSteerTask}
                   onOpenArtifact={setModalArtifact}
+                  onViewAllTasks={() => {
+                    setDrawerOpen(false);
+                    setNav('tasks');
+                  }}
                 />
               </>
             )}
@@ -671,11 +1147,31 @@ export function App() {
         )}
 
         {nav === 'tasks' && (
-          <div className="flex-1 overflow-y-auto px-6 py-7 muse-scroll">
+          <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-7 muse-scroll">
             <div className="max-w-5xl mx-auto space-y-6">
               <div>
                 <h1 className="font-editorial text-[22px] font-semibold text-[var(--text-main)]">交付</h1>
               </div>
+
+              {/* P1-9: Direct Approval Cards at Top of Delivery Page */}
+              {pendingApprovals.length > 0 && (
+                <div className="space-y-3">
+                  <div className="text-[13.5px] font-semibold text-[var(--amber-text)] tabular-nums">
+                    待你确认 ({pendingApprovals.length})
+                  </div>
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                    {pendingApprovals.map((apr) => (
+                      <ApprovalCard
+                        key={apr.id}
+                        apr={apr}
+                        onApprove={handleApprove}
+                        onReject={handleReject}
+                      />
+                    ))}
+                  </div>
+                </div>
+              )}
+
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                 {tasks.length === 0 ? (
                   <div className="col-span-full bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-12 text-center text-[13px] text-[var(--text-muted)]">
@@ -697,6 +1193,9 @@ export function App() {
                                 : t.status === 'paused'
                                   ? '已暂停'
                                   : '排队中';
+                    const canCancel = t.status === 'running' || t.status === 'waiting_approval' || t.status === 'queued';
+                    const canRetry = t.status === 'failed' || t.status === 'cancelled' || t.status === 'paused';
+
                     return (
                       <div
                         key={t.id}
@@ -705,17 +1204,40 @@ export function App() {
                         <div className="flex items-start justify-between gap-3">
                           <div className="min-w-0">
                             <div className="font-semibold text-[14px] text-[var(--text-main)]">{t.title}</div>
-                            <div className="text-[12.5px] text-[var(--text-muted)] mt-1 line-clamp-2 leading-relaxed">{t.goal}</div>
+                            <div className="text-[12.5px] text-[var(--text-muted)] mt-1 line-clamp-2 leading-relaxed">
+                              {t.goal}
+                            </div>
                           </div>
-                          <span className="text-[11.5px] px-2.5 py-0.5 rounded-full bg-[var(--bg-subtle)] text-[var(--text-secondary)] shrink-0 font-medium">
+                          <span
+                            className={`text-[11.5px] px-2.5 py-0.5 rounded-full shrink-0 font-medium ${
+                              t.status === 'failed'
+                                ? 'bg-[var(--danger-soft)] text-[var(--danger-text)]'
+                                : t.status === 'completed'
+                                  ? 'bg-[var(--sage-soft)] text-[var(--sage-text)]'
+                                  : t.status === 'waiting_approval'
+                                    ? 'bg-[var(--amber-bg)] text-[var(--amber-text)]'
+                                    : t.status === 'running'
+                                      ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                                      : 'bg-[var(--bg-subtle)] text-[var(--text-secondary)]'
+                            }`}
+                          >
                             {statusLabel}
                           </span>
                         </div>
+
+                        {t.error && (
+                          <div className="flex items-start gap-1.5 px-3 py-2 rounded-xl bg-[var(--danger-soft)] text-xs text-[var(--danger-text)] leading-relaxed break-words">
+                            <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                            <span>{t.error}</span>
+                          </div>
+                        )}
+
                         <div className="text-[12px] text-[var(--text-muted)] tabular-nums">
                           执行 {t.currentStep} 步 · 峰值 {(t.peakContextTokens / 1000).toFixed(1)}K · 压缩 {t.compactionCount} 次 · 省下 ~{(t.tokensSavedEstimate / 1000).toFixed(1)}K tokens
                         </div>
+
                         {t.artifacts.length > 0 && (
-                          <div className="flex flex-wrap gap-2 pt-1">
+                          <div className="flex flex-wrap gap-2 pt-0.5">
                             {t.artifacts.map((a) => (
                               <button
                                 key={a.id}
@@ -726,6 +1248,33 @@ export function App() {
                                 <FileText className="w-3.5 h-3.5 text-[var(--accent-text)]" /> {a.title}
                               </button>
                             ))}
+                          </div>
+                        )}
+
+                        <TaskSnapshotsSection task={t} onRollbackTask={handleRollbackTask} />
+
+                        {(canRetry || canCancel) && (
+                          <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-[var(--border-soft)]">
+                            {canRetry && (
+                              <button
+                                type="button"
+                                disabled={retryingTaskId === t.id}
+                                onClick={() => void handleRetryTask(t.id)}
+                                className="inline-flex items-center gap-1 text-xs font-medium text-[var(--accent-text)] hover:opacity-80 disabled:opacity-40 cursor-pointer"
+                              >
+                                <RotateCcw className={`w-3.5 h-3.5 ${retryingTaskId === t.id ? 'animate-spin' : ''}`} />
+                                {retryingTaskId === t.id ? '重试中…' : '重新执行'}
+                              </button>
+                            )}
+                            {canCancel && (
+                              <button
+                                type="button"
+                                onClick={() => void handleCancelTask(t.id)}
+                                className="inline-flex items-center gap-1 text-xs text-[var(--danger-text)] hover:opacity-80 cursor-pointer"
+                              >
+                                <Ban className="w-3.5 h-3.5" /> {t.status === 'queued' ? '取消排队' : '停止'}
+                              </button>
+                            )}
                           </div>
                         )}
                       </div>
@@ -761,24 +1310,38 @@ export function App() {
           </div>
         )}
 
-        {nav === 'memory' && <MemoryStudio memory={memory} onRefresh={refreshAll} />}
+        {nav === 'memory' && (
+          <Suspense fallback={<LazyFallback />}>
+            <MemoryStudio memory={memory} onRefresh={refreshAll} />
+          </Suspense>
+        )}
 
         {nav === 'patrol' && (
-          <PatrolRemote
-            config={config}
-            ideas={ideas}
-            onSaveConfig={handleSaveConfig}
-            onPatrolNow={handlePatrolNow}
-            onRefreshAll={refreshAll}
-          />
+          <Suspense fallback={<LazyFallback />}>
+            <PatrolRemote
+              config={config}
+              ideas={ideas}
+              schedules={schedules}
+              watchers={watchers}
+              onSaveConfig={handleSaveConfig}
+              onPatrolNow={handlePatrolNow}
+              onRefreshAll={refreshAll}
+            />
+          </Suspense>
         )}
 
         {nav === 'settings' && (
-          <SettingsCenter config={config} metrics={metrics} onSaveConfig={handleSaveConfig} />
+          <Suspense fallback={<LazyFallback />}>
+            <SettingsCenter config={config} metrics={metrics} onSaveConfig={handleSaveConfig} />
+          </Suspense>
         )}
       </div>
 
-      {modalArtifact && <ArtifactModal artifact={modalArtifact} onClose={() => setModalArtifact(null)} />}
+      {modalArtifact && (
+        <Suspense fallback={<LazyFallback />}>
+          <ArtifactModal artifact={modalArtifact} onClose={() => setModalArtifact(null)} />
+        </Suspense>
+      )}
 
       {/* 1-Click Personal WeChat ClawBot QR Connect Modal */}
       {wechatModalOpen && (
@@ -837,15 +1400,17 @@ export function App() {
               </div>
             ) : (
               <div className="space-y-3">
-                <div className="w-52 h-52 mx-auto rounded-2xl bg-white border border-black/10 p-2.5 flex items-center justify-center shadow-2xs">
-                  {wechatQrLoading ? (
-                    <span className="text-xs text-neutral-600">获取二维码中…</span>
-                  ) : wechatQrSvg ? (
+                {wechatQrSvg && !wechatQrLoading ? (
+                  <div className="w-52 h-52 mx-auto rounded-2xl bg-white border border-black/10 p-2.5 flex items-center justify-center shadow-2xs">
                     <div className="w-full h-full" dangerouslySetInnerHTML={{ __html: wechatQrSvg }} />
-                  ) : (
-                    <span className="text-xs text-neutral-600">点击下方按钮获取二维码</span>
-                  )}
-                </div>
+                  </div>
+                ) : (
+                  <div className="w-52 h-52 mx-auto rounded-2xl bg-[var(--bg-canvas)] border border-[var(--border-soft)] p-2.5 flex items-center justify-center">
+                    <span className="text-xs text-[var(--text-secondary)]">
+                      {wechatQrLoading ? '获取二维码中…' : '点击下方按钮获取二维码'}
+                    </span>
+                  </div>
+                )}
 
                 <div className="text-xs font-medium text-[var(--text-main)]">
                   {wechatQrMsg || '微信扫码确认连接'}
@@ -894,7 +1459,11 @@ export function App() {
           </div>
         </div>
       )}
-      {browserModalOpen && <BrowserControlModal onClose={() => setBrowserModalOpen(false)} />}
+      {browserModalOpen && (
+        <Suspense fallback={<LazyFallback />}>
+          <BrowserControlModal onClose={() => setBrowserModalOpen(false)} />
+        </Suspense>
+      )}
     </div>
   );
 }

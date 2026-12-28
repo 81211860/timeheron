@@ -20,7 +20,11 @@ export interface RoleRouteConfig {
   temperature: number;
   maxTokens: number;
   thinkingLevel?: ThinkingLevel;
+  fastModel?: string;
+  fallbackStrongModel?: string;
 }
+
+export type RoleConfig = RoleRouteConfig;
 
 export type DocReadStrategy = 'auto' | 'economical' | 'full_first';
 
@@ -43,6 +47,7 @@ export interface RemoteChannelConfig {
     transport?: 'polling' | 'webhook';
     botToken: string;
     chatId: string;
+    webhookSecret?: string;
   };
   feishu: {
     enabled: boolean;
@@ -66,6 +71,7 @@ export interface RemoteChannelConfig {
     defaultOpenid: string;
     onebotApiUrl: string;
     accessToken: string;
+    onebotAccessToken?: string;
     targetType: 'private' | 'group';
     targetId: string;
     allowedUserIds: string[];
@@ -86,6 +92,7 @@ export interface RemoteChannelConfig {
     defaultToUser: string;
     webhookUrl: string;
     token: string;
+    webhookSecret?: string;
     allowedSenders: string[];
   };
   openclaw: {
@@ -125,6 +132,43 @@ export interface ExternalAgentConfig {
   description?: string;
 }
 
+export interface VoiceConfig {
+  sttBaseUrl?: string;
+  sttApiKey?: string;
+  sttModel?: string;
+  ttsMode?: 'off' | 'browser' | 'edge';
+  ttsVoice?: string;
+}
+
+export interface DesktopConfig {
+  launchAtLogin?: boolean;
+  quickBarShortcut?: string;
+  notifyOnTaskDone?: boolean;
+  notifyOnApproval?: boolean;
+}
+
+export interface LocalMcpServerConfig {
+  enabled?: boolean;
+  token?: string;
+}
+
+export interface WatcherRule {
+  id: string;
+  name: string;
+  kind: 'folder' | 'webpage';
+  enabled: boolean;
+  target: string;
+  pattern?: string;
+  intervalMinutes: number;
+  prompt: string;
+  pushRemote?: boolean;
+  lastHash?: string;
+  lastCheckedAt?: string;
+  lastTriggeredAt?: string;
+  lastError?: string;
+  triggerCount: number;
+}
+
 export interface AppConfig {
   version: number;
   userName: string;
@@ -138,6 +182,10 @@ export interface AppConfig {
   remote: RemoteChannelConfig;
   externalAgents?: ExternalAgentConfig[];
   mcpServers?: McpServerConfig[];
+  voice?: VoiceConfig;
+  desktop?: DesktopConfig;
+  mcpServer?: LocalMcpServerConfig;
+  watchers?: WatcherRule[];
 }
 
 export interface ToolCallRecord {
@@ -188,7 +236,33 @@ export interface SessionTurn {
   tokensEstimate: number;
 }
 
+export interface SessionSummary {
+  id: string;
+  title: string;
+  updatedAt: string;
+  turnCount: number;
+  preview?: string;
+}
+
 export type VolumeName = 'people' | 'projects' | 'preferences' | 'assets' | 'episodes';
+
+export interface MemoryFactItem {
+  id: number;
+  volume: VolumeName;
+  subject: string;
+  scope?: string;
+  relation?: string;
+  fact: string;
+  constraintText?: string;
+  ref?: string;
+  superseded: boolean;
+  replacedDate?: string;
+  validFrom?: string;
+  validTo?: string;
+  importance?: number;
+  linkedFactIds?: number[];
+  updatedAt?: string;
+}
 
 export interface FrasEntry {
   id: string;
@@ -278,6 +352,19 @@ export interface TaskRecord {
   summary?: string;
   error?: string;
   source?: 'web' | 'remote' | 'idea';
+  snapshotCount?: number;
+  rolledBack?: boolean;
+}
+
+export interface FileSnapshotRecord {
+  id: string;
+  taskId: string;
+  targetPath: string;
+  existedBefore: boolean;
+  backupPath?: string;
+  createdAt: string;
+  action: 'write' | 'edit' | 'move' | 'delete';
+  diffPreview?: string;
 }
 
 export interface ArtifactRecord {
@@ -305,6 +392,9 @@ export interface ApprovalRequest {
   createdAt: string;
   resolvedAt?: string;
   note?: string;
+  shortCode?: string;
+  diffPreview?: string;
+  taintReason?: string;
 }
 
 export interface IdeaCard {

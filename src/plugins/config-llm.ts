@@ -12,7 +12,7 @@ import type {
   ToolDefinition,
   UsageMetrics,
 } from '../types.js';
-import { maskApiKey, stripThinkTags, todayDateStr } from '../utils/tokens.js';
+import { isMaskedSecret, maskSecret, stripThinkTags, todayDateStr } from '../utils/tokens.js';
 import { ContextBudgetGate } from '../utils/context-budget.js';
 
 declare module '@deepseek-ai/cordis' {
@@ -32,10 +32,14 @@ export interface StreamChatOptions {
   temperature?: number;
   maxTokens?: number;
   thinkingLevel?: ThinkingLevel;
+  preferFast?: boolean;
+  useStrongFallback?: boolean;
   onToken?: (delta: string) => void;
   onReasoning?: (delta: string) => void;
   signal?: AbortSignal;
 }
+
+export type ChatOptions = StreamChatOptions;
 
 export interface ChatResponse {
   content: string;
@@ -212,6 +216,24 @@ const DEFAULT_CONFIG: AppConfig = {
   },
   externalAgents: [],
   mcpServers: [],
+  voice: {
+    sttBaseUrl: '',
+    sttApiKey: '',
+    sttModel: '',
+    ttsMode: 'off',
+    ttsVoice: '',
+  },
+  desktop: {
+    launchAtLogin: false,
+    quickBarShortcut: 'CommandOrControl+Shift+Space',
+    notifyOnTaskDone: true,
+    notifyOnApproval: true,
+  },
+  mcpServer: {
+    enabled: false,
+    token: '',
+  },
+  watchers: [],
 };
 
 function generateRemoteToken(): string {
@@ -236,11 +258,136 @@ function emptyMetrics(): UsageMetrics {
   };
 }
 
+function isOpenAIReasoningModel(model: string): boolean {
+  const m = model.trim().toLowerCase();
+  const base = m.includes('/') ? m.slice(m.lastIndexOf('/') + 1) : m;
+  return /^(?:o1|o3|o4)(?:$|[-_.:])/.test(base);
+}
+
+function isProviderUsable(p: ProviderConfig): boolean {
+  if (!p.enabled) return false;
+  if (p.kind === 'ollama') return true;
+  if (p.apiKey && p.apiKey.trim().length > 0) return true;
+  // Allow keyless localhost OpenAI-compatible servers (vLLM / LM Studio / Ollama OpenAI gateway)
+  if (/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?/i.test(p.baseUrl || '')) return true;
+  return false;
+}
+
+function preserveSecretIfMasked(incoming: string | undefined, existing: string | undefined): string {
+  if (incoming === undefined) return existing || '';
+  if (isMaskedSecret(incoming) && existing) return existing;
+  return incoming;
+}
+
+function dedupeTools(tools?: ToolDefinition[]): ToolDefinition[] {
+  if (!tools || tools.length === 0) return [];
+  const seen = new Set<string>();
+  const out: ToolDefinition[] = [];
+  for (const t of tools) {
+    const n = t?.function?.name;
+    if (!n || seen.has(n)) continue;
+    seen.add(n);
+    out.push(t);
+  }
+  return out;
+}
+
+function safeParseToolArgs(raw: string | undefined): Record<string, unknown> {
+  if (!raw || !raw.trim()) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+    return { value: parsed };
+  } catch {
+    return { _raw: raw };
+  }
+}
+
+function sanitizeGeminiSchema(schema: unknown): Record<string, unknown> {
+  if (!schema || typeof schema !== 'object' || Array.isArray(schema)) {
+    return { type: 'object', properties: {} };
+  }
+  const src = schema as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+
+  if (Array.isArray(src.type)) {
+    const nonNull = src.type.find((t) => t !== 'null');
+    out.type = typeof nonNull === 'string' ? nonNull : 'string';
+    if (src.type.includes('null')) out.nullable = true;
+  } else if (typeof src.type === 'string') {
+    out.type = src.type;
+  }
+
+  if (typeof src.description === 'string') out.description = src.description;
+  if (typeof src.format === 'string') out.format = src.format;
+  if (typeof src.nullable === 'boolean') out.nullable = src.nullable;
+  if (Array.isArray(src.enum)) out.enum = src.enum.map(String);
+
+  if (src.properties && typeof src.properties === 'object' && !Array.isArray(src.properties)) {
+    const props: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(src.properties as Record<string, unknown>)) {
+      props[k] = sanitizeGeminiSchema(v);
+    }
+    out.properties = props;
+    if (!out.type) out.type = 'object';
+  }
+  if (Array.isArray(src.required)) {
+    out.required = src.required.map(String);
+  }
+  if (src.items) {
+    out.items = sanitizeGeminiSchema(src.items);
+    if (!out.type) out.type = 'array';
+  }
+  if (!out.type) {
+    out.type = 'object';
+  }
+  return out;
+}
+
+function hasMalformedToolCallArgs(toolCalls: ToolCallRecord[]): boolean {
+  if (!toolCalls || toolCalls.length === 0) return false;
+  for (const tc of toolCalls) {
+    if (!tc.name || !tc.name.trim()) return true;
+    const raw = (tc.arguments || '').trim();
+    if (!raw) continue;
+    try {
+      JSON.parse(raw);
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isEmptyChatResponse(res: ChatResponse): boolean {
+  return !res.content.trim() && res.toolCalls.length === 0;
+}
+
+async function readChunkWithIdleTimeout(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  idleTimeoutMs: number,
+  timeoutLabel: string
+): Promise<ReadableStreamReadResult<Uint8Array>> {
+  let tid: NodeJS.Timeout | undefined;
+  const timer = new Promise<never>((_, reject) => {
+    tid = setTimeout(() => reject(new Error(timeoutLabel)), idleTimeoutMs);
+  });
+  try {
+    return await Promise.race([reader.read(), timer]);
+  } finally {
+    if (tid) clearTimeout(tid);
+  }
+}
+
 export class ConfigLlmService extends Service {
   private configPath: string;
   private metricsPath: string;
   private configCache: AppConfig;
   private metricsCache: UsageMetrics;
+  private configListeners = new Set<(cfg: AppConfig) => void>();
+  private embedFailureCooldown = new Map<string, number>();
   public readonly budgetGate = new ContextBudgetGate();
 
   constructor(ctx: Context, public pluginConfig: LlmPluginConfig) {
@@ -250,6 +397,16 @@ export class ConfigLlmService extends Service {
     this.metricsPath = path.join(pluginConfig.dataDir, 'metrics.json');
     this.configCache = this.loadOrInitConfig();
     this.metricsCache = this.loadOrInitMetrics();
+  }
+
+  onConfigUpdated(fn: (cfg: AppConfig) => void): () => void {
+    this.configListeners.add(fn);
+    return () => this.configListeners.delete(fn);
+  }
+
+  private buildTimeoutSignal(timeoutMs: number, userSignal?: AbortSignal): AbortSignal {
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    return userSignal ? AbortSignal.any([userSignal, timeoutSignal]) : timeoutSignal;
   }
 
   private loadOrInitConfig(): AppConfig {
@@ -283,6 +440,10 @@ export class ConfigLlmService extends Service {
         budgets: { ...def.budgets, ...(raw.budgets || {}) },
         proactive: { ...def.proactive, ...(raw.proactive || {}) },
         remote: mergedRemote,
+        voice: { ...(def.voice || {}), ...(raw.voice || {}) },
+        desktop: { ...(def.desktop || {}), ...(raw.desktop || {}) },
+        mcpServer: { ...(def.mcpServer || {}), ...(raw.mcpServer || {}) },
+        watchers: Array.isArray(raw.watchers) ? raw.watchers : (def.watchers || []),
         providers: raw.providers && raw.providers.length > 0 ? raw.providers : def.providers,
       };
       if ((merged.roles.worker?.maxTokens || 0) < 8192) {
@@ -293,7 +454,18 @@ export class ConfigLlmService extends Service {
         this.writeSecureFile(this.configPath, JSON.stringify(merged, null, 2));
       }
       return merged;
-    } catch {
+    } catch (err) {
+      // P1-18: Never silently wipe corrupted config.json — always back up first!
+      const backupPath = `${this.configPath}.corrupt.${Date.now()}`;
+      try {
+        fs.copyFileSync(this.configPath, backupPath);
+        console.error(
+          `[ConfigLlmService] config.json JSON 损坏，已备份至 ${backupPath} 并恢复默认配置:`,
+          err instanceof Error ? err.message : err
+        );
+      } catch (copyErr) {
+        console.error('[ConfigLlmService] config.json 损坏且备份失败:', copyErr);
+      }
       const cloned = structuredClone(DEFAULT_CONFIG);
       cloned.remote.inboundToken = generateRemoteToken();
       this.writeSecureFile(this.configPath, JSON.stringify(cloned, null, 2));
@@ -337,25 +509,103 @@ export class ConfigLlmService extends Service {
     const cfg = this.getConfig();
     cfg.providers = cfg.providers.map((p) => ({
       ...p,
-      apiKey: p.apiKey ? maskApiKey(p.apiKey) : '',
+      apiKey: p.apiKey ? maskSecret(p.apiKey) : '',
     }));
+    if (cfg.voice?.sttApiKey) {
+      cfg.voice.sttApiKey = maskSecret(cfg.voice.sttApiKey);
+    }
     return cfg;
   }
 
   updateConfig(patch: Partial<AppConfig>): AppConfig {
     const current = this.configCache;
-    // Preserve unmasked API keys if client sends masked strings back
+    // P0-5: Preserve real API keys whenever client submits ANY masked placeholder ("****", "..."),
+    // fixing short keys (<= 10 chars) being overwritten with "****".
     let nextProviders = current.providers;
     if (patch.providers) {
       nextProviders = patch.providers.map((incoming) => {
         const existing = current.providers.find((p) => p.id === incoming.id);
-        const isMasked = incoming.apiKey && incoming.apiKey.includes('...');
         return {
           ...incoming,
-          apiKey: isMasked && existing ? existing.apiKey : incoming.apiKey,
+          apiKey: preserveSecretIfMasked(incoming.apiKey, existing?.apiKey),
         };
       });
     }
+
+    const nextVoice = patch.voice
+      ? {
+          ...(current.voice || {}),
+          ...patch.voice,
+          sttApiKey: preserveSecretIfMasked(patch.voice.sttApiKey, current.voice?.sttApiKey),
+        }
+      : current.voice;
+
+    const nextDesktop = patch.desktop
+      ? { ...(current.desktop || {}), ...patch.desktop }
+      : current.desktop;
+
+    const nextMcpServer = patch.mcpServer
+      ? {
+          ...(current.mcpServer || {}),
+          ...patch.mcpServer,
+          token: preserveSecretIfMasked(patch.mcpServer.token, current.mcpServer?.token),
+        }
+      : current.mcpServer;
+
+    const nextRemote = patch.remote
+      ? {
+          ...current.remote,
+          ...patch.remote,
+          inboundToken: preserveSecretIfMasked(patch.remote.inboundToken, current.remote.inboundToken),
+          webAccessPin: preserveSecretIfMasked(patch.remote.webAccessPin, current.remote.webAccessPin),
+          telegram: {
+            ...current.remote.telegram,
+            ...(patch.remote.telegram || {}),
+            botToken: preserveSecretIfMasked(patch.remote.telegram?.botToken, current.remote.telegram.botToken),
+            webhookSecret: preserveSecretIfMasked(
+              patch.remote.telegram?.webhookSecret,
+              current.remote.telegram.webhookSecret
+            ),
+          },
+          feishu: {
+            ...current.remote.feishu,
+            ...(patch.remote.feishu || {}),
+            appSecret: preserveSecretIfMasked(patch.remote.feishu?.appSecret, current.remote.feishu.appSecret),
+            encryptKey: preserveSecretIfMasked(patch.remote.feishu?.encryptKey, current.remote.feishu.encryptKey),
+            signSecret: preserveSecretIfMasked(patch.remote.feishu?.signSecret, current.remote.feishu.signSecret),
+          },
+          qq: {
+            ...current.remote.qq,
+            ...(patch.remote.qq || {}),
+            clientSecret: preserveSecretIfMasked(patch.remote.qq?.clientSecret, current.remote.qq.clientSecret),
+            accessToken: preserveSecretIfMasked(patch.remote.qq?.accessToken, current.remote.qq.accessToken),
+            onebotAccessToken: preserveSecretIfMasked(
+              patch.remote.qq?.onebotAccessToken,
+              current.remote.qq.onebotAccessToken
+            ),
+          },
+          wechat: {
+            ...current.remote.wechat,
+            ...(patch.remote.wechat || {}),
+            clawbotToken: preserveSecretIfMasked(patch.remote.wechat?.clawbotToken, current.remote.wechat.clawbotToken),
+            corpSecret: preserveSecretIfMasked(patch.remote.wechat?.corpSecret, current.remote.wechat.corpSecret),
+            encodingAesKey: preserveSecretIfMasked(
+              patch.remote.wechat?.encodingAesKey,
+              current.remote.wechat.encodingAesKey
+            ),
+            token: preserveSecretIfMasked(patch.remote.wechat?.token, current.remote.wechat.token),
+            webhookSecret: preserveSecretIfMasked(
+              patch.remote.wechat?.webhookSecret,
+              current.remote.wechat.webhookSecret
+            ),
+          },
+          openclaw: {
+            ...current.remote.openclaw,
+            ...(patch.remote.openclaw || {}),
+            secret: preserveSecretIfMasked(patch.remote.openclaw?.secret, current.remote.openclaw.secret),
+          },
+        }
+      : current.remote;
 
     this.configCache = {
       ...current,
@@ -364,21 +614,26 @@ export class ConfigLlmService extends Service {
       roles: patch.roles ? { ...current.roles, ...patch.roles } : current.roles,
       budgets: patch.budgets ? { ...current.budgets, ...patch.budgets } : current.budgets,
       proactive: patch.proactive ? { ...current.proactive, ...patch.proactive } : current.proactive,
-      remote: patch.remote
-        ? {
-            ...current.remote,
-            ...patch.remote,
-            telegram: { ...current.remote.telegram, ...(patch.remote.telegram || {}) },
-            feishu: { ...current.remote.feishu, ...(patch.remote.feishu || {}) },
-            qq: { ...current.remote.qq, ...(patch.remote.qq || {}) },
-            wechat: { ...current.remote.wechat, ...(patch.remote.wechat || {}) },
-            openclaw: { ...current.remote.openclaw, ...(patch.remote.openclaw || {}) },
-          }
-        : current.remote,
+      remote: nextRemote,
+      voice: nextVoice,
+      desktop: nextDesktop,
+      mcpServer: nextMcpServer,
+      watchers: patch.watchers !== undefined ? patch.watchers : current.watchers,
     };
 
+    // Reset embedding cooldowns when config updates
+    this.embedFailureCooldown.clear();
+
     this.writeSecureFile(this.configPath, JSON.stringify(this.configCache, null, 2));
-    return this.getConfig();
+    const snapshot = this.getConfig();
+    for (const fn of this.configListeners) {
+      try {
+        fn(snapshot);
+      } catch {
+        // ignore listener errors
+      }
+    }
+    return snapshot;
   }
 
   getMetrics(): UsageMetrics {
@@ -401,7 +656,10 @@ export class ConfigLlmService extends Service {
     this.saveMetrics();
   }
 
-  private recordUsage(role: RoleKey, usage: { promptTokens: number; completionTokens: number; cachedTokens: number }): void {
+  private recordUsage(
+    role: RoleKey,
+    usage: { promptTokens: number; completionTokens: number; cachedTokens: number }
+  ): void {
     const m = this.metricsCache;
     m.totalRequests += 1;
     m.totalPromptTokens += usage.promptTokens;
@@ -431,28 +689,67 @@ export class ConfigLlmService extends Service {
     fs.writeFileSync(this.metricsPath, JSON.stringify(this.metricsCache, null, 2), 'utf8');
   }
 
+  private resolveModelSpec(
+    spec: string | undefined,
+    defaultProvider: ProviderConfig
+  ): { provider: ProviderConfig; model: string } | null {
+    const trimmed = (spec || '').trim();
+    if (!trimmed) return null;
+    const colonIdx = trimmed.indexOf(':');
+    if (colonIdx > 0) {
+      const maybeProviderId = trimmed.slice(0, colonIdx).trim();
+      const maybeModel = trimmed.slice(colonIdx + 1).trim();
+      const matched = this.configCache.providers.find(
+        (p) => p.id === maybeProviderId && isProviderUsable(p)
+      );
+      if (matched && maybeModel) {
+        return { provider: matched, model: maybeModel };
+      }
+    }
+    return { provider: defaultProvider, model: trimmed };
+  }
+
   private resolveProviderAndModel(role: RoleKey): {
     provider: ProviderConfig;
     model: string;
     temperature: number;
     maxTokens: number;
     thinkingLevel: ThinkingLevel;
+    fastModel?: string;
+    fallbackStrongModel?: string;
   } {
     const route = this.configCache.roles[role];
-    let provider = this.configCache.providers.find((p) => p.id === route.providerId && p.enabled);
+    let provider = this.configCache.providers.find(
+      (p) => p.id === route.providerId && isProviderUsable(p)
+    );
+    let fellBackChannel = false;
+
     if (!provider) {
-      provider = this.configCache.providers.find((p) => p.enabled && p.apiKey) || this.configCache.providers[0];
+      // P1-11: Allow enabled ollama (no API key needed) OR any enabled provider with API key
+      provider =
+        this.configCache.providers.find((p) => isProviderUsable(p)) ||
+        this.configCache.providers.find((p) => p.enabled) ||
+        this.configCache.providers[0];
+      fellBackChannel = Boolean(provider && provider.id !== route.providerId);
     }
+
     if (!provider) {
       throw new Error('没有找到可用的模型渠道，请先在「模型设置」中配置并启用 API Key。');
     }
-    const model = route.model || provider.models[0];
+
+    // P1-11: When falling back to a different provider channel, MUST pick target channel's own model!
+    const model = fellBackChannel
+      ? (provider.models[0] || route.model)
+      : (route.model || provider.models[0]);
+
     return {
       provider,
       model,
       temperature: route.temperature,
       maxTokens: route.maxTokens,
       thinkingLevel: route.thinkingLevel ?? (role === 'librarian' ? 'off' : 'auto'),
+      fastModel: fellBackChannel ? undefined : route.fastModel,
+      fallbackStrongModel: route.fallbackStrongModel,
     };
   }
 
@@ -460,7 +757,13 @@ export class ConfigLlmService extends Service {
     return this.resolveProviderAndModel(role);
   }
 
-  async testProvider(input: { id?: string; kind?: ProviderConfig['kind']; baseUrl?: string; apiKey?: string; model?: string }): Promise<{
+  async testProvider(input: {
+    id?: string;
+    kind?: ProviderConfig['kind'];
+    baseUrl?: string;
+    apiKey?: string;
+    model?: string;
+  }): Promise<{
     ok: boolean;
     latencyMs: number;
     models: string[];
@@ -471,7 +774,8 @@ export class ConfigLlmService extends Service {
     const existing = input.id ? this.configCache.providers.find((p) => p.id === input.id) : undefined;
     const kind = input.kind || existing?.kind || 'openai';
     const baseUrl = (input.baseUrl || existing?.baseUrl || '').replace(/\/+$/, '');
-    const apiKey = input.apiKey && !input.apiKey.includes('...') ? input.apiKey : (existing?.apiKey || '');
+    const apiKey =
+      input.apiKey && !isMaskedSecret(input.apiKey) ? input.apiKey : (existing?.apiKey || '');
     const model = input.model || existing?.models[0] || '';
 
     if (!baseUrl) {
@@ -498,11 +802,30 @@ export class ConfigLlmService extends Service {
         } catch {
           // /models optional on some proxies
         }
+      } else if (kind === 'ollama') {
+        try {
+          const mResp = await fetch(`${baseUrl}/api/tags`, {
+            signal: AbortSignal.timeout(6000),
+          });
+          if (mResp.ok) {
+            const data = (await mResp.json()) as { models?: Array<{ name: string }> };
+            if (Array.isArray(data.models) && data.models.length > 0) {
+              discoveredModels = data.models.map((x) => x.name);
+            }
+          }
+        } catch {
+          // ignore tags discovery error
+        }
       }
 
       const testModel = model || discoveredModels[0];
       if (!testModel) {
-        return { ok: false, latencyMs: Date.now() - start, models: discoveredModels, error: '未指定模型且无法自动拉取模型列表' };
+        return {
+          ok: false,
+          latencyMs: Date.now() - start,
+          models: discoveredModels,
+          error: '未指定模型且无法自动拉取模型列表',
+        };
       }
 
       const fakeProvider: ProviderConfig = {
@@ -550,6 +873,185 @@ export class ConfigLlmService extends Service {
     }
   }
 
+  /**
+   * FEAT-5: Speech-to-Text via OpenAI-compatible `/audio/transcriptions` (multipart/form-data).
+   * Uses `config.voice.sttBaseUrl/sttApiKey/sttModel` first, else auto-reuses an enabled OpenAI-compatible provider.
+   */
+  async transcribeAudio(
+    audioBuffer: Buffer,
+    filename: string,
+    mimeType: string
+  ): Promise<{ ok: boolean; text?: string; error?: string }> {
+    if (!audioBuffer || audioBuffer.length === 0) {
+      return { ok: false, error: '音频数据为空' };
+    }
+
+    const voice = this.configCache.voice || {};
+    let sttBaseUrl = (voice.sttBaseUrl || '').trim();
+    let sttApiKey = (voice.sttApiKey || '').trim();
+    const sttModel = (voice.sttModel || '').trim() || 'whisper-1';
+
+    if (!sttBaseUrl) {
+      const openaiProviders = this.configCache.providers.filter(
+        (p) => p.enabled && p.kind === 'openai' && (p.apiKey || /^https?:\/\/(127\.0\.0\.1|localhost)/i.test(p.baseUrl))
+      );
+      const preferred =
+        openaiProviders.find((p) => p.id === 'openai_official') ||
+        openaiProviders.find((p) => p.id === 'openai_compat') ||
+        openaiProviders[0];
+      if (!preferred) {
+        return {
+          ok: false,
+          error: '未配置语音转文字（STT）地址，且没有已启用的 OpenAI 兼容渠道可供复用',
+        };
+      }
+      sttBaseUrl = preferred.baseUrl;
+      if (!sttApiKey) sttApiKey = preferred.apiKey;
+    }
+
+    const normalizedBase = sttBaseUrl.replace(/\/+$/, '');
+    const url = normalizedBase.endsWith('/audio/transcriptions')
+      ? normalizedBase
+      : `${normalizedBase}/audio/transcriptions`;
+
+    try {
+      const form = new FormData();
+      const safeFilename = filename && filename.trim() ? filename.trim() : 'audio.webm';
+      const blob = new Blob([new Uint8Array(audioBuffer)], {
+        type: mimeType || 'audio/webm',
+      });
+      form.append('file', blob, safeFilename);
+      form.append('model', sttModel);
+
+      const headers: Record<string, string> = {};
+      if (sttApiKey) {
+        headers.Authorization = `Bearer ${sttApiKey}`;
+      }
+
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers,
+        body: form,
+        signal: AbortSignal.timeout(45000),
+      });
+
+      if (!resp.ok) {
+        const errText = await resp.text().catch(() => '');
+        return { ok: false, error: this.sanitizeHttpError(resp.status, errText) };
+      }
+
+      const contentType = resp.headers.get('content-type') || '';
+      if (contentType.includes('application/json')) {
+        const data = (await resp.json()) as { text?: string };
+        return { ok: true, text: String(data.text || '').trim() };
+      }
+      const rawText = (await resp.text()).trim();
+      try {
+        const parsed = JSON.parse(rawText) as { text?: string };
+        if (typeof parsed.text === 'string') {
+          return { ok: true, text: parsed.text.trim() };
+        }
+      } catch {
+        // plain text response
+      }
+      return { ok: true, text: rawText };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  /**
+   * FEAT-5 / TECH-8: Optional lightweight text embedding (local Ollama `/api/embeddings` or OpenAI `/embeddings`).
+   * Strict 3~5s timeout; silently returns `null` when no embedding endpoint is available.
+   */
+  async embedText(text: string): Promise<number[] | null> {
+    const cleanInput = text.trim().slice(0, 6000);
+    if (!cleanInput) return null;
+
+    const now = Date.now();
+    const isInCooldown = (key: string) => (this.embedFailureCooldown.get(key) || 0) > now;
+    const markFailed = (key: string) => this.embedFailureCooldown.set(key, now + 30_000);
+
+    // 1. Prefer enabled local Ollama provider
+    const ollama = this.configCache.providers.find((p) => p.enabled && p.kind === 'ollama' && p.baseUrl);
+    if (ollama) {
+      const embedModel =
+        ollama.models.find((m) => /embed|bge|mxbai|nomic|snowflake|gte/i.test(m)) ||
+        ollama.models[0] ||
+        'nomic-embed-text';
+      const base = ollama.baseUrl.replace(/\/+$/, '');
+      const key = `ollama|${base}|${embedModel}`;
+      if (!isInCooldown(key)) {
+        try {
+          const resp = await fetch(`${base}/api/embeddings`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ model: embedModel, prompt: cleanInput }),
+            signal: AbortSignal.timeout(4000),
+          });
+          if (resp.ok) {
+            const data = (await resp.json()) as { embedding?: unknown };
+            if (
+              Array.isArray(data.embedding) &&
+              data.embedding.length > 0 &&
+              typeof data.embedding[0] === 'number'
+            ) {
+              return data.embedding as number[];
+            }
+          }
+          markFailed(key);
+        } catch {
+          markFailed(key);
+        }
+      }
+    }
+
+    // 2. Fallback to enabled OpenAI-compatible provider
+    const openaiCandidates = this.configCache.providers.filter(
+      (p) => p.enabled && p.kind === 'openai' && p.baseUrl && p.apiKey
+    );
+    const openai =
+      openaiCandidates.find((p) => p.id === 'openai_official') ||
+      openaiCandidates.find((p) => p.id === 'openai_compat') ||
+      openaiCandidates[0];
+
+    if (openai) {
+      const embedModel =
+        openai.models.find((m) => /embed/i.test(m)) || 'text-embedding-3-small';
+      const base = openai.baseUrl.replace(/\/+$/, '');
+      const url = base.endsWith('/embeddings') ? base : `${base}/embeddings`;
+      const key = `openai|${url}|${embedModel}`;
+      if (!isInCooldown(key)) {
+        try {
+          const resp = await fetch(url, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${openai.apiKey}`,
+            },
+            body: JSON.stringify({ model: embedModel, input: cleanInput }),
+            signal: AbortSignal.timeout(4500),
+          });
+          if (resp.ok) {
+            const data = (await resp.json()) as { data?: Array<{ embedding?: unknown }> };
+            const vec = data.data?.[0]?.embedding;
+            if (Array.isArray(vec) && vec.length > 0 && typeof vec[0] === 'number') {
+              return vec as number[];
+            }
+          }
+          markFailed(key);
+        } catch {
+          markFailed(key);
+        }
+      }
+    }
+
+    return null;
+  }
+
   private sanitizeHttpError(status: number, raw: string): string {
     const plain = raw
       .replace(/<[^>]+>/g, ' ')
@@ -565,15 +1067,68 @@ export class ConfigLlmService extends Service {
     return `模型请求失败 (${status}): ${plain || '未知错误'}`;
   }
 
+  async chat(opts: StreamChatOptions): Promise<ChatResponse> {
+    return this.streamChat(opts);
+  }
+
+  async chatStream(opts: StreamChatOptions): Promise<ChatResponse> {
+    return this.streamChat(opts);
+  }
+
   async streamChat(opts: StreamChatOptions): Promise<ChatResponse> {
     const resolved = this.resolveProviderAndModel(opts.role);
-    const fallbackModels = (resolved.provider.models || []).filter((m) => m !== resolved.model);
-    // Attempt 0: primary model; Attempt 1: retry primary after 1.5s; Attempt 2: try fallback model after 3s
-    const attemptModels = [
-      resolved.model,
-      resolved.model,
-      fallbackModels[0] || resolved.model,
+
+    // TECH-6 RouteLLM + Unified Cascading target selection
+    const fastTarget = opts.preferFast
+      ? this.resolveModelSpec(resolved.fastModel, resolved.provider)
+      : null;
+    const explicitStrongTarget = this.resolveModelSpec(
+      resolved.fallbackStrongModel,
+      resolved.provider
+    );
+
+    let primaryTarget: { provider: ProviderConfig; model: string } = {
+      provider: resolved.provider,
+      model: resolved.model,
+    };
+    if (opts.useStrongFallback && explicitStrongTarget) {
+      primaryTarget = explicitStrongTarget;
+    } else if (opts.preferFast && fastTarget) {
+      primaryTarget = fastTarget;
+    }
+
+    // Build strong cascade target for quality-check retry (truncated tool JSON / empty reply)
+    let strongCascadeTarget: { provider: ProviderConfig; model: string } | null = null;
+    if (
+      explicitStrongTarget &&
+      (explicitStrongTarget.provider.id !== primaryTarget.provider.id ||
+        explicitStrongTarget.model !== primaryTarget.model)
+    ) {
+      strongCascadeTarget = explicitStrongTarget;
+    } else if (
+      opts.preferFast &&
+      fastTarget &&
+      (resolved.provider.id !== primaryTarget.provider.id ||
+        resolved.model !== primaryTarget.model)
+    ) {
+      // Upgrading from fastModel back to primary role model
+      strongCascadeTarget = { provider: resolved.provider, model: resolved.model };
+    }
+
+    const fallbackModels = (primaryTarget.provider.models || []).filter(
+      (m) => m !== primaryTarget.model
+    );
+
+    // Attempt 0: primary target; Attempt 1: retry primary; Attempt 2: fallback model / strong cascade target
+    const attemptTargets: Array<{ provider: ProviderConfig; model: string }> = [
+      primaryTarget,
+      primaryTarget,
+      strongCascadeTarget ||
+        (fallbackModels[0]
+          ? { provider: primaryTarget.provider, model: fallbackModels[0] }
+          : primaryTarget),
     ];
+
     const backoffMs = [1500, 3200];
     let lastErr: unknown;
 
@@ -584,52 +1139,129 @@ export class ConfigLlmService extends Service {
           ? this.configCache.budgets.hardCeilingTokens
           : Math.min(96000, this.configCache.budgets.hardCeilingTokens);
 
-    for (let attempt = 0; attempt < attemptModels.length; attempt++) {
-      const modelToTry = attemptModels[attempt];
-      const attemptStartedAt = Date.now();
-      let emittedToken = false;
+    const executeTarget = async (
+      target: { provider: ProviderConfig; model: string },
+      callOpts: StreamChatOptions
+    ): Promise<ChatResponse> => {
+      const effectiveThinking: ThinkingLevel = callOpts.thinkingLevel ?? resolved.thinkingLevel ?? 'auto';
+      const baseMaxOut = callOpts.maxTokens ?? resolved.maxTokens;
+      const thinkingHeadroom =
+        effectiveThinking === 'high'
+          ? Math.max(baseMaxOut, 8192)
+          : effectiveThinking === 'medium'
+            ? Math.max(baseMaxOut, 6144)
+            : baseMaxOut;
+      const cappedMaxOut =
+        callOpts.role === 'worker'
+          ? Math.min(thinkingHeadroom, 12288)
+          : Math.min(thinkingHeadroom, 16384);
 
       // Single-exit Hard Context Budget Gate: runs BEFORE every send, retry, and fallback model!
-      const effectiveThinking: ThinkingLevel = opts.thinkingLevel ?? resolved.thinkingLevel ?? 'auto';
-      const baseMaxOut = opts.maxTokens ?? resolved.maxTokens;
-      const thinkingHeadroom =
-        effectiveThinking === 'high' ? Math.max(baseMaxOut, 8192) : effectiveThinking === 'medium' ? Math.max(baseMaxOut, 6144) : baseMaxOut;
-      const cappedMaxOut = opts.role === 'worker' ? Math.min(thinkingHeadroom, 12288) : Math.min(thinkingHeadroom, 16384);
-      const enforced = this.budgetGate.enforce(opts.messages, opts.tools, {
-        role: opts.role,
-        model: modelToTry,
+      const enforced = this.budgetGate.enforce(callOpts.messages, callOpts.tools, {
+        role: callOpts.role,
+        model: target.model,
         hardLimitTokens,
         requestedMaxOutputTokens: cappedMaxOut,
       });
-      const rawEstimatedBeforeSend = this.budgetGate.estimateRawRequestTokens(enforced.messages, opts.tools);
+      const rawEstimatedBeforeSend = this.budgetGate.estimateRawRequestTokens(
+        enforced.messages,
+        callOpts.tools
+      );
+
+      const res = await this.dispatchStreamChat(target.provider, target.model, {
+        ...callOpts,
+        messages: enforced.messages,
+        temperature: callOpts.temperature ?? resolved.temperature,
+        maxTokens: enforced.effectiveMaxOutputTokens,
+        thinkingLevel: effectiveThinking,
+      });
+
+      if (res.usage.promptTokens > 0) {
+        this.budgetGate.recordActualPromptUsage(
+          target.model,
+          rawEstimatedBeforeSend,
+          res.usage.promptTokens
+        );
+      }
+      this.recordUsage(callOpts.role, res.usage);
+      return res;
+    };
+
+    for (let attempt = 0; attempt < attemptTargets.length; attempt++) {
+      const target = attemptTargets[attempt];
+      const attemptStartedAt = Date.now();
+      let emittedToken = false;
 
       try {
-        const res = await this.dispatchStreamChat(resolved.provider, modelToTry, {
+        const res = await executeTarget(target, {
           ...opts,
-          messages: enforced.messages,
-          temperature: opts.temperature ?? resolved.temperature,
-          maxTokens: enforced.effectiveMaxOutputTokens,
-          thinkingLevel: effectiveThinking,
           onToken: (d) => {
             emittedToken = true;
             opts.onToken?.(d);
           },
         });
-        if (res.usage.promptTokens > 0) {
-          this.budgetGate.recordActualPromptUsage(modelToTry, rawEstimatedBeforeSend, res.usage.promptTokens);
+
+        // TECH-6 Unified Cascading quality check:
+        // Auto-trigger ONE strong-model cascade retry on malformed/truncated tool-call JSON or empty reply!
+        const badToolArgs = hasMalformedToolCallArgs(res.toolCalls);
+        const emptyReply = isEmptyChatResponse(res);
+        if ((badToolArgs || emptyReply) && !opts.signal?.aborted) {
+          const cascadeTarget =
+            strongCascadeTarget &&
+            (strongCascadeTarget.provider.id !== target.provider.id ||
+              strongCascadeTarget.model !== target.model)
+              ? strongCascadeTarget
+              : fallbackModels[0] && fallbackModels[0] !== target.model
+                ? { provider: target.provider, model: fallbackModels[0] }
+                : strongCascadeTarget || target;
+
+          // Only perform cascade retry if we haven't already emitted visible tokens (or tool JSON is broken)
+          if (!emittedToken || badToolArgs) {
+            try {
+              const cascadeMessages: ChatMessage[] = badToolArgs
+                ? [
+                    ...opts.messages,
+                    {
+                      role: 'system',
+                      content:
+                        '上一轮工具调用参数 JSON 截断或不合法，请确保本次输出完整、严格合法的 JSON 工具参数或完整答复。',
+                    },
+                  ]
+                : opts.messages;
+              const cascaded = await executeTarget(cascadeTarget, {
+                ...opts,
+                messages: cascadeMessages,
+                preferFast: false,
+                useStrongFallback: true,
+              });
+              if (!hasMalformedToolCallArgs(cascaded.toolCalls) && !isEmptyChatResponse(cascaded)) {
+                return cascaded;
+              }
+              if (cascaded.content.trim().length > res.content.trim().length) {
+                return cascaded;
+              }
+            } catch (cascadeErr) {
+              console.warn(
+                '[ConfigLlmService] Strong-model cascade retry failed, keeping initial response:',
+                cascadeErr instanceof Error ? cascadeErr.message : cascadeErr
+              );
+            }
+          }
         }
-        this.recordUsage(opts.role, res.usage);
+
         return res;
       } catch (err) {
         lastErr = err;
         const msg = err instanceof Error ? err.message : String(err);
         const elapsed = Date.now() - attemptStartedAt;
         const isTimeout = /timeout|aborted due to timeout|idle timeout/i.test(msg);
-        const isTransient = /timeout|aborted due to timeout|fetch failed|ECONNRESET|ETIMEDOUT|ENOTFOUND|UND_ERR|429|502|503|504|空响应/i.test(msg);
-        if (attempt < attemptModels.length - 1 && !emittedToken && !opts.signal?.aborted && isTransient) {
-          // If Attempt 0 timed out after >20s, skip retrying the same stalled model and jump straight to fallback!
-          if (attempt === 0 && (isTimeout || elapsed > 20000) && fallbackModels[0]) {
-            attempt = 1; // loop increment will land on attempt=2 (fallback model)
+        const isTransient =
+          /timeout|aborted due to timeout|fetch failed|ECONNRESET|ETIMEDOUT|ENOTFOUND|UND_ERR|429|502|503|504|空响应/i.test(
+            msg
+          );
+        if (attempt < attemptTargets.length - 1 && !emittedToken && !opts.signal?.aborted && isTransient) {
+          if (attempt === 0 && (isTimeout || elapsed > 20000) && attemptTargets[2].model !== target.model) {
+            attempt = 1; // loop increment lands on attempt=2 (fallback / strong cascade)
           }
           await new Promise((r) => setTimeout(r, backoffMs[attempt] ?? 1500));
           continue;
@@ -708,38 +1340,38 @@ export class ConfigLlmService extends Service {
       return { role: m.role, content: m.content };
     });
 
+    const isReasoningSeries = isOpenAIReasoningModel(model);
     const effectiveTemp = model.toLowerCase().includes('kimi') ? 1 : (opts.temperature ?? 0.4);
+    const maxOut = opts.maxTokens ?? 4096;
     const body: Record<string, unknown> = {
       model,
       messages: formattedMessages,
       stream: true,
       stream_options: { include_usage: true },
-      temperature: effectiveTemp,
-      max_tokens: opts.maxTokens ?? 4096,
     };
+
+    // P2-21: OpenAI o1/o3/o3-mini/o4-mini require `max_completion_tokens` instead of `max_tokens`
+    if (isReasoningSeries) {
+      body.max_completion_tokens = maxOut;
+    } else {
+      body.temperature = effectiveTemp;
+      body.max_tokens = maxOut;
+    }
 
     // Map ThinkingLevel to OpenAI / NewAPI / OpenRouter standard `reasoning_effort`
     const tLevel = opts.thinkingLevel ?? 'auto';
     if (tLevel === 'low' || tLevel === 'medium' || tLevel === 'high') {
       body.reasoning_effort = tLevel;
-    } else if (tLevel === 'off') {
+    } else if (tLevel === 'off' && !isReasoningSeries) {
       body.reasoning_effort = 'none';
     }
 
-    if (opts.tools && opts.tools.length > 0) {
-      const seenTools = new Set<string>();
-      const dedupedTools = opts.tools.filter((t) => {
-        const n = t?.function?.name;
-        if (!n || seenTools.has(n)) return false;
-        seenTools.add(n);
-        return true;
-      });
+    const dedupedTools = dedupeTools(opts.tools);
+    if (dedupedTools.length > 0) {
       body.tools = dedupedTools;
       body.tool_choice = 'auto';
     }
 
-    // Separate header-connect timeout (35s) from total active-stream cap (150s) + per-chunk idle watchdog (35s).
-    // Prevents stalled upstream turns from hanging for 5 minutes while allowing normal long report streaming.
     const totalCapSignal = AbortSignal.timeout(150000);
     const connectAbort = new AbortController();
     const connectTid = setTimeout(() => connectAbort.abort(new Error('模型接口连接超时 (35s)')), 35000);
@@ -747,14 +1379,14 @@ export class ConfigLlmService extends Service {
       ? AbortSignal.any([opts.signal, totalCapSignal, connectAbort.signal])
       : AbortSignal.any([totalCapSignal, connectAbort.signal]);
 
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (provider.apiKey) headers.Authorization = `Bearer ${provider.apiKey}`;
+
     let resp: Response;
     try {
       resp = await fetch(url, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${provider.apiKey}`,
-        },
+        headers,
         body: JSON.stringify(body),
         signal: fetchSignal,
       });
@@ -764,7 +1396,11 @@ export class ConfigLlmService extends Service {
 
     if (!resp.ok) {
       const errText = await resp.text().catch(() => '');
-      const needsTempFix = resp.status === 400 && /temperature/i.test(errText) && body.temperature !== 1;
+      const needsTempFix = resp.status === 400 && /temperature/i.test(errText) && body.temperature !== undefined && body.temperature !== 1;
+      const needsMaxCompletionTokensFix =
+        resp.status === 400 &&
+        body.max_tokens !== undefined &&
+        /max_completion_tokens/i.test(errText);
       const needsReasoningStrip =
         resp.status === 400 &&
         body.reasoning_effort !== undefined &&
@@ -775,8 +1411,12 @@ export class ConfigLlmService extends Service {
         hasImages &&
         /image|vision|multimodal|content.*string|unknown variant|not support/i.test(errText);
 
-      if (needsTempFix || needsReasoningStrip || needsVisionFallback) {
+      if (needsTempFix || needsMaxCompletionTokensFix || needsReasoningStrip || needsVisionFallback) {
         if (needsTempFix) body.temperature = 1;
+        if (needsMaxCompletionTokensFix) {
+          body.max_completion_tokens = body.max_tokens;
+          delete body.max_tokens;
+        }
         if (needsReasoningStrip) delete body.reasoning_effort;
         if (needsVisionFallback) {
           body.messages = opts.messages.map((m) => {
@@ -804,10 +1444,7 @@ export class ConfigLlmService extends Service {
         const retrySignal = opts.signal ? AbortSignal.any([opts.signal, totalCapSignal]) : totalCapSignal;
         resp = await fetch(url, {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${provider.apiKey}`,
-          },
+          headers,
           body: JSON.stringify(body),
           signal: retrySignal,
         });
@@ -863,11 +1500,9 @@ export class ConfigLlmService extends Service {
             break;
           }
         } else {
-          // Strip leading proxy prefix watermarks (e.g. $$[...]$$ or ko：) before emitting first visible char
           if (!prefixStripped) {
             const trimmedStart = streamBuf.replace(/^\s+/, '');
             if (!finalFlush && trimmedStart.length < 24 && /^(?:\$|k|K|<)/.test(trimmedStart)) {
-              // Wait for more bytes to see if it's $$[...]$$, ko:, or <think>
               if (!/^(?:\$\$\[[^\]]+\]\$\$|ko[:：]|<think(?:ing)?>)/i.test(trimmedStart)) {
                 break;
               }
@@ -891,7 +1526,6 @@ export class ConfigLlmService extends Service {
           }
 
           if (!finalFlush) {
-            // Keep trailing '<...' slice in case '<think>' spans across SSE chunks
             const lastLt = streamBuf.lastIndexOf('<');
             if (lastLt !== -1 && streamBuf.length - lastLt < 12) {
               const safe = streamBuf.slice(0, lastLt);
@@ -962,24 +1596,34 @@ export class ConfigLlmService extends Service {
       }
     };
 
-    while (true) {
-      let chunkTid: NodeJS.Timeout | undefined;
-      const chunkTimer = new Promise<never>((_, reject) => {
-        chunkTid = setTimeout(() => reject(new Error('SSE stream idle timeout (35s)')), 35000);
-      });
-      let readRes: ReadableStreamReadResult<Uint8Array>;
-      try {
-        readRes = await Promise.race([reader.read(), chunkTimer]);
-      } finally {
-        if (chunkTid) clearTimeout(chunkTid);
+    let streamCompleted = false;
+    try {
+      while (true) {
+        const { value, done } = await readChunkWithIdleTimeout(
+          reader,
+          35000,
+          'SSE stream idle timeout (35s)'
+        );
+        if (done) {
+          streamCompleted = true;
+          break;
+        }
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+        for (const l of lines) processLine(l);
       }
-      const { value, done } = readRes;
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() ?? '';
-      for (const l of lines) processLine(l);
+    } finally {
+      if (!streamCompleted) {
+        reader.cancel().catch(() => {});
+      }
+      try {
+        reader.releaseLock();
+      } catch {
+        // ignore
+      }
     }
+
     if (buffer.trim()) processLine(buffer);
     flushVisibleStream(true);
 
@@ -1004,6 +1648,13 @@ export class ConfigLlmService extends Service {
     };
   }
 
+  /**
+   * P0-3: Full Anthropic Messages API serialization:
+   * - Serializes assistant `tool_calls` as `tool_use` content blocks
+   * - Serializes `role: 'tool'` messages as `tool_result` blocks inside merged `user` turns
+   * - Merges consecutive same-role messages to guarantee Anthropic's strict alternating-role contract
+   * - Composite AbortSignal.any timeout + explicit reader.cancel() on abort/timeout
+   */
   private async callAnthropicStream(
     provider: ProviderConfig,
     model: string,
@@ -1013,30 +1664,93 @@ export class ConfigLlmService extends Service {
     const systemText = opts.messages
       .filter((m) => m.role === 'system')
       .map((m) => m.content)
+      .filter((c) => c && c.trim().length > 0)
       .join('\n\n');
-    const msgs = opts.messages
-      .filter((m) => m.role !== 'system')
-      .map((m) => {
-        if (m.role === 'tool') {
-          return {
-            role: 'user',
-            content: `[Tool Result ${m.tool_call_id || ''}]\n${m.content}`,
-          };
+
+    type AnthropicBlock = Record<string, unknown>;
+    const mergedMsgs: Array<{ role: 'user' | 'assistant'; content: AnthropicBlock[] }> = [];
+    let lastAssistantToolIds = new Set<string>();
+
+    const pushAnthropicMsg = (role: 'user' | 'assistant', blocks: AnthropicBlock[]) => {
+      if (blocks.length === 0) return;
+      const last = mergedMsgs[mergedMsgs.length - 1];
+      if (last && last.role === role) {
+        last.content.push(...blocks);
+      } else {
+        mergedMsgs.push({ role, content: [...blocks] });
+      }
+    };
+
+    for (const m of opts.messages) {
+      if (m.role === 'system') continue;
+
+      if (m.role === 'assistant') {
+        const blocks: AnthropicBlock[] = [];
+        if (m.content && m.content.trim().length > 0) {
+          blocks.push({ type: 'text', text: m.content });
         }
-        if (m.images && m.images.length > 0) {
-          const blocks: Array<Record<string, unknown>> = m.images.map((img) => ({
+        const newToolIds = new Set<string>();
+        if (m.tool_calls && m.tool_calls.length > 0) {
+          for (const tc of m.tool_calls) {
+            const id = tc.id || `toolu_${crypto.randomBytes(6).toString('hex')}`;
+            newToolIds.add(id);
+            blocks.push({
+              type: 'tool_use',
+              id,
+              name: tc.name,
+              input: safeParseToolArgs(tc.arguments),
+            });
+          }
+        }
+        if (blocks.length === 0) {
+          blocks.push({ type: 'text', text: ' ' });
+        }
+        pushAnthropicMsg('assistant', blocks);
+        lastAssistantToolIds = newToolIds;
+        continue;
+      }
+
+      if (m.role === 'tool') {
+        const callId = (m.tool_call_id || '').trim();
+        if (callId && lastAssistantToolIds.has(callId)) {
+          pushAnthropicMsg('user', [
+            {
+              type: 'tool_result',
+              tool_use_id: callId,
+              content: m.content || '',
+            },
+          ]);
+        } else {
+          pushAnthropicMsg('user', [
+            {
+              type: 'text',
+              text: `[Tool Result ${callId || m.name || ''}]\n${m.content || ''}`,
+            },
+          ]);
+        }
+        continue;
+      }
+
+      // role === 'user'
+      const blocks: AnthropicBlock[] = [];
+      if (m.images && m.images.length > 0) {
+        for (const img of m.images) {
+          blocks.push({
             type: 'image',
             source: {
               type: 'base64',
               media_type: img.mimeType,
               data: img.base64,
             },
-          }));
-          blocks.push({ type: 'text', text: m.content || '请查看我发送的图片。' });
-          return { role: m.role, content: blocks };
+          });
         }
-        return { role: m.role, content: m.content };
-      });
+        blocks.push({ type: 'text', text: m.content || '请查看我发送的图片。' });
+      } else {
+        blocks.push({ type: 'text', text: m.content || ' ' });
+      }
+      pushAnthropicMsg('user', blocks);
+      lastAssistantToolIds = new Set();
+    }
 
     const tLevel = opts.thinkingLevel ?? 'auto';
     const anthropicBudget =
@@ -1046,21 +1760,35 @@ export class ConfigLlmService extends Service {
       model,
       max_tokens: anthropicBudget > 0 ? Math.max(baseMaxTokens, anthropicBudget + 2048) : baseMaxTokens,
       stream: true,
-      messages: msgs,
+      messages: mergedMsgs,
     };
     if (anthropicBudget > 0) {
       body.thinking = { type: 'enabled', budget_tokens: anthropicBudget };
+    } else if (opts.temperature !== undefined) {
+      body.temperature = opts.temperature;
     }
     if (systemText) body.system = systemText;
-    if (opts.tools && opts.tools.length > 0) {
-      body.tools = opts.tools.map((t) => ({
+
+    const dedupedTools = dedupeTools(opts.tools);
+    if (dedupedTools.length > 0) {
+      body.tools = dedupedTools.map((t) => ({
         name: t.function.name,
-        description: t.function.description,
-        input_schema: t.function.parameters,
+        description: t.function.description || '',
+        input_schema:
+          t.function.parameters && typeof t.function.parameters === 'object'
+            ? { type: 'object', ...t.function.parameters }
+            : { type: 'object', properties: {} },
       }));
     }
 
-    let resp = await fetch(`${baseUrl}/v1/messages`, {
+    const endpoint = baseUrl.endsWith('/v1/messages')
+      ? baseUrl
+      : baseUrl.endsWith('/v1')
+        ? `${baseUrl}/messages`
+        : `${baseUrl}/v1/messages`;
+
+    const signal = this.buildTimeoutSignal(120000, opts.signal);
+    let resp = await fetch(endpoint, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -1068,12 +1796,12 @@ export class ConfigLlmService extends Service {
         'anthropic-version': '2023-06-01',
       },
       body: JSON.stringify(body),
-      signal: opts.signal ?? AbortSignal.timeout(120000),
+      signal,
     });
     if (!resp.ok && resp.status === 400 && body.thinking) {
       delete body.thinking;
       body.max_tokens = baseMaxTokens;
-      resp = await fetch(`${baseUrl}/v1/messages`, {
+      resp = await fetch(endpoint, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -1081,69 +1809,121 @@ export class ConfigLlmService extends Service {
           'anthropic-version': '2023-06-01',
         },
         body: JSON.stringify(body),
-        signal: opts.signal ?? AbortSignal.timeout(120000),
+        signal: this.buildTimeoutSignal(120000, opts.signal),
       });
     }
     if (!resp.ok || !resp.body) {
-      throw new Error(`Anthropic 请求失败 (${resp.status})`);
+      const errText = await resp.text().catch(() => '');
+      throw new Error(this.sanitizeHttpError(resp.status, errText));
     }
+
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
     let buf = '';
     let content = '';
     let reasoning = '';
     const toolCalls: ToolCallRecord[] = [];
-    let currentTool: { id: string; name: string; json: string } | null = null;
+    const toolState: { current: { id: string; name: string; json: string } | null } = {
+      current: null,
+    };
     let promptTokens = 0;
     let completionTokens = 0;
+    let cachedTokens = 0;
 
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      const lines = buf.split('\n');
-      buf = lines.pop() ?? '';
-      for (const raw of lines) {
-        const line = raw.trim();
-        if (!line.startsWith('data:')) continue;
-        try {
-          const ev = JSON.parse(line.slice(5).trim());
-          if (ev.type === 'message_start' && ev.message?.usage) {
-            promptTokens = ev.message.usage.input_tokens || 0;
-          } else if (ev.type === 'message_delta' && ev.usage) {
-            completionTokens = ev.usage.output_tokens || 0;
-          } else if (ev.type === 'content_block_start' && ev.content_block?.type === 'tool_use') {
-            currentTool = { id: ev.content_block.id, name: ev.content_block.name, json: '' };
-          } else if (ev.type === 'content_block_delta') {
-            if (ev.delta?.type === 'thinking_delta' && ev.delta.thinking) {
-              reasoning += ev.delta.thinking;
-              opts.onReasoning?.(ev.delta.thinking);
-            } else if (ev.delta?.type === 'text_delta' && ev.delta.text) {
-              content += ev.delta.text;
-              opts.onToken?.(ev.delta.text);
-            } else if (ev.delta?.type === 'input_json_delta' && currentTool) {
-              currentTool.json += ev.delta.partial_json || '';
-            }
-          } else if (ev.type === 'content_block_stop' && currentTool) {
-            toolCalls.push({ id: currentTool.id, name: currentTool.name, arguments: currentTool.json || '{}' });
-            currentTool = null;
+    const processLine = (raw: string) => {
+      const line = raw.trim();
+      if (!line.startsWith('data:')) return;
+      const payload = line.slice(5).trim();
+      if (!payload || payload === '[DONE]') return;
+      try {
+        const ev = JSON.parse(payload);
+        if (ev.type === 'message_start' && ev.message?.usage) {
+          promptTokens = ev.message.usage.input_tokens || 0;
+          cachedTokens = ev.message.usage.cache_read_input_tokens || cachedTokens;
+        } else if (ev.type === 'message_delta' && ev.usage) {
+          completionTokens = ev.usage.output_tokens || completionTokens;
+        } else if (ev.type === 'content_block_start' && ev.content_block?.type === 'tool_use') {
+          toolState.current = {
+            id: ev.content_block.id || `toolu_${toolCalls.length}_${Date.now()}`,
+            name: ev.content_block.name || '',
+            json: '',
+          };
+        } else if (ev.type === 'content_block_delta') {
+          if (ev.delta?.type === 'thinking_delta' && ev.delta.thinking) {
+            reasoning += ev.delta.thinking;
+            opts.onReasoning?.(ev.delta.thinking);
+          } else if (ev.delta?.type === 'text_delta' && ev.delta.text) {
+            content += ev.delta.text;
+            opts.onToken?.(ev.delta.text);
+          } else if (ev.delta?.type === 'input_json_delta' && toolState.current) {
+            toolState.current.json += ev.delta.partial_json || '';
           }
-        } catch {
-          // ignore
+        } else if (ev.type === 'content_block_stop' && toolState.current) {
+          toolCalls.push({
+            id: toolState.current.id,
+            name: toolState.current.name,
+            arguments: toolState.current.json || '{}',
+          });
+          toolState.current = null;
         }
+      } catch {
+        // ignore malformed SSE chunk
       }
+    };
+
+    let streamCompleted = false;
+    try {
+      while (true) {
+        const { value, done } = await readChunkWithIdleTimeout(
+          reader,
+          45000,
+          'Anthropic SSE stream idle timeout (45s)'
+        );
+        if (done) {
+          streamCompleted = true;
+          break;
+        }
+        buf += decoder.decode(value, { stream: true });
+        const lines = buf.split('\n');
+        buf = lines.pop() ?? '';
+        for (const raw of lines) processLine(raw);
+      }
+    } finally {
+      if (!streamCompleted) {
+        reader.cancel().catch(() => {});
+      }
+      try {
+        reader.releaseLock();
+      } catch {
+        // ignore
+      }
+    }
+
+    if (buf.trim()) processLine(buf);
+    if (toolState.current) {
+      toolCalls.push({
+        id: toolState.current.id,
+        name: toolState.current.name,
+        arguments: toolState.current.json || '{}',
+      });
     }
 
     return {
       content,
       reasoning,
       toolCalls,
-      usage: { promptTokens, completionTokens, cachedTokens: 0 },
+      usage: { promptTokens, completionTokens, cachedTokens },
       model,
       providerId: provider.id,
     };
   }
 
+  /**
+   * P0-3: Official Gemini API with:
+   * - `tools: [{ functionDeclarations }]` + multi-turn `functionCall` / `functionResponse`
+   * - `streamGenerateContent?alt=sse` streaming with smooth fallback to `generateContent`
+   * - Accurate usage tracking + composite AbortSignal timeout + reader.cancel() cleanup
+   */
   private async callGeminiStream(
     provider: ProviderConfig,
     model: string,
@@ -1153,65 +1933,303 @@ export class ConfigLlmService extends Service {
     const systemText = opts.messages
       .filter((m) => m.role === 'system')
       .map((m) => m.content)
+      .filter((c) => c && c.trim().length > 0)
       .join('\n\n');
-    const contents = opts.messages
-      .filter((m) => m.role !== 'system')
-      .map((m) => {
+
+    const callIdToName = new Map<string, string>();
+    const contents: Array<{ role: 'user' | 'model'; parts: Array<Record<string, unknown>> }> = [];
+
+    const pushContent = (role: 'user' | 'model', parts: Array<Record<string, unknown>>) => {
+      if (parts.length === 0) return;
+      const last = contents[contents.length - 1];
+      if (last && last.role === role) {
+        last.parts.push(...parts);
+      } else {
+        contents.push({ role, parts: [...parts] });
+      }
+    };
+
+    for (const m of opts.messages) {
+      if (m.role === 'system') continue;
+
+      if (m.role === 'assistant') {
         const parts: Array<Record<string, unknown>> = [];
-        if (m.images && m.images.length > 0) {
-          for (const img of m.images) {
-            parts.push({ inlineData: { mimeType: img.mimeType, data: img.base64 } });
+        if (m.content && m.content.trim().length > 0) {
+          parts.push({ text: m.content });
+        }
+        if (m.tool_calls && m.tool_calls.length > 0) {
+          for (const tc of m.tool_calls) {
+            if (tc.id) callIdToName.set(tc.id, tc.name);
+            parts.push({
+              functionCall: {
+                name: tc.name,
+                args: safeParseToolArgs(tc.arguments),
+              },
+            });
           }
         }
-        parts.push({ text: m.content || (m.images?.length ? '请查看我发送的图片。' : '') });
-        return {
-          role: m.role === 'assistant' ? 'model' : 'user',
-          parts,
-        };
-      });
-    const body: Record<string, unknown> = { contents };
-    if (systemText) body.systemInstruction = { parts: [{ text: systemText }] };
+        if (parts.length === 0) parts.push({ text: '' });
+        pushContent('model', parts);
+        continue;
+      }
+
+      if (m.role === 'tool') {
+        const toolName =
+          (m.tool_call_id ? callIdToName.get(m.tool_call_id) : undefined) ||
+          m.name ||
+          'tool';
+        let responsePayload: Record<string, unknown>;
+        try {
+          const parsed = JSON.parse(m.content || '');
+          responsePayload =
+            parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+              ? (parsed as Record<string, unknown>)
+              : { result: parsed };
+        } catch {
+          responsePayload = { result: m.content || '' };
+        }
+        pushContent('user', [
+          {
+            functionResponse: {
+              name: toolName,
+              response: responsePayload,
+            },
+          },
+        ]);
+        continue;
+      }
+
+      const parts: Array<Record<string, unknown>> = [];
+      if (m.images && m.images.length > 0) {
+        for (const img of m.images) {
+          parts.push({ inlineData: { mimeType: img.mimeType, data: img.base64 } });
+        }
+      }
+      parts.push({ text: m.content || (m.images?.length ? '请查看我发送的图片。' : '') });
+      pushContent('user', parts);
+    }
+
+    const generationConfig: Record<string, unknown> = {};
+    if (opts.temperature !== undefined) generationConfig.temperature = opts.temperature;
+    if (opts.maxTokens !== undefined) generationConfig.maxOutputTokens = opts.maxTokens;
     const tLevel = opts.thinkingLevel ?? 'auto';
     if (tLevel !== 'auto') {
       const budget = tLevel === 'off' ? 0 : tLevel === 'low' ? 1024 : tLevel === 'medium' ? 4096 : 12288;
-      body.generationConfig = { thinkingConfig: { thinkingBudget: budget } };
+      generationConfig.thinkingConfig = { thinkingBudget: budget };
     }
-    let resp = await fetch(`${baseUrl}/models/${model}:generateContent?key=${encodeURIComponent(provider.apiKey)}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: opts.signal ?? AbortSignal.timeout(120000),
-    });
-    if (!resp.ok && resp.status === 400 && body.generationConfig) {
-      delete body.generationConfig;
-      resp = await fetch(`${baseUrl}/models/${model}:generateContent?key=${encodeURIComponent(provider.apiKey)}`, {
+
+    const body: Record<string, unknown> = { contents };
+    if (systemText) body.systemInstruction = { parts: [{ text: systemText }] };
+    if (Object.keys(generationConfig).length > 0) body.generationConfig = generationConfig;
+
+    const dedupedTools = dedupeTools(opts.tools);
+    if (dedupedTools.length > 0) {
+      body.tools = [
+        {
+          functionDeclarations: dedupedTools.map((t) => ({
+            name: t.function.name,
+            description: t.function.description || '',
+            parameters: sanitizeGeminiSchema(t.function.parameters),
+          })),
+        },
+      ];
+    }
+
+    const parseGeminiPayload = (
+      data: any,
+      state: {
+        content: string;
+        reasoning: string;
+        toolCalls: ToolCallRecord[];
+        promptTokens: number;
+        completionTokens: number;
+        cachedTokens: number;
+      }
+    ) => {
+      if (data?.usageMetadata) {
+        const u = data.usageMetadata;
+        if (typeof u.promptTokenCount === 'number') state.promptTokens = u.promptTokenCount;
+        const candTokens = typeof u.candidatesTokenCount === 'number' ? u.candidatesTokenCount : 0;
+        const thoughtTokens = typeof u.thoughtsTokenCount === 'number' ? u.thoughtsTokenCount : 0;
+        if (candTokens > 0 || thoughtTokens > 0) {
+          state.completionTokens = candTokens + thoughtTokens;
+        }
+        if (typeof u.cachedContentTokenCount === 'number') {
+          state.cachedTokens = u.cachedContentTokenCount;
+        }
+      }
+
+      const parts = (data?.candidates?.[0]?.content?.parts || []) as Array<{
+        text?: string;
+        thought?: boolean;
+        functionCall?: { id?: string; name?: string; args?: unknown };
+      }>;
+
+      for (const p of parts) {
+        if (p.thought && p.text) {
+          state.reasoning += p.text;
+          opts.onReasoning?.(p.text);
+        } else if (typeof p.text === 'string' && p.text.length > 0) {
+          state.content += p.text;
+          opts.onToken?.(p.text);
+        }
+        if (p.functionCall?.name) {
+          const argsStr =
+            typeof p.functionCall.args === 'string'
+              ? p.functionCall.args
+              : JSON.stringify(p.functionCall.args ?? {});
+          state.toolCalls.push({
+            id: p.functionCall.id || `gemini_call_${state.toolCalls.length}_${Date.now()}`,
+            name: p.functionCall.name,
+            arguments: argsStr,
+          });
+        }
+      }
+    };
+
+    const doRequest = async (streamMode: boolean): Promise<Response> => {
+      const action = streamMode ? 'streamGenerateContent?alt=sse&' : 'generateContent?';
+      const endpoint = `${baseUrl}/models/${encodeURIComponent(model)}:${action}key=${encodeURIComponent(provider.apiKey)}`;
+      let r = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
-        signal: opts.signal ?? AbortSignal.timeout(120000),
+        signal: this.buildTimeoutSignal(120000, opts.signal),
       });
+      if (!r.ok && r.status === 400 && (body.generationConfig as Record<string, unknown> | undefined)?.thinkingConfig) {
+        const nextGen = { ...(body.generationConfig as Record<string, unknown>) };
+        delete nextGen.thinkingConfig;
+        if (Object.keys(nextGen).length > 0) {
+          body.generationConfig = nextGen;
+        } else {
+          delete body.generationConfig;
+        }
+        r = await fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+          signal: this.buildTimeoutSignal(120000, opts.signal),
+        });
+      }
+      return r;
+    };
+
+    const state = {
+      content: '',
+      reasoning: '',
+      toolCalls: [] as ToolCallRecord[],
+      promptTokens: 0,
+      completionTokens: 0,
+      cachedTokens: 0,
+    };
+
+    // Prefer streaming SSE, gracefully downgrade to non-streaming if unsupported
+    let fallbackToNonStream = false;
+    try {
+      const streamResp = await doRequest(true);
+      if (streamResp.ok && streamResp.body) {
+        const reader = streamResp.body.getReader();
+        const decoder = new TextDecoder('utf-8');
+        let buf = '';
+        let streamCompleted = false;
+
+        const processLine = (rawLine: string) => {
+          const line = rawLine.trim();
+          if (!line || !line.startsWith('data:')) return;
+          const payload = line.slice(5).trim();
+          if (!payload || payload === '[DONE]') return;
+          try {
+            parseGeminiPayload(JSON.parse(payload), state);
+          } catch {
+            // ignore partial/malformed SSE chunk
+          }
+        };
+
+        try {
+          while (true) {
+            const { value, done } = await readChunkWithIdleTimeout(
+              reader,
+              45000,
+              'Gemini SSE stream idle timeout (45s)'
+            );
+            if (done) {
+              streamCompleted = true;
+              break;
+            }
+            buf += decoder.decode(value, { stream: true });
+            const lines = buf.split('\n');
+            buf = lines.pop() ?? '';
+            for (const l of lines) processLine(l);
+          }
+        } finally {
+          if (!streamCompleted) {
+            reader.cancel().catch(() => {});
+          }
+          try {
+            reader.releaseLock();
+          } catch {
+            // ignore
+          }
+        }
+        if (buf.trim()) processLine(buf);
+
+        // If stream closed cleanly with no content/tools/usage, try non-streaming fallback once
+        if (!state.content && state.toolCalls.length === 0 && state.promptTokens === 0) {
+          fallbackToNonStream = true;
+        }
+      } else if (streamResp.status === 404 || streamResp.status === 405 || streamResp.status === 501) {
+        fallbackToNonStream = true;
+      } else {
+        const errText = await streamResp.text().catch(() => '');
+        // Only fall back on non-fatal stream errors if nothing emitted yet; throw real auth/quota errors
+        if (streamResp.status === 400 || streamResp.status === 401 || streamResp.status === 403 || streamResp.status === 429) {
+          throw new Error(this.sanitizeHttpError(streamResp.status, errText));
+        }
+        fallbackToNonStream = true;
+      }
+    } catch (err) {
+      if (
+        opts.signal?.aborted ||
+        state.content.length > 0 ||
+        state.toolCalls.length > 0 ||
+        (err instanceof Error && /\((400|401|403|429)\)/.test(err.message))
+      ) {
+        throw err;
+      }
+      fallbackToNonStream = true;
     }
-    if (!resp.ok) throw new Error(`Gemini 请求失败 (${resp.status})`);
-    const data = (await resp.json()) as any;
-    const parts = (data.candidates?.[0]?.content?.parts || []) as Array<{ text?: string; thought?: boolean }>;
-    const reasoning = parts.filter((p) => p.thought).map((p) => p.text || '').join('');
-    const text = parts.filter((p) => !p.thought).map((p) => p.text || '').join('');
-    if (reasoning) opts.onReasoning?.(reasoning);
-    if (text) opts.onToken?.(text);
+
+    if (fallbackToNonStream) {
+      const resp = await doRequest(false);
+      if (!resp.ok) {
+        const errText = await resp.text().catch(() => '');
+        throw new Error(this.sanitizeHttpError(resp.status, errText));
+      }
+      const data = await resp.json();
+      parseGeminiPayload(data, state);
+    }
+
     return {
-      content: text,
-      reasoning,
-      toolCalls: [],
+      content: state.content,
+      reasoning: state.reasoning,
+      toolCalls: state.toolCalls,
       usage: {
-        promptTokens: data.usageMetadata?.promptTokenCount || 0,
-        completionTokens: data.usageMetadata?.candidatesTokenCount || 0,
-        cachedTokens: 0,
+        promptTokens: state.promptTokens,
+        completionTokens: state.completionTokens,
+        cachedTokens: state.cachedTokens,
       },
       model,
       providerId: provider.id,
     };
   }
 
+  /**
+   * P0-3: Local Ollama `/api/chat` with:
+   * - OpenAI-format `tools` + multi-turn `tool_calls` & `role: 'tool'`
+   * - Parses `message.tool_calls` into real `ToolCallRecord[]`
+   * - Reads `prompt_eval_count` & `eval_count` for accurate token usage
+   * - Composite AbortSignal timeout + reader.cancel() cleanup
+   */
   private async callOllamaStream(
     provider: ProviderConfig,
     model: string,
@@ -1219,67 +2237,174 @@ export class ConfigLlmService extends Service {
   ): Promise<ChatResponse> {
     const baseUrl = provider.baseUrl.replace(/\/+$/, '');
     const tLevel = opts.thinkingLevel ?? 'auto';
-    const body: Record<string, unknown> = {
-      model,
-      messages: opts.messages.map((m) => ({
-        role: m.role === 'tool' ? 'user' : m.role,
+
+    const formattedMessages = opts.messages.map((m) => {
+      if (m.role === 'assistant' && m.tool_calls && m.tool_calls.length > 0) {
+        return {
+          role: 'assistant',
+          content: m.content || '',
+          tool_calls: m.tool_calls.map((tc) => ({
+            function: {
+              name: tc.name,
+              arguments: safeParseToolArgs(tc.arguments),
+            },
+          })),
+        };
+      }
+      if (m.role === 'tool') {
+        return {
+          role: 'tool',
+          content: m.content || '',
+        };
+      }
+      return {
+        role: m.role,
         content: m.content || (m.images?.length ? '请查看我发送的图片。' : ''),
         ...(m.images && m.images.length > 0 ? { images: m.images.map((img) => img.base64) } : {}),
-      })),
+      };
+    });
+
+    const body: Record<string, unknown> = {
+      model,
+      messages: formattedMessages,
       stream: true,
+      options: {
+        ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
+        ...(opts.maxTokens !== undefined ? { num_predict: opts.maxTokens } : {}),
+      },
     };
+
+    const dedupedTools = dedupeTools(opts.tools);
+    if (dedupedTools.length > 0) {
+      body.tools = dedupedTools;
+    }
+
     if (tLevel === 'off') body.think = false;
     else if (tLevel === 'low' || tLevel === 'medium' || tLevel === 'high') body.think = true;
 
-    let resp = await fetch(`${baseUrl}/api/chat`, {
+    const endpoint = baseUrl.endsWith('/api/chat') ? baseUrl : `${baseUrl}/api/chat`;
+    let resp = await fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
-      signal: opts.signal ?? AbortSignal.timeout(120000),
+      signal: this.buildTimeoutSignal(120000, opts.signal),
     });
-    if (!resp.ok && resp.status === 400 && body.think !== undefined) {
-      delete body.think;
-      resp = await fetch(`${baseUrl}/api/chat`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-        signal: opts.signal ?? AbortSignal.timeout(120000),
-      });
+
+    if (!resp.ok && resp.status === 400) {
+      const errText = await resp.text().catch(() => '');
+      let retried = false;
+      if (body.think !== undefined && /think/i.test(errText)) {
+        delete body.think;
+        retried = true;
+      } else if (body.think !== undefined && !/tools/i.test(errText)) {
+        delete body.think;
+        retried = true;
+      }
+      if (body.tools !== undefined && /does not support tools/i.test(errText)) {
+        delete body.tools;
+        retried = true;
+      }
+      if (retried) {
+        resp = await fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+          signal: this.buildTimeoutSignal(120000, opts.signal),
+        });
+      } else {
+        throw new Error(this.sanitizeHttpError(resp.status, errText));
+      }
     }
-    if (!resp.ok || !resp.body) throw new Error(`Ollama 请求失败 (${resp.status})`);
+
+    if (!resp.ok || !resp.body) {
+      const errText = await resp.text().catch(() => '');
+      throw new Error(this.sanitizeHttpError(resp.status, errText));
+    }
+
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
     let buf = '';
     let content = '';
     let reasoning = '';
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      const lines = buf.split('\n');
-      buf = lines.pop() ?? '';
-      for (const l of lines) {
-        if (!l.trim()) continue;
-        try {
-          const j = JSON.parse(l);
-          if (j.message?.thinking) {
-            reasoning += j.message.thinking;
-            opts.onReasoning?.(j.message.thinking);
-          }
-          if (j.message?.content) {
-            content += j.message.content;
-            opts.onToken?.(j.message.content);
-          }
-        } catch {
-          // ignore
+    const toolCalls: ToolCallRecord[] = [];
+    let promptTokens = 0;
+    let completionTokens = 0;
+
+    const processLine = (l: string) => {
+      if (!l.trim()) return;
+      try {
+        const j = JSON.parse(l);
+        if (typeof j.prompt_eval_count === 'number') {
+          promptTokens = j.prompt_eval_count;
         }
+        if (typeof j.eval_count === 'number') {
+          completionTokens = j.eval_count;
+        }
+        if (j.message?.thinking) {
+          reasoning += j.message.thinking;
+          opts.onReasoning?.(j.message.thinking);
+        }
+        if (j.message?.content) {
+          content += j.message.content;
+          opts.onToken?.(j.message.content);
+        }
+        if (Array.isArray(j.message?.tool_calls)) {
+          for (const tc of j.message.tool_calls) {
+            const name = tc?.function?.name || '';
+            if (!name) continue;
+            const rawArgs = tc?.function?.arguments;
+            const argsStr =
+              typeof rawArgs === 'string' ? rawArgs : JSON.stringify(rawArgs ?? {});
+            toolCalls.push({
+              id: tc.id || `ollama_call_${toolCalls.length}_${Date.now()}`,
+              name,
+              arguments: argsStr,
+            });
+          }
+        }
+      } catch {
+        // ignore malformed NDJSON line
+      }
+    };
+
+    let streamCompleted = false;
+    try {
+      while (true) {
+        const { value, done } = await readChunkWithIdleTimeout(
+          reader,
+          60000,
+          'Ollama stream idle timeout (60s)'
+        );
+        if (done) {
+          streamCompleted = true;
+          break;
+        }
+        buf += decoder.decode(value, { stream: true });
+        const lines = buf.split('\n');
+        buf = lines.pop() ?? '';
+        for (const l of lines) processLine(l);
+      }
+    } finally {
+      if (!streamCompleted) {
+        reader.cancel().catch(() => {});
+      }
+      try {
+        reader.releaseLock();
+      } catch {
+        // ignore
       }
     }
+
+    if (buf.trim()) processLine(buf);
+
+    const { clean, thinking } = stripThinkTags(content);
+    const mergedReasoning = [reasoning.trim(), thinking].filter(Boolean).join('\n');
+
     return {
-      content,
-      reasoning,
-      toolCalls: [],
-      usage: { promptTokens: 0, completionTokens: 0, cachedTokens: 0 },
+      content: clean,
+      reasoning: mergedReasoning,
+      toolCalls,
+      usage: { promptTokens, completionTokens, cachedTokens: 0 },
       model,
       providerId: provider.id,
     };

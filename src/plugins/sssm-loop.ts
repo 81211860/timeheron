@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import { Context, Service } from '@deepseek-ai/cordis';
 import { Agent, type AgentMessage, type AgentTool, type StreamFn } from '@mariozechner/pi-agent-core';
 import {
@@ -41,6 +42,13 @@ export interface WorkerRunOutcome {
   handover?: HandoverBrief;
 }
 
+const TIER1_KEEP_RECENT_TOOL_ROUNDS = 3;
+const TIER1_FOLD_CHAR_THRESHOLD = 1500;
+const TIER1_STUB_MARKER = '[Tier-1 可逆折叠存根]';
+const TIER1_DUP_MARKER = '[Tier-1 重复读取已折叠]';
+const HARD_ARCHIVE_MARKER = '完整无损原文已存档至 file:';
+const FILE_READ_TOOL_NAMES = new Set(['read', 'fs_read', 'doc_inspect', 'doc_search_linked']);
+
 function buildWorkerSystemPrompt(sandboxDir: string): string {
   return `你是「TimeHeron（时间鹤）」私人助理团队的专职执行引擎（运行在独立隔离沙盒 \`${sandboxDir}\` 中）。
 今天是 ${todayDateStr()}（检索近期动态、新闻、论文时请以此真实日期为基准）。
@@ -68,6 +76,14 @@ function extractPiText(content: string | Array<{ type: string; text?: string }>)
     .filter((c) => c.type === 'text' && typeof c.text === 'string')
     .map((c) => c.text!)
     .join('\n');
+}
+
+function shortContentHash(content: string): string {
+  return createHash('sha1').update(content).digest('hex').slice(0, 12);
+}
+
+function isFoldedObservation(text: string): boolean {
+  return text.includes(TIER1_DUP_MARKER) || text.includes(TIER1_STUB_MARKER) || text.includes(HARD_ARCHIVE_MARKER);
 }
 
 function piMessagesToChatMessages(systemPrompt: string, messages: PiMessage[]): ChatMessage[] {
@@ -135,8 +151,16 @@ function emptyUsage() {
   };
 }
 
+function hasActionablePitfalls(failedApproaches?: string): boolean {
+  if (!failedApproaches) return false;
+  const clean = failedApproaches.replace(/[\s\-•*·：:（）()]/g, '').toLowerCase();
+  if (clean.length < 12) return false;
+  if (/^(无|暂无|没有|none|n\/a|nil|无失败路线|无明显踩坑)$/.test(clean)) return false;
+  return true;
+}
+
 export class SssmLoopService extends Service {
-  static inject = ['llm', 'memory', 'sessions', 'tools'];
+  static inject = ['llm', 'memory', 'sessions', 'tools', 'sentinel'];
 
   constructor(ctx: Context) {
     super(ctx, 'sssm');
@@ -147,20 +171,23 @@ export class SssmLoopService extends Service {
    * 1. Living user sketch + compact entity directory (<= 700 tokens)
    * 2. Ephemeral per-turn associative auto-recall (zero LLM latency, never bloats history!)
    * 3. Persistent SQLite EoCC compaction checkpoint (never advances cursor on failure!)
+   * Supports multi-session via optional `sessionId` (defaults to `'boss'`).
    */
   async buildBossContext(
     employeeStatusBoardMarkdown: string,
     bossSystemPrompt: string,
-    currentUserMessage?: string
+    currentUserMessage?: string,
+    sessionId = 'boss'
   ): Promise<BossContextBuildResult> {
     const cfg = this.ctx.llm.getConfig();
-    const cp = this.ctx.memory.getCheckpoint('boss');
+    const isDefaultBoss = sessionId === 'boss';
+    const cp = this.ctx.memory.getCheckpoint(sessionId);
     let compactedSeq = cp.compactedSeq;
     const living = this.ctx.memory.getLivingUserContext();
-    const recap = this.ctx.memory.readRecap();
-    const allBossTurns = this.ctx.sessions.readAll('boss');
+    const recap = isDefaultBoss ? this.ctx.memory.readRecap() : cp.recapText || '';
+    const allSessionTurns = this.ctx.sessions.readAll(sessionId);
 
-    const uncompacted = allBossTurns.filter((t) => t.seq > compactedSeq);
+    const uncompacted = allSessionTurns.filter((t) => t.seq > compactedSeq);
     const recentTailForRecall = uncompacted
       .slice(-4)
       .filter((t) => t.role === 'user')
@@ -260,11 +287,11 @@ ${living.entityDirectory ? `\n### 你平时记在心里的线索轮廓\n${living
       const lastArchived = toArchive[toArchive.length - 1];
 
       const snippetText = toArchive
-        .map((t) => `[boss#${t.turnId}] ${t.role}: ${t.content.slice(0, 600)}`)
+        .map((t) => `[${sessionId}#${t.turnId}] ${t.role}: ${t.content.slice(0, 600)}`)
         .join('\n');
 
       const recapPrompt = `你是大总管的记忆归档助手（EoCC 压缩器）。请将下面这段较早的对话压缩成一段保留情绪、决策背景和门牌号的「情节回忆录」，并与现有回忆录合并（总长度控制在 900 字以内）。
-规则：每条重要决定或经历末尾必须保留 \`[ref: boss#turn_XXXX]\` 坐标，以便未来需要时一秒调回原话。
+规则：每条重要决定或经历末尾必须保留 \`[ref: ${sessionId}#turn_XXXX]\` 坐标，以便未来需要时一秒调回原话。
 
 ## 现有回忆录
 ${recap.slice(0, 1200)}
@@ -272,6 +299,7 @@ ${recap.slice(0, 1200)}
 ## 待归档对话
 ${snippetText.slice(-9000)}`;
 
+      let nextRecapText = recap;
       try {
         const res = await this.ctx.llm.streamChat({
           role: 'librarian',
@@ -280,8 +308,10 @@ ${snippetText.slice(-9000)}`;
           maxTokens: 1800,
         });
         if (res.content.trim().length >= 40) {
-          const nextRecap = `# 近期情节回忆录 (Boss EoCC Recap)\n\n${res.content.trim()}\n`;
-          this.ctx.memory.saveBossCompactionCheckpoint(lastArchived.seq, nextRecap);
+          nextRecapText = `# 近期情节回忆录 (EoCC Recap · ${sessionId})\n\n${res.content.trim()}\n`;
+          if (isDefaultBoss) {
+            this.ctx.memory.saveBossCompactionCheckpoint(lastArchived.seq, nextRecapText);
+          }
           compactedSeq = lastArchived.seq;
           const saved = Math.max(0, estimateTokens(snippetText) - estimateTokens(res.content));
           this.ctx.llm.recordCompactionSavings(saved);
@@ -293,11 +323,13 @@ ${snippetText.slice(-9000)}`;
       }
 
       if (compacted) {
-        await this.ctx.memory.flushLibrarian();
-        const keptTurns = allBossTurns.filter((t) => t.seq > compactedSeq);
+        if (isDefaultBoss) {
+          await this.ctx.memory.flushLibrarian();
+        }
+        const keptTurns = allSessionTurns.filter((t) => t.seq > compactedSeq);
         assembled = [
           { role: 'system', content: stableSystem },
-          { role: 'system', content: buildDynamicMsg(this.ctx.memory.readRecap()) },
+          { role: 'system', content: buildDynamicMsg(isDefaultBoss ? this.ctx.memory.readRecap() : nextRecapText) },
           ...toChatMsgs(keptTurns),
         ];
         activeTokens = estimateMessagesTokens(assembled);
@@ -313,11 +345,16 @@ ${snippetText.slice(-9000)}`;
 
   /**
    * Bridge Pi's StreamFn directly to our ctx.llm streaming provider router.
+   * Supports early max-step termination (zero wasted LLM call) and TECH-6 strong-model cascading on repairPass.
    */
   private createPiStreamFn(
     task: TaskRecord,
     onUpdate: (patch: Partial<TaskRecord>) => void,
-    externalAbort: AbortSignal
+    externalAbort: AbortSignal,
+    runtimeOpts: {
+      shouldStopImmediately: () => boolean;
+      useStrongFallback: () => boolean;
+    }
   ): StreamFn {
     return (model, context: PiContext, options) => {
       const stream = createAssistantMessageEventStream();
@@ -334,6 +371,16 @@ ${snippetText.slice(-9000)}`;
           stopReason: 'stop',
           timestamp: now,
         };
+
+        // P1-10: Stop immediately without issuing another LLM request if aborted or maxSteps exhausted
+        if (runtimeOpts.shouldStopImmediately() || externalAbort.aborted || Boolean(options?.signal?.aborted)) {
+          partial.stopReason = 'aborted';
+          partial.errorMessage = externalAbort.aborted ? '任务已被取消' : '已达到最大执行步数上限';
+          stream.push({ type: 'start', partial });
+          stream.push({ type: 'error', reason: 'aborted', error: partial });
+          stream.end();
+          return;
+        }
 
         stream.push({ type: 'start', partial });
 
@@ -355,11 +402,12 @@ ${snippetText.slice(-9000)}`;
           let textIndex = -1;
           let thinkingIndex = -1;
 
-          const res = await this.ctx.llm.streamChat({
+          const chatReq: Parameters<Context['llm']['streamChat']>[0] & { useStrongFallback?: boolean } = {
             role: 'worker',
             messages,
             tools,
             signal: combinedSignal,
+            ...(runtimeOpts.useStrongFallback() ? { useStrongFallback: true } : {}),
             onReasoning: (delta) => {
               if (thinkingIndex === -1) {
                 thinkingIndex = partial.content.length;
@@ -380,7 +428,9 @@ ${snippetText.slice(-9000)}`;
               blk.text += delta;
               stream.push({ type: 'text_delta', contentIndex: textIndex, delta, partial });
             },
-          });
+          };
+
+          const res = await this.ctx.llm.streamChat(chatReq);
 
           if (thinkingIndex !== -1) {
             const blk = partial.content[thinkingIndex] as ThinkingContent;
@@ -399,7 +449,14 @@ ${snippetText.slice(-9000)}`;
           for (const tc of res.toolCalls) {
             let parsedArgs: Record<string, any> = {};
             try {
-              parsedArgs = JSON.parse(tc.arguments || '{}') as Record<string, any>;
+              const rawParsed = JSON.parse(tc.arguments || '{}');
+              if (rawParsed && typeof rawParsed === 'object' && !Array.isArray(rawParsed)) {
+                parsedArgs = rawParsed as Record<string, any>;
+              } else {
+                parsedArgs = {
+                  __parseError: `工具 ${tc.name} 的参数必须为合法 JSON 对象，请修正参数格式后重试。`,
+                };
+              }
             } catch {
               parsedArgs = {
                 __parseError: `工具 ${tc.name} 的参数 JSON 因输出过长被截断或格式不合法，请缩短单次传入内容；若是保存报告，请先用 bash 将报告写入沙盒文件，再调用 artifact_create({ title, kind, filename, sourceFile }) 提交。`,
@@ -438,7 +495,7 @@ ${snippetText.slice(-9000)}`;
             message: partial,
           });
         } catch (err) {
-          const aborted = externalAbort.aborted || Boolean(options?.signal?.aborted);
+          const aborted = externalAbort.aborted || Boolean(options?.signal?.aborted) || runtimeOpts.shouldStopImmediately();
           partial.stopReason = aborted ? 'aborted' : 'error';
           partial.errorMessage = err instanceof Error ? err.message : String(err);
           stream.push({
@@ -457,8 +514,11 @@ ${snippetText.slice(-9000)}`;
 
   /**
    * Worker Execution Engine powered by real @mariozechner/pi-agent-core `Agent`
-   * + Elastic Soft Compaction (allow burst up to hardCeilingTokens to read & understand full functions/docs,
-   *   then soft-compact AFTER digestion) + Goal Delivery Verification Gate.
+   * + Tier-1 Zero-LLM Reversible Observation Folding (TECH-1)
+   * + Elastic Soft Compaction (7-section LLM Handover only when still > softThreshold)
+   * + CaMeL Taint Isolation (TECH-3) + File Snapshot Tracking (FEAT-7)
+   * + Goal Delivery Verification Gate + Strong-Model Repair Cascade (TECH-6)
+   * + Async AWM/EvoSkill Draft Distillation (TECH-5).
    */
   async runWorkerTask(task: TaskRecord, hooks: WorkerLoopHooks): Promise<WorkerRunOutcome> {
     const cfg = this.ctx.llm.getConfig();
@@ -471,14 +531,38 @@ ${snippetText.slice(-9000)}`;
     const prefsSnippet = this.ctx.memory.readVolume('preferences').slice(0, 1500);
     const systemPrompt = `${buildWorkerSystemPrompt(sandboxDir)}\n\n## 个人背景与偏好参考\n${rootSnippet}\n${prefsSnippet}`;
 
-    const piTools: AgentTool<any>[] = this.ctx.tools.buildPiWorkerTools(
+    // TECH-3: Start each task with clean CaMeL taint state
+    this.ctx.sentinel.clearContextTaint(task.id);
+
+    const rawPiTools: AgentTool<any>[] = this.ctx.tools.buildPiWorkerTools(
       task.id,
       task.title,
       (req) => {
         hooks.onUpdate({ status: 'waiting_approval', currentAction: `等待确认：${req.actionSummary}` });
         hooks.onApprovalRequested(req);
+      },
+      (snapshotCount) => {
+        hooks.onUpdate({ snapshotCount });
       }
     );
+
+    // P1-10: Ensure EVERY tool intercepts `__parseError` in `prepareArguments` BEFORE Pi Ajv schema validation!
+    const piTools: AgentTool<any>[] = rawPiTools.map((tool) => {
+      const existingPrepare = tool.prepareArguments;
+      return {
+        ...tool,
+        prepareArguments: (rawArgs: unknown) => {
+          if (
+            rawArgs &&
+            typeof rawArgs === 'object' &&
+            typeof (rawArgs as Record<string, unknown>).__parseError === 'string'
+          ) {
+            throw new Error(`参数解析失败：${(rawArgs as Record<string, unknown>).__parseError}`);
+          }
+          return existingPrepare ? existingPrepare(rawArgs) : (rawArgs as any);
+        },
+      };
+    });
 
     const piModel: Model<any> = {
       id: route.model,
@@ -501,6 +585,15 @@ ${snippetText.slice(-9000)}`;
     let currentHandover = task.latestHandover;
     let awaitingDigestion = false;
     let lastBurstToolId = '';
+    let hitMaxStepsStop = false;
+    let useStrongFallbackForTurn = false;
+    let blockedInTurn = 0;
+    let totalBlockedCalls = 0;
+
+    // Map toolCallId -> execution step number for deterministic Tier-1 obs_<taskId>_<step>.txt naming
+    const toolCallStepMap = new Map<string, number>();
+    const obsStepCounters = new Map<number, number>();
+    const safeTaskId = task.id.replace(/[^a-zA-Z0-9_-]/g, '_');
 
     // Scale wall-clock budget with maxSteps so normal research stays snappy (3m) while multi-file coding runs have room (7m)
     const taskStartedAt = Date.now();
@@ -512,38 +605,183 @@ ${snippetText.slice(-9000)}`;
     const seenSearchKeys = new Set<string>();
     const seenFetchUrls = new Set<string>();
 
+    const nextObsFilename = (stepNum: number): string => {
+      const count = (obsStepCounters.get(stepNum) || 0) + 1;
+      obsStepCounters.set(stepNum, count);
+      return count === 1 ? `obs_${safeTaskId}_${stepNum}.txt` : `obs_${safeTaskId}_${stepNum}_${count}.txt`;
+    };
+
+    /**
+     * TECH-1: Tier-1 Zero-LLM Observation Masking & Reversible Context Folding.
+     * Mutates `msgs` IN-PLACE before LLM Handover is ever considered:
+     * 1. Folds duplicate reads of the same file/range after comparing short content hashes;
+     *    changed historical reads are archived before replacement (keeping the most recent read intact).
+     * 2. Keeps the latest 3 tool rounds completely intact; persists older large toolResult (> 1500 chars)
+     *    losslessly to `memory/details/obs_<taskId>_<step>.txt` and replaces with a reversible stub.
+     */
+    const applyTier1ObservationFolding = (msgs: AgentMessage[]): { foldedCount: number; savedTokens: number } => {
+      const piMsgs = msgs as PiMessage[];
+      const beforeTokens = estimatePiMessagesTokens(msgs);
+      let foldedCount = 0;
+
+      // Map toolCallId -> normalized read key for duplicate file read folding
+      const callIdToReadKey = new Map<string, { toolName: string; label: string; key: string }>();
+      for (const m of piMsgs) {
+        if (m.role !== 'assistant') continue;
+        for (const blk of m.content) {
+          if (blk.type !== 'toolCall' || !FILE_READ_TOOL_NAMES.has(blk.name)) continue;
+          const a = (blk.arguments || {}) as Record<string, unknown>;
+          const p = String(a.path || a.filePath || '').trim();
+          if (!p) continue;
+          const rangeTag =
+            a.startLine !== undefined || a.endLine !== undefined
+              ? `:${a.startLine ?? 1}-${a.endLine ?? ''}`
+              : a.offset !== undefined || a.limit !== undefined
+                ? `:${a.offset ?? 0}+${a.limit ?? ''}`
+                : a.query
+                  ? `:q=${String(a.query).trim().toLowerCase()}`
+                  : '';
+          callIdToReadKey.set(blk.id, {
+            toolName: blk.name,
+            label: `${p}${rangeTag}`,
+            key: `${blk.name}::${p}${rangeTag}`,
+          });
+        }
+      }
+
+      // Pass 1: Fold earlier duplicate file reads (keeping latest occurrence intact)
+      const readIndicesByKey = new Map<string, number[]>();
+      for (let i = 0; i < piMsgs.length; i++) {
+        const m = piMsgs[i];
+        if (m.role !== 'toolResult') continue;
+        const info = callIdToReadKey.get(m.toolCallId);
+        if (!info) continue;
+        const list = readIndicesByKey.get(info.key) || [];
+        list.push(i);
+        readIndicesByKey.set(info.key, list);
+      }
+      for (const indices of readIndicesByKey.values()) {
+        if (indices.length < 2) continue;
+        const latestMsg = piMsgs[indices[indices.length - 1]];
+        if (latestMsg.role !== 'toolResult') continue;
+        const latestRaw = extractPiText(latestMsg.content);
+        if (isFoldedObservation(latestRaw)) continue;
+        const latestHash = shortContentHash(latestRaw);
+        for (let k = 0; k < indices.length - 1; k++) {
+          const idx = indices[k];
+          const msg = piMsgs[idx];
+          if (msg.role !== 'toolResult') continue;
+          const raw = extractPiText(msg.content);
+          if (raw.length <= 400 || isFoldedObservation(raw)) continue;
+          const info = callIdToReadKey.get(msg.toolCallId);
+          const oldHash = shortContentHash(raw);
+          const label = `${msg.toolName}「${info?.label || '同一文件'}」（${raw.length} 字符，sha1:${oldHash}）`;
+          let stub: string;
+          // Confirm equality even on a short-hash match. Only identical text can skip archival.
+          if (oldHash === latestHash && raw === latestRaw) {
+            stub = `${TIER1_DUP_MARKER} ${label} 与后续读取 ${latestMsg.toolCallId} 内容相同。`;
+          } else {
+            const stepNum = toolCallStepMap.get(msg.toolCallId) ?? Math.max(1, currentStep);
+            const detailPath = this.ctx.memory.writeDetail(nextObsFilename(stepNum), raw);
+            stub = `${TIER1_STUB_MARKER} ${label} 内容已变化，旧版原文存档：\`file:${detailPath}\`。`;
+          }
+          msgs[idx] = { ...msg, content: [{ type: 'text', text: stub }] };
+          foldedCount += 1;
+        }
+      }
+
+      // Pass 2: Group toolResult messages into tool rounds; keep the latest 3 rounds completely intact
+      const toolRounds: number[][] = [];
+      let currentRound: number[] = [];
+      for (let i = 0; i < piMsgs.length; i++) {
+        const m = piMsgs[i];
+        if (m.role === 'toolResult') {
+          currentRound.push(i);
+        } else if (currentRound.length > 0) {
+          toolRounds.push(currentRound);
+          currentRound = [];
+        }
+      }
+      if (currentRound.length > 0) {
+        toolRounds.push(currentRound);
+      }
+
+      if (toolRounds.length > TIER1_KEEP_RECENT_TOOL_ROUNDS) {
+        const olderRounds = toolRounds.slice(0, toolRounds.length - TIER1_KEEP_RECENT_TOOL_ROUNDS);
+        for (const roundIndices of olderRounds) {
+          for (const idx of roundIndices) {
+            const msg = piMsgs[idx];
+            if (msg.role !== 'toolResult') continue;
+            const raw = extractPiText(msg.content as any);
+            if (raw.length <= TIER1_FOLD_CHAR_THRESHOLD || isFoldedObservation(raw)) continue;
+            const stepNum = toolCallStepMap.get(msg.toolCallId) ?? Math.max(1, currentStep);
+            const detailFile = this.ctx.memory.writeDetail(nextObsFilename(stepNum), raw);
+            const lineCount = raw.split('\n').length;
+            const head = raw.slice(0, 320).trimEnd();
+            const tail = raw.slice(-220).trimStart();
+            const stub = `${TIER1_STUB_MARKER} 工具 \`${msg.toolName}\` 第 ${stepNum} 步输出（共 ${raw.length} 字符 / ${lineCount} 行）已无损落盘至 \`file:${detailFile}\`。如需精读原文，可用 \`read\` / \`fs_read\` 或 \`memory_lookup_ref\` 随时取回。\n--- 开头摘要 ---\n${head}\n...\n--- 结尾摘要 ---\n${tail}`;
+            msgs[idx] = {
+              ...msg,
+              content: [{ type: 'text', text: stub }],
+            };
+            foldedCount += 1;
+          }
+        }
+      }
+
+      const afterTokens = estimatePiMessagesTokens(msgs);
+      const savedTokens = Math.max(0, beforeTokens - afterTokens);
+      return { foldedCount, savedTokens };
+    };
+
+    /**
+     * P1-10 Fix 4b: Mutate `msgs` IN-PLACE (and sync `agent.state.messages`) when near hardCeiling,
+     * skipping already-archived toolResults so we NEVER rewrite L2 detail files / Git commits every turn!
+     */
     const hardTrimIfNearCeiling = (msgs: AgentMessage[]): AgentMessage[] => {
       const est = estimatePiMessagesTokens(msgs);
       if (est <= Math.floor(hardCeiling * 0.85)) return msgs;
-      const trimmed = [...msgs];
+      let mutated = false;
       // Trim oldest toolResults first, then even latest oversized toolResult if it physically exceeds hardCeiling!
-      for (let pass = 0; pass < 2 && estimatePiMessagesTokens(trimmed) > Math.floor(hardCeiling * 0.82); pass++) {
-        const limit = pass === 0 ? trimmed.length - 1 : trimmed.length;
+      for (let pass = 0; pass < 2 && estimatePiMessagesTokens(msgs) > Math.floor(hardCeiling * 0.82); pass++) {
+        const limit = pass === 0 ? msgs.length - 1 : msgs.length;
         for (let i = 0; i < limit; i++) {
-          const msg = trimmed[i] as PiMessage;
+          const msg = msgs[i] as PiMessage;
           if (msg.role === 'toolResult') {
             const raw = extractPiText(msg.content as any);
             if (raw.length > 4000) {
-              const detailFile = this.ctx.memory.writeDetail(
-                `${task.id}_step${currentStep}_${shortId('hard')}.txt`,
-                raw
-              );
               const keep = pass === 0 ? 1800 : Math.max(3000, Math.floor(raw.length * 0.45));
-              trimmed[i] = {
-                ...msg,
-                content: [
-                  {
-                    type: 'text',
-                    text: `${raw.slice(0, keep)}\n...[内容触及模型硬窗口上限，完整无损原文已存档至 file:${detailFile}，可用 fs_read 分段查阅]`,
-                  },
-                ],
-              };
+              if (raw.includes(HARD_ARCHIVE_MARKER) || raw.includes(TIER1_STUB_MARKER)) {
+                // Already archived on disk — shrink excerpt in place without creating duplicate L2 file/commit
+                msgs[i] = {
+                  ...msg,
+                  content: [{ type: 'text', text: `${raw.slice(0, keep)}\n...[已截断，完整原文见上方存档路径]` }],
+                };
+              } else {
+                const detailFile = this.ctx.memory.writeDetail(
+                  `${safeTaskId}_step${currentStep}_${shortId('hard')}.txt`,
+                  raw
+                );
+                msgs[i] = {
+                  ...msg,
+                  content: [
+                    {
+                      type: 'text',
+                      text: `${raw.slice(0, keep)}\n...[内容触及模型硬窗口上限，${HARD_ARCHIVE_MARKER}${detailFile}，可用 fs_read 分段查阅]`,
+                    },
+                  ],
+                };
+              }
+              mutated = true;
             }
           }
-          if (estimatePiMessagesTokens(trimmed) <= Math.floor(hardCeiling * 0.8)) break;
+          if (estimatePiMessagesTokens(msgs) <= Math.floor(hardCeiling * 0.8)) break;
         }
       }
-      return trimmed;
+      if (mutated) {
+        agent.state.messages = [...msgs];
+      }
+      return msgs;
     };
 
     const agent = new Agent({
@@ -554,15 +792,20 @@ ${snippetText.slice(-9000)}`;
         tools: piTools,
         messages: [],
       },
-      streamFn: this.createPiStreamFn(task, hooks.onUpdate, hooks.signal),
+      streamFn: this.createPiStreamFn(task, hooks.onUpdate, hooks.signal, {
+        shouldStopImmediately: () => hitMaxStepsStop,
+        useStrongFallback: () => useStrongFallbackForTurn,
+      }),
       /**
-       * True In-Place Elastic Soft Compaction inside Pi's pre-LLM hook (`transformContext`):
-       * - Pi awaits `transformContext(currentContext.messages)` before EVERY LLM turn.
-       * - Mutating `messages` in-place via `.splice(...)` genuinely compacts the live loop transcript.
-       * - Step A (Elastic Burst): when a fresh oversized toolResult just arrived and hasn't been read by LLM yet,
-       *   allow it through untouched up to hardCeiling so the model understands full functions/docs without truncation.
-       * - Step B (Post-Digestion Unload): on the NEXT turn after the model has digested it (or when history > softThreshold),
-       *   compact earlier turns into a Handover Brief, archive L2 details, and keep only the latest assistant+tool pair intact.
+       * True In-Place Context Pipeline inside Pi's pre-LLM hook (`transformContext`):
+       * 1. Inject live user steering messages if queued.
+       * 2. Run Tier-1 Zero-LLM Reversible Observation Folding (TECH-1: dedup reads + mask toolResults older than 3 rounds).
+       * 3. Elastic Burst + Consecutive-Large-Output-Safe Soft Compaction (P1-10 Fix 4a):
+       *    - If a fresh oversized toolResult arrives AND prior history is still light, let LLM digest it full-context.
+       *    - If prior history is ALREADY heavy (e.g. consecutive large tool outputs!), compact the earlier digested history
+       *      while keeping the fresh trailing `[lastAssistant, ...trailingTools]` intact!
+       *    - Only run 7-section LLM Handover if post-Tier-1 tokens still exceed `softThreshold` (24K).
+       * 4. In-place `hardTrimIfNearCeiling` guard (P1-10 Fix 4b).
        */
       transformContext: async (messages) => {
         // Live Steering: inject any mid-flight user corrections before the next LLM step!
@@ -581,9 +824,27 @@ ${snippetText.slice(-9000)}`;
           hooks.onUpdate({ currentAction: `已收到中途纠偏：${steers[steers.length - 1].slice(0, 40)}` });
         }
 
+        // Track raw pre-fold peak telemetry
+        const rawEst = estimatePiMessagesTokens(messages);
+        peakTokens = Math.max(peakTokens, rawEst);
+
+        // TECH-1: Tier-1 zero-LLM deterministic observation folding BEFORE any LLM handover!
+        const tier1 = applyTier1ObservationFolding(messages);
+        if (tier1.foldedCount > 0) {
+          agent.state.messages = [...messages];
+          if (tier1.savedTokens > 0) {
+            tokensSaved += tier1.savedTokens;
+            this.ctx.llm.recordCompactionSavings(tier1.savedTokens);
+          }
+        }
+
         const est = estimatePiMessagesTokens(messages);
         peakTokens = Math.max(peakTokens, est);
-        hooks.onUpdate({ activeContextTokens: est, peakContextTokens: peakTokens });
+        hooks.onUpdate({
+          activeContextTokens: est,
+          peakContextTokens: peakTokens,
+          tokensSavedEstimate: tokensSaved,
+        });
 
         // Inspect trailing unread toolResults after the last assistant message
         const piMsgs = messages as PiMessage[];
@@ -601,13 +862,20 @@ ${snippetText.slice(-9000)}`;
         const latestToolId =
           trailingTools.length > 0 ? String((trailingTools[trailingTools.length - 1] as any).toolCallId || '') : '';
         const freshToolTokens = estimatePiMessagesTokens(trailingTools);
+        const priorHistoryTokens = Math.max(0, est - freshToolTokens);
 
-        // Step A: Fresh oversized payload just arrived -> DO NOT compact yet; let LLM digest it full-context!
-        if (
+        // Step A (Elastic Burst): Fresh oversized payload just arrived -> let LLM digest full-context ONLY if
+        // prior history isn't already bloated (fixes consecutive large tool outputs skipping soft compaction!).
+        const isFreshLargeBurst =
           trailingTools.length > 0 &&
           freshToolTokens > Math.floor(softThreshold * 0.5) &&
-          latestToolId !== lastBurstToolId
-        ) {
+          latestToolId !== lastBurstToolId;
+
+        const priorAlreadyHeavy =
+          priorHistoryTokens > Math.floor(softThreshold * 0.6) ||
+          (awaitingDigestion && est > softThreshold && priorHistoryTokens > Math.floor(softThreshold * 0.4));
+
+        if (isFreshLargeBurst && !priorAlreadyHeavy) {
           lastBurstToolId = latestToolId;
           awaitingDigestion = true;
           hooks.onUpdate({
@@ -617,17 +885,24 @@ ${snippetText.slice(-9000)}`;
           return hardTrimIfNearCeiling(messages);
         }
 
-        // Step B: Compact earlier history once oversized payload was digested OR accumulated turns exceed softThreshold
+        // Step B: Trigger 7-section LLM Handover ONLY when post-Tier-1 context STILL exceeds softThreshold
         const hasHistoryToCompact = piMsgs.length >= 3;
-        if (est > softThreshold && hasHistoryToCompact && (awaitingDigestion || est > softThreshold)) {
-          awaitingDigestion = false;
+        if (est > softThreshold && hasHistoryToCompact) {
+          if (isFreshLargeBurst) {
+            // Keep tracking the fresh burst for next turn while unloading earlier digested history now!
+            lastBurstToolId = latestToolId;
+            awaitingDigestion = true;
+          } else {
+            awaitingDigestion = false;
+          }
+
           hooks.onUpdate({
             currentAction: `已消化大块内容（峰值 ${(peakTokens / 1000).toFixed(1)}K > 软水位 ${(softThreshold / 1000).toFixed(0)}K），正在软压缩卸货…`,
           });
 
           // Preserve trailing protocol-valid block: either [lastAssistant, ...trailingTools] or trailing [user]
           let keepTailCount = 0;
-          if (lastAssistantIdx >= 0 && trailingTools.length > 0 && est - freshToolTokens > 1200) {
+          if (lastAssistantIdx >= 0 && trailingTools.length > 0 && (priorHistoryTokens > 1200 || isFreshLargeBurst)) {
             keepTailCount = piMsgs.length - lastAssistantIdx;
           } else if (piMsgs[piMsgs.length - 1]?.role === 'user') {
             keepTailCount = 1;
@@ -641,7 +916,9 @@ ${snippetText.slice(-9000)}`;
               currentStep,
               compactionCount + 1,
               compactPart,
-              currentHandover
+              currentHandover,
+              undefined,
+              hooks.signal
             );
             if (brief) {
               currentHandover = brief;
@@ -700,6 +977,29 @@ ${snippetText.slice(-9000)}`;
         if (hooks.signal.aborted) {
           return { block: true, reason: '任务已取消' };
         }
+
+        const recordBlocked = () => {
+          blockedInTurn += 1;
+          totalBlockedCalls += 1;
+          // P1-10 Fix 1: Repeated blocked calls must still consume step budget & never bypass maxSteps!
+          if (blockedInTurn >= 2 || totalBlockedCalls >= 5) {
+            currentStep = Math.min(effectiveMaxSteps, currentStep + 1);
+            hooks.onUpdate({ currentStep });
+          }
+          if (currentStep >= effectiveMaxSteps) {
+            hitMaxStepsStop = true;
+          }
+        };
+
+        if (currentStep >= effectiveMaxSteps || hitMaxStepsStop) {
+          hitMaxStepsStop = true;
+          recordBlocked();
+          return {
+            block: true,
+            reason: '已达到最大执行步数上限，请立即停止工具调用并基于已有结果直接输出最终中文汇报！',
+          };
+        }
+
         const tName = toolCall.name;
         const isSearch = tName === 'web_search' || tName === 'arxiv_search';
         const isFetch = tName === 'web_fetch' || tName === 'browser_browse';
@@ -707,6 +1007,7 @@ ${snippetText.slice(-9000)}`;
         const inClosingPhase = currentStep >= effectiveMaxSteps - 1 || elapsed > MAX_WALL_MS * 0.65;
 
         if ((isSearch || isFetch) && inClosingPhase) {
+          recordBlocked();
           return {
             block: true,
             reason: '已进入收尾交付阶段，禁止继续发起新的网络检索/抓取。请立刻基于当前已核验材料调用 artifact_create（如任务需要）并直接输出最终中文汇报！',
@@ -716,12 +1017,14 @@ ${snippetText.slice(-9000)}`;
         if (isSearch) {
           const qKey = `${tName}:${String((args as any)?.query || '').trim().toLowerCase()}`;
           if (seenSearchKeys.has(qKey)) {
+            recordBlocked();
             return {
               block: true,
               reason: `已执行过相同检索「${String((args as any)?.query || '')}」，请直接利用已有结果或收尾交付，不要重复搜索。`,
             };
           }
           if (searchCallsUsed >= MAX_SEARCH_CALLS) {
+            recordBlocked();
             return {
               block: true,
               reason: `本任务检索配额（${MAX_SEARCH_CALLS} 次）已用满，请立即整理已有材料并调用 artifact_create 交付成品。`,
@@ -734,12 +1037,14 @@ ${snippetText.slice(-9000)}`;
         if (isFetch) {
           const urlKey = String((args as any)?.url || '').trim().replace(/\/+$/, '').toLowerCase();
           if (urlKey && seenFetchUrls.has(urlKey)) {
+            recordBlocked();
             return {
               block: true,
               reason: `已抓取过该页面 ${urlKey}，请直接复用已有信息并收尾交付。`,
             };
           }
           if (fetchCallsUsed >= MAX_FETCH_CALLS) {
+            recordBlocked();
             return {
               block: true,
               reason: `本任务网页抓取配额（${MAX_FETCH_CALLS} 次）已用满，请立即整理已有材料并调用 artifact_create 交付成品。`,
@@ -752,7 +1057,8 @@ ${snippetText.slice(-9000)}`;
         return undefined;
       },
       afterToolCall: async () => {
-        if (hooks.signal.aborted || currentStep >= effectiveMaxSteps) {
+        if (hooks.signal.aborted || currentStep >= effectiveMaxSteps || hitMaxStepsStop) {
+          hitMaxStepsStop = true;
           return { terminate: true };
         }
         return undefined;
@@ -764,6 +1070,8 @@ ${snippetText.slice(-9000)}`;
 
     const unsub = agent.subscribe(async (ev) => {
       if (ev.type === 'turn_start') {
+        if (hitMaxStepsStop) return;
+        blockedInTurn = 0;
         currentStep += 1;
         const activeEst = estimatePiMessagesTokens(agent.state.messages);
         peakTokens = Math.max(peakTokens, activeEst);
@@ -776,9 +1084,14 @@ ${snippetText.slice(-9000)}`;
             : `第 ${currentStep} 步分析执行中…`,
         });
       } else if (ev.type === 'tool_execution_start') {
+        toolCallStepMap.set(ev.toolCallId, Math.max(1, currentStep));
         hooks.onUpdate({ currentAction: `正在调用 ${ev.toolName}…` });
       } else if (ev.type === 'tool_execution_end') {
-        hooks.onUpdate({ status: 'running' });
+        const snapCount = this.ctx.sentinel.listTaskSnapshots(task.id).length;
+        hooks.onUpdate({
+          status: 'running',
+          ...(snapCount > 0 ? { snapshotCount: snapCount } : {}),
+        });
         const resultText = extractPiText((ev.result?.content || []) as any);
         await this.ctx.sessions.appendTurn(task.id, {
           role: 'tool',
@@ -805,6 +1118,13 @@ ${snippetText.slice(-9000)}`;
 
         const hasToolFollowup = Boolean(ev.toolResults && ev.toolResults.length > 0);
 
+        // P1-10 Fix 1: Enforce hard maxSteps termination even when beforeToolCall/schema validation skipped afterToolCall!
+        if (hasToolFollowup && (currentStep >= effectiveMaxSteps || hitMaxStepsStop)) {
+          hitMaxStepsStop = true;
+          agent.abort();
+          return;
+        }
+
         // Step-budget convergence steering: when only 2 steps remain in budget, steer the Worker to wrap up cleanly!
         if (hasToolFollowup && currentStep === Math.max(2, effectiveMaxSteps - 2)) {
           agent.steer({
@@ -825,25 +1145,32 @@ ${snippetText.slice(-9000)}`;
       await agent.waitForIdle();
 
       if (hooks.signal.aborted) {
+        hooks.onUpdate({ status: 'cancelled', currentAction: '已取消' });
         throw new Error('任务已被取消');
       }
 
       // Extract last assistant text from Pi state
       let candidateAnswer = this.extractLastAssistantText(agent.state.messages as PiMessage[]);
-      const hitMaxStepsWithoutStop =
-        currentStep >= effectiveMaxSteps && !candidateAnswer;
+      const hitMaxStepsWithoutStop = currentStep >= effectiveMaxSteps && !candidateAnswer;
 
       // Refresh artifact list from disk
       task.artifacts = this.ctx.tools.listArtifacts(task.id);
 
       // Delivery Verification Gate
       hooks.onUpdate({ currentAction: '正在对照目标验收交付质量…' });
-      let verdict = await this.verifyTaskDelivery(task, candidateAnswer, hitMaxStepsWithoutStop);
+      let verdict = await this.verifyTaskDelivery(task, candidateAnswer, hitMaxStepsWithoutStop, hooks.signal);
+
+      if (hooks.signal.aborted) {
+        hooks.onUpdate({ status: 'cancelled', currentAction: '已取消' });
+        throw new Error('任务已被取消');
+      }
 
       // Automatic repair (up to 2 passes if stopped on short transition text, transient stream error, or missing artifact)
       for (let repairPass = 0; repairPass < 2 && !verdict.verified && !hooks.signal.aborted; repairPass++) {
+        hitMaxStepsStop = false;
+        useStrongFallbackForTurn = true; // TECH-6: Cascade to strong model on verification rejection!
         effectiveMaxSteps = currentStep + 3;
-        hooks.onUpdate({ currentAction: `验收未通过（${verdict.reason}），正在自动补齐…` });
+        hooks.onUpdate({ currentAction: `验收未通过（${verdict.reason}），正在升级模型自动补齐…` });
         const lastMsg = agent.state.messages[agent.state.messages.length - 1] as AssistantMessage | undefined;
         const hitStreamError = lastMsg?.role === 'assistant' && lastMsg.stopReason === 'error';
         const onlyMissingArtifact =
@@ -855,9 +1182,27 @@ ${snippetText.slice(-9000)}`;
             : `[总管验收打回] 当前产出尚未达到用户的原始要求。\n未达标原因：${verdict.reason}\n\n请基于已有线索立刻针对性补齐缺口（切勿只回复“准备成稿/立即交付”而不调用工具！如需保存报告请直接调用 \`artifact_create\` 或先写当前目录 \`report.md\` 再传 \`sourceFile\`），完成后输出干净的最终中文汇报（不要输出交接单，也不要提及内部打回/上一轮错误）。`;
         await agent.prompt(repairMsg);
         await agent.waitForIdle();
+
+        // P1-10 Fix 3: If user aborted during repairPass, mark cancelled & throw instead of falling through to failed!
+        if (hooks.signal.aborted) {
+          hooks.onUpdate({ status: 'cancelled', currentAction: '已取消' });
+          throw new Error('任务已被取消');
+        }
+
         candidateAnswer = this.extractLastAssistantText(agent.state.messages as PiMessage[]);
         task.artifacts = this.ctx.tools.listArtifacts(task.id);
-        verdict = await this.verifyTaskDelivery(task, candidateAnswer, false);
+        verdict = await this.verifyTaskDelivery(task, candidateAnswer, false, hooks.signal);
+
+        if (hooks.signal.aborted) {
+          hooks.onUpdate({ status: 'cancelled', currentAction: '已取消' });
+          throw new Error('任务已被取消');
+        }
+      }
+
+      // Sync final snapshot count to TaskRecord
+      const finalSnapshotCount = this.ctx.sentinel.listTaskSnapshots(task.id).length;
+      if (finalSnapshotCount > 0) {
+        hooks.onUpdate({ snapshotCount: finalSnapshotCount });
       }
 
       // Archive final handover silently into L2 for future Selective Reading (NOT shown to user)
@@ -867,11 +1212,20 @@ ${snippetText.slice(-9000)}`;
         compactionCount + 1,
         agent.state.messages as PiMessage[],
         currentHandover,
-        `最终验收状态: ${verdict.verified ? '通过' : '未达标 (' + verdict.reason + ')'}`
+        `最终验收状态: ${verdict.verified ? '通过' : '未达标 (' + verdict.reason + ')'}`,
+        hooks.signal
       );
 
       if (finalBrief) {
         hooks.onUpdate({ latestHandover: finalBrief });
+      }
+
+      // TECH-5: AWM + EvoSkill async skill draft distillation (strictly non-blocking!)
+      const effectiveBrief = finalBrief || currentHandover;
+      if (verdict.verified && (currentStep >= 5 || hasActionablePitfalls(effectiveBrief?.failedApproaches))) {
+        void this.distillSkillDraftAsync(task, effectiveBrief, currentStep).catch((err) => {
+          console.warn('[TECH-5 SkillDistill] async distillation skipped:', err instanceof Error ? err.message : err);
+        });
       }
 
       const rawSummary = verdict.userFacingSummary || candidateAnswer || '';
@@ -884,11 +1238,86 @@ ${snippetText.slice(-9000)}`;
         verified: verdict.verified,
         reason: verdict.reason,
         summary: helpfulSummary,
-        handover: finalBrief || currentHandover,
+        handover: effectiveBrief,
       };
     } finally {
       unsub();
       hooks.signal.removeEventListener('abort', onAbort);
+      this.ctx.sentinel.clearContextTaint(task.id);
+    }
+  }
+
+  /**
+   * TECH-5: AWM + EvoSkill background distillation of parameterized reusable `SKILL.md` drafts
+   * after complex verified tasks (>= 5 steps or containing real pitfalls). Never blocks task return.
+   */
+  private async distillSkillDraftAsync(
+    task: TaskRecord,
+    brief: HandoverBrief | undefined,
+    stepsUsed: number
+  ): Promise<void> {
+    const prompt = `你是 TimeHeron 的 AWM + EvoSkill 技能沉淀器。
+一个复杂任务刚刚高质量验收通过（执行了 ${stepsUsed} 步）。请判断该任务是否具备**可参数化复用**的工作流价值（例如：固定调研流程、数据处理/生成模板、特定工具链避坑经验）。
+如果值得沉淀，请提炼为一份参数化、去硬编码、简洁可复用的 \`SKILL.md\` 技能草稿；如果只是一次性琐碎问答，则 \`worthSaving: false\`。
+
+## 任务标题
+${task.title}
+
+## 任务目标
+${task.goal.slice(0, 1200)}
+
+## 最终交接与避坑记录
+${(brief?.rawMarkdown || task.summary || '').slice(0, 3200)}
+
+只输出严格 JSON：
+{
+  "worthSaving": true/false,
+  "name": "kebab-case-skill-name（仅小写字母、数字和短横线，3-32字符）",
+  "description": "一句话说明何时触发此技能",
+  "bodyMarkdown": "# 技能标题\\n\\n## 适用场景与输入参数\\n...\\n\\n## 标准执行步骤\\n1. ...\\n\\n## 避坑与校验清单\\n- ..."
+}`;
+
+    const res = await this.ctx.llm.streamChat({
+      role: 'librarian',
+      messages: [{ role: 'user', content: prompt }],
+      temperature: 0.2,
+      maxTokens: 1600,
+    });
+
+    const parsed = extractJson<{
+      worthSaving?: boolean;
+      name?: string;
+      description?: string;
+      bodyMarkdown?: string;
+    }>(res.content);
+
+    if (!parsed?.worthSaving || !parsed.name || !parsed.bodyMarkdown) return;
+    const safeName = parsed.name
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 40);
+    const body = parsed.bodyMarkdown.trim();
+    const desc = (parsed.description || `${task.title} 可复用技能草稿`).trim();
+    if (!safeName || body.length < 80) return;
+
+    const ideasSvc = (this.ctx as any).ideas;
+    if (ideasSvc && typeof ideasSvc.proposeSkillDraft === 'function') {
+      await Promise.resolve(
+        ideasSvc.proposeSkillDraft({
+          name: safeName,
+          description: desc,
+          bodyMarkdown: body,
+          sourceTaskTitle: task.title,
+        })
+      );
+      return;
+    }
+
+    const mcpSkillsSvc = (this.ctx as any).mcpSkills;
+    if (mcpSkillsSvc && typeof mcpSkillsSvc.saveSkillDraft === 'function') {
+      await Promise.resolve(mcpSkillsSvc.saveSkillDraft(safeName, desc, body));
     }
   }
 
@@ -910,8 +1339,17 @@ ${snippetText.slice(-9000)}`;
   private async verifyTaskDelivery(
     task: TaskRecord,
     candidateAnswer: string,
-    hitMaxStepsWithoutStop: boolean
+    hitMaxStepsWithoutStop: boolean,
+    signal?: AbortSignal
   ): Promise<{ verified: boolean; reason: string; userFacingSummary: string }> {
+    if (signal?.aborted) {
+      return {
+        verified: false,
+        reason: '任务已被取消',
+        userFacingSummary: candidateAnswer,
+      };
+    }
+
     if (hitMaxStepsWithoutStop) {
       return {
         verified: false,
@@ -994,6 +1432,7 @@ ${trimmed.slice(0, 3500)}
         messages: [{ role: 'user', content: prompt }],
         temperature: 0.1,
         maxTokens: 1024,
+        signal,
       });
       const parsed = extractJson<{ verified?: boolean; reason?: string }>(res.content);
       if (parsed && typeof parsed.verified === 'boolean') {
@@ -1004,6 +1443,9 @@ ${trimmed.slice(0, 3500)}
         };
       }
     } catch {
+      if (signal?.aborted) {
+        return { verified: false, reason: '任务已被取消', userFacingSummary: trimmed };
+      }
       // Never fail-open blindly when verifier LLM errors: require strict structural quality!
     }
 
@@ -1028,21 +1470,24 @@ ${trimmed.slice(0, 3500)}
     version: number,
     messages: PiMessage[],
     previousHandover?: HandoverBrief,
-    extraNote?: string
+    extraNote?: string,
+    signal?: AbortSignal
   ): Promise<HandoverBrief | null> {
+    if (signal?.aborted) return previousHandover || null;
+
     const trace = messages
       .map((m) => {
         if (m.role === 'user') return `[USER]: ${extractPiText(m.content as any).slice(0, 1500)}`;
         if (m.role === 'toolResult') {
           const raw = extractPiText(m.content as any);
-          if (raw.length > 6000) {
+          if (raw.length > 6000 && !raw.includes(HARD_ARCHIVE_MARKER) && !raw.includes(TIER1_STUB_MARKER)) {
             const detailPath = this.ctx.memory.writeDetail(
               `${task.id}_step${step}_${m.toolName}_${shortId('tr')}.txt`,
               raw
             );
             return `[TOOL ${m.toolName}]: ${raw.slice(0, 2200)}\n...(超长原文已无损保存至 file:${detailPath})`;
           }
-          return `[TOOL ${m.toolName}]: ${raw}`;
+          return `[TOOL ${m.toolName}]: ${raw.slice(0, 2600)}`;
         }
         if (m.role === 'assistant') {
           const txt = m.content
@@ -1093,6 +1538,7 @@ ${trace.slice(-16000)}`;
         messages: [{ role: 'user', content: prompt }],
         temperature: 0.1,
         maxTokens: 4096,
+        signal,
       });
       rawMarkdown = res.content.trim();
     } catch {

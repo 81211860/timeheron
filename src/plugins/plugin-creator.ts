@@ -2,7 +2,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Context, Service } from '@deepseek-ai/cordis';
-import type { LocalPluginInfo, ToolDefinition } from '../types.js';
+import type { ApprovalRequest, LocalPluginInfo, ToolDefinition } from '../types.js';
+
+export interface PluginGuardMeta {
+  taskId?: string;
+  taskTitle?: string;
+  scopeId?: string;
+  signal?: AbortSignal;
+  onApprovalRequested?: (req: ApprovalRequest) => void;
+}
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -32,7 +40,10 @@ export interface LocalPluginModule {
 
 interface MountedPlugin {
   info: LocalPluginInfo;
-  fork: { dispose: () => void };
+  fork: { dispose: () => unknown };
+  mtimeMs: number;
+  size: number;
+  filePath: string;
 }
 
 interface RegisteredDynamicTool {
@@ -61,10 +72,10 @@ function sanitizeId(raw: string): string {
 /**
  * DSH-inspired Cordis Hot-Plug Plugin Manager + Lightweight Creator Mode.
  * - Mounts local ES module plugins from `<dataDir>/plugins/*.mjs` into isolated Cordis child fibers.
+ * - Tracks each plugin file's `mtimeMs` (and size/path) so external or Agent edits automatically
+ *   unload the stale instance and hot-reload on `syncAllPlugins()` or file-system change with zero restart.
  * - Disabling, hot-reloading, or uninstalling calls `fork.dispose()`, reversibly tearing down all
  *   `ctx.effect()` timers, event listeners, and dynamic tools with zero residue.
- * - Creator Mode enables the assistant to author new `SKILL.md` skills and hot-plug `.mjs` tools
- *   directly from natural conversation.
  */
 export class PluginCreatorService extends Service {
   static inject = ['llm', 'mcpSkills', 'sentinel'];
@@ -74,9 +85,14 @@ export class PluginCreatorService extends Service {
   private stateFile: string;
   private disabledIds = new Set<string>();
   private mounted = new Map<string, MountedPlugin>();
+  private fileVersions = new Map<string, { mtimeMs: number; size: number; filePath: string }>();
   private metaCache = new Map<string, LocalPluginInfo>();
   private dynamicTools = new Map<string, RegisteredDynamicTool>();
   private listeners = new Set<(plugins: LocalPluginInfo[]) => void>();
+  private syncQueue: Promise<LocalPluginInfo[]> = Promise.resolve([]);
+  private dirWatcher: fs.FSWatcher | null = null;
+  private watchDebounce: ReturnType<typeof setTimeout> | null = null;
+  private disposed = false;
 
   constructor(ctx: Context, public pluginConfig: PluginCreatorConfig) {
     super(ctx, 'creator');
@@ -86,10 +102,51 @@ export class PluginCreatorService extends Service {
     fs.mkdirSync(this.pluginsDir, { recursive: true });
     fs.mkdirSync(this.skillsDir, { recursive: true });
     this.loadState();
+    this.startDirWatcher();
 
     ctx.effect(() => () => {
+      this.disposed = true;
+      this.stopDirWatcher();
       this.unloadAll();
     });
+  }
+
+  private startDirWatcher(): void {
+    try {
+      this.dirWatcher = fs.watch(this.pluginsDir, (_eventType, filename) => {
+        if (this.disposed) return;
+        if (filename && !/\.(mjs|js)$/.test(String(filename))) return;
+        if (this.watchDebounce) clearTimeout(this.watchDebounce);
+        this.watchDebounce = setTimeout(() => {
+          this.watchDebounce = null;
+          if (!this.disposed) {
+            void this.syncAllPlugins().catch(() => undefined);
+          }
+        }, 250);
+        this.watchDebounce.unref?.();
+      });
+      this.dirWatcher.on('error', () => {
+        // Ignore OS watch errors gracefully; manual syncAllPlugins() remains deterministic
+      });
+      this.dirWatcher.unref?.();
+    } catch {
+      this.dirWatcher = null;
+    }
+  }
+
+  private stopDirWatcher(): void {
+    if (this.watchDebounce) {
+      clearTimeout(this.watchDebounce);
+      this.watchDebounce = null;
+    }
+    if (this.dirWatcher) {
+      try {
+        this.dirWatcher.close();
+      } catch {
+        // ignore
+      }
+      this.dirWatcher = null;
+    }
   }
 
   subscribe(fn: (plugins: LocalPluginInfo[]) => void): () => void {
@@ -132,7 +189,14 @@ export class PluginCreatorService extends Service {
     return this.pluginsDir;
   }
 
-  async syncAllPlugins(): Promise<LocalPluginInfo[]> {
+  syncAllPlugins(): Promise<LocalPluginInfo[]> {
+    const next = this.syncQueue.then(() => this.performSyncAllPlugins(), () => this.performSyncAllPlugins());
+    this.syncQueue = next;
+    return next;
+  }
+
+  private async performSyncAllPlugins(): Promise<LocalPluginInfo[]> {
+    if (this.disposed) return [];
     fs.mkdirSync(this.pluginsDir, { recursive: true });
     const files = fs
       .readdirSync(this.pluginsDir, { withFileTypes: true })
@@ -147,12 +211,33 @@ export class PluginCreatorService extends Service {
       presentIds.add(id);
       const filePath = path.join(this.pluginsDir, fileName);
       const enabled = !this.disabledIds.has(id);
+
+      let stat: fs.Stats;
+      try {
+        stat = fs.statSync(filePath);
+      } catch {
+        continue;
+      }
+
       if (enabled) {
-        if (!this.mounted.has(id)) {
-          await this.mountPluginFile(id, filePath);
+        const existing = this.mounted.get(id);
+        const prevVer = this.fileVersions.get(id);
+        const changed =
+          !existing ||
+          existing.mtimeMs !== stat.mtimeMs ||
+          existing.size !== stat.size ||
+          existing.filePath !== filePath ||
+          !prevVer ||
+          prevVer.mtimeMs !== stat.mtimeMs ||
+          prevVer.size !== stat.size ||
+          prevVer.filePath !== filePath;
+
+        if (changed) {
+          await this.mountPluginFile(id, filePath, stat);
         }
       } else {
         this.unmountPlugin(id);
+        this.fileVersions.delete(id);
         this.ensureInactiveMeta(id, filePath, false);
       }
     }
@@ -161,11 +246,13 @@ export class PluginCreatorService extends Service {
     for (const id of Array.from(this.mounted.keys())) {
       if (!presentIds.has(id)) {
         this.unmountPlugin(id);
+        this.fileVersions.delete(id);
         this.metaCache.delete(id);
       }
     }
     for (const id of Array.from(this.metaCache.keys())) {
       if (!presentIds.has(id)) {
+        this.fileVersions.delete(id);
         this.metaCache.delete(id);
       }
     }
@@ -195,7 +282,7 @@ export class PluginCreatorService extends Service {
     const existing = this.mounted.get(id);
     if (existing) {
       try {
-        existing.fork.dispose();
+        void Promise.resolve(existing.fork.dispose()).catch(() => undefined);
       } catch {
         // ignore dispose errors
       }
@@ -212,13 +299,15 @@ export class PluginCreatorService extends Service {
     for (const id of Array.from(this.mounted.keys())) {
       this.unmountPlugin(id);
     }
+    this.fileVersions.clear();
   }
 
-  private async mountPluginFile(id: string, filePath: string): Promise<LocalPluginInfo> {
+  private async mountPluginFile(id: string, filePath: string, preStat?: fs.Stats): Promise<LocalPluginInfo> {
     this.unmountPlugin(id);
-    const stat = fs.statSync(filePath);
+    const stat = preStat || fs.statSync(filePath);
+    this.fileVersions.set(id, { mtimeMs: stat.mtimeMs, size: stat.size, filePath });
     try {
-      const importUrl = `${pathToFileURL(filePath).href}?v=${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const importUrl = `${pathToFileURL(filePath).href}?v=${Math.floor(stat.mtimeMs)}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
       const mod = (await import(importUrl)) as { default?: LocalPluginModule } & LocalPluginModule;
       const def: LocalPluginModule = (mod.default && typeof mod.default === 'object' ? mod.default : mod) as LocalPluginModule;
 
@@ -271,7 +360,13 @@ export class PluginCreatorService extends Service {
         toolNames: registeredNames,
         updatedAt: stat.mtime.toISOString(),
       };
-      this.mounted.set(id, { info, fork });
+      this.mounted.set(id, {
+        info,
+        fork,
+        mtimeMs: stat.mtimeMs,
+        size: stat.size,
+        filePath,
+      });
       this.metaCache.set(id, info);
       return info;
     } catch (err) {
@@ -310,6 +405,7 @@ export class PluginCreatorService extends Service {
       this.disabledIds.add(safeId);
       this.saveState();
       this.unmountPlugin(safeId);
+      this.fileVersions.delete(safeId);
       this.ensureInactiveMeta(safeId, info.filePath, false);
       this.emitUpdate();
       return { ok: true, plugin: this.metaCache.get(safeId) };
@@ -335,6 +431,7 @@ export class PluginCreatorService extends Service {
     const info = this.metaCache.get(safeId);
     const targetPath = info?.filePath || path.join(this.pluginsDir, `${safeId}.mjs`);
     this.unmountPlugin(safeId);
+    this.fileVersions.delete(safeId);
     this.disabledIds.delete(safeId);
     this.saveState();
     this.metaCache.delete(safeId);
@@ -363,12 +460,11 @@ export class PluginCreatorService extends Service {
     if (!body) {
       return { ok: false, error: '技能说明正文不能为空' };
     }
-    const dir = path.join(this.skillsDir, safeName);
-    fs.mkdirSync(dir, { recursive: true });
-    const filePath = path.join(dir, 'SKILL.md');
-    const content = `---\nname: ${safeName}\ndescription: ${desc.replace(/\r?\n/g, ' ')}\n---\n\n${body}\n`;
-    fs.writeFileSync(filePath, content, 'utf8');
-    return { ok: true, name: safeName, filePath };
+    const res = this.ctx.mcpSkills.saveSkillDraft(safeName, desc, body);
+    if (!res.ok) {
+      return { ok: false, error: res.error };
+    }
+    return { ok: true, name: safeName, filePath: res.filePath };
   }
 
   async createOrUpdatePlugin(
@@ -377,7 +473,7 @@ export class PluginCreatorService extends Service {
       code: string;
       enableNow?: boolean;
     },
-    meta?: { taskId?: string; taskTitle?: string; skipGuard?: boolean }
+    meta?: PluginGuardMeta & { skipGuard?: boolean }
   ): Promise<{ ok: boolean; plugin?: LocalPluginInfo; error?: string }> {
     const safeId = sanitizeId(opts.id);
     if (!safeId) {
@@ -406,6 +502,8 @@ export class PluginCreatorService extends Service {
     if (opts.enableNow === false) {
       this.disabledIds.add(safeId);
       this.saveState();
+      this.unmountPlugin(safeId);
+      this.fileVersions.delete(safeId);
       this.ensureInactiveMeta(safeId, filePath, false);
       this.emitUpdate();
       return { ok: true, plugin: this.metaCache.get(safeId) };
@@ -476,8 +574,11 @@ export class PluginCreatorService extends Service {
   async executeDynamicTool(
     fullName: string,
     args: Record<string, unknown>,
-    meta?: { taskId?: string; taskTitle?: string }
+    meta?: PluginGuardMeta
   ): Promise<string> {
+    if (meta?.signal?.aborted) {
+      return '操作已取消。';
+    }
     const tool = this.dynamicTools.get(fullName);
     if (!tool) {
       return `未找到已启用的本地插件工具：${fullName}`;
@@ -487,12 +588,18 @@ export class PluginCreatorService extends Service {
       return gate.reason || `插件工具 ${fullName} 未获授权`;
     }
     try {
+      let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
       const execPromise = Promise.resolve(tool.execute(args, this.ctx));
-      const timeoutPromise = new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error('插件工具执行超时 (30s)')), 30_000)
-      );
-      const res = await Promise.race([execPromise, timeoutPromise]);
-      return typeof res === 'string' ? res : JSON.stringify(res, null, 2);
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timeoutTimer = setTimeout(() => reject(new Error('插件工具执行超时 (30s)')), 30_000);
+        timeoutTimer.unref?.();
+      });
+      try {
+        const res = await Promise.race([execPromise, timeoutPromise]);
+        return typeof res === 'string' ? res : JSON.stringify(res, null, 2);
+      } finally {
+        if (timeoutTimer) clearTimeout(timeoutTimer);
+      }
     } catch (err) {
       return `插件工具 ${tool.rawName} 执行失败：${err instanceof Error ? err.message : String(err)}`;
     }

@@ -2,11 +2,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
-import cors from 'cors';
 import multer from 'multer';
 import { bootMuseKernel } from './kernel.js';
 import type { ThinkingLevel, VolumeName } from './types.js';
 import { VOLUME_NAMES } from './plugins/aoci-memory.js';
+import { validateCronExpr } from './plugins/scheduler.js';
 import {
   computeWeComSignature,
   decryptFeishuEvent,
@@ -22,6 +22,60 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
+
+const PUBLIC_WEBHOOK_API_PATHS = new Set([
+  '/remote/inbound',
+  '/remote/qq/webhook',
+  '/remote/wechat/webhook',
+  '/remote/feishu/events',
+  '/remote/telegram/webhook',
+]);
+
+function extractHostname(rawHost?: string): string {
+  if (!rawHost) return '';
+  const trimmed = rawHost.trim().toLowerCase();
+  if (trimmed.startsWith('[')) {
+    const end = trimmed.indexOf(']');
+    return end > 0 ? trimmed.slice(1, end) : trimmed.slice(1);
+  }
+  return trimmed.split(':')[0];
+}
+
+function isLoopbackIp(addr?: string): boolean {
+  if (!addr) return false;
+  const clean = addr.trim().toLowerCase();
+  return clean === '127.0.0.1' || clean === '::1' || clean === '::ffff:127.0.0.1';
+}
+
+/**
+ * P0-1: Real loopback remote verification.
+ * Requires actual TCP socket remoteAddress to be loopback AND zero proxy forwarding headers.
+ * Never trusts a spoofable Host header to grant loopback privilege; additionally rejects
+ * non-loopback Host headers to defend against DNS rebinding and raw TCP reverse tunnels.
+ */
+export function isRealLoopbackRemote(req: Pick<express.Request, 'headers' | 'socket'>): boolean {
+  if (
+    req.headers['x-forwarded-for'] ||
+    req.headers['cf-connecting-ip'] ||
+    req.headers['x-real-ip'] ||
+    req.headers['x-forwarded-host'] ||
+    req.headers['forwarded']
+  ) {
+    return false;
+  }
+  const remoteAddr = req.socket?.remoteAddress;
+  if (!isLoopbackIp(remoteAddr)) {
+    return false;
+  }
+  const hostHeader = typeof req.headers.host === 'string' ? req.headers.host : '';
+  if (hostHeader) {
+    const hostname = extractHostname(hostHeader);
+    if (hostname !== '127.0.0.1' && hostname !== 'localhost' && hostname !== '::1') {
+      return false;
+    }
+  }
+  return true;
+}
 
 export interface StartServerOptions {
   port?: number;
@@ -51,7 +105,64 @@ export async function startTimeHeronServer(opts?: StartServerOptions): Promise<R
   let PORT = requestedPort;
 
   const app = express();
-  app.use(cors());
+
+  // P0-1: Strict CORS allowlist (localhost / 127.0.0.1 / same-origin / configured publicBaseUrl only)
+  const isAllowedCorsOrigin = (origin: string, req: express.Request): boolean => {
+    let parsed: URL;
+    try {
+      parsed = new URL(origin);
+    } catch {
+      return false;
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return false;
+    }
+    const hostLower = parsed.hostname.toLowerCase();
+    if (hostLower === 'localhost' || hostLower === '127.0.0.1' || hostLower === '[::1]' || hostLower === '::1') {
+      return true;
+    }
+    const reqHost = typeof req.headers.host === 'string' ? req.headers.host.trim().toLowerCase() : '';
+    if (reqHost && parsed.host.toLowerCase() === reqHost) {
+      return true;
+    }
+    const publicBase = (ctx.llm.getConfig().remote.publicBaseUrl || '').trim();
+    if (publicBase) {
+      try {
+        const pubUrl = new URL(publicBase);
+        if (parsed.origin.toLowerCase() === pubUrl.origin.toLowerCase()) {
+          return true;
+        }
+      } catch {
+        // ignore invalid publicBaseUrl
+      }
+    }
+    return false;
+  };
+
+  app.use((req, res, next) => {
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    if (!origin) {
+      return next();
+    }
+    if (!isAllowedCorsOrigin(origin, req)) {
+      res.status(403).json({ error: '跨域来源未授权 (CORS Forbidden)' });
+      return;
+    }
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type, Authorization, X-TimeHeron-Pin, X-TimeHeron-Token, X-Muse-Token, Mcp-Session-Id'
+    );
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
   app.use(
     express.json({
       limit: '5mb',
@@ -63,41 +174,65 @@ export async function startTimeHeronServer(opts?: StartServerOptions): Promise<R
   // Support WeCom official XML callbacks (text/xml & application/xml)
   app.use(express.text({ type: ['text/xml', 'application/xml'], limit: '2mb' }));
 
-  // Remote Web Access PIN Guard (protects public tunnel / frp / Tailscale access while keeping localhost frictionless)
+  // P2-19: Safe Cookie parser (never throws 500 on malformed % escape sequences)
   const parseCookies = (cookieHeader?: string): Record<string, string> => {
     const out: Record<string, string> = {};
     if (!cookieHeader) return out;
     for (const part of cookieHeader.split(';')) {
       const idx = part.indexOf('=');
       if (idx > 0) {
-        out[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim());
+        const key = part.slice(0, idx).trim();
+        const rawVal = part.slice(idx + 1).trim();
+        if (!key) continue;
+        try {
+          out[key] = decodeURIComponent(rawVal);
+        } catch {
+          out[key] = rawVal;
+        }
       }
     }
     return out;
   };
 
-  const isLocalDirectRequest = (req: express.Request): boolean => {
-    if (req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'] || req.headers['x-forwarded-host']) {
-      return false;
-    }
-    const host = (req.headers.host || '').split(':')[0].toLowerCase();
-    return host === '127.0.0.1' || host === 'localhost' || host === '::1';
-  };
-
   const isPinAuthorized = (req: express.Request): boolean => {
     const pin = (ctx.llm.getConfig().remote.webAccessPin || '').trim();
     if (!pin) return true;
-    if (isLocalDirectRequest(req)) return true;
+    if (isRealLoopbackRemote(req)) return true;
     const cookies = parseCookies(req.headers.cookie);
     const headerPin = String(req.headers['x-timeheron-pin'] || '');
     const queryPin = typeof req.query.pin === 'string' ? req.query.pin : '';
     return cookies.th_pin === pin || headerPin === pin || queryPin === pin;
   };
 
+  // FEAT-2: Local Personal Memory & Phone Notification MCP Server (`POST /mcp`)
+  // Strictly restricted to real loopback requests (403 on public/proxied requests) and exempt from PIN
+  // (authenticates via high-entropy Bearer Token inside McpServerHostService).
+  app.all('/mcp', async (req, res) => {
+    if (!isRealLoopbackRemote(req)) {
+      res.status(403).json({
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32001, message: 'Forbidden: TimeHeron local MCP server accepts loopback requests only' },
+      });
+      return;
+    }
+    const contentType = String(req.headers['content-type'] || '').toLowerCase();
+    const hasParsedBody =
+      req.body !== undefined &&
+      !(
+        typeof req.body === 'object' &&
+        req.body !== null &&
+        !Array.isArray(req.body) &&
+        Object.keys(req.body).length === 0 &&
+        !contentType.includes('json')
+      );
+    await ctx.mcpServerHost.handleHttpRequest(req, res, hasParsedBody ? req.body : undefined);
+  });
+
   app.get('/api/auth/status', (req, res) => {
     const pin = (ctx.llm.getConfig().remote.webAccessPin || '').trim();
     const locked = Boolean(pin) && !isPinAuthorized(req);
-    res.json({ locked, remoteProtected: Boolean(pin), isLocal: isLocalDirectRequest(req) });
+    res.json({ locked, remoteProtected: Boolean(pin), isLocal: isRealLoopbackRemote(req) });
   });
 
   app.post('/api/auth/unlock', (req, res) => {
@@ -111,11 +246,15 @@ export async function startTimeHeronServer(opts?: StartServerOptions): Promise<R
     res.status(401).json({ ok: false, error: '访问口令不正确' });
   });
 
+  // P0-1: Narrow PIN exemption strictly to /health, /auth/*, and external third-party webhook callbacks.
+  // Management endpoints (/api/remote/bridges/status, /api/remote/test-push, /api/remote/wechat/clawbot/*)
+  // are ALWAYS protected by PIN!
   app.use('/api', (req, res, next) => {
+    const cleanPath = req.path.length > 1 ? req.path.replace(/\/+$/, '') : req.path;
     if (
-      req.path === '/health' ||
-      req.path.startsWith('/auth/') ||
-      req.path.startsWith('/remote/')
+      cleanPath === '/health' ||
+      cleanPath.startsWith('/auth/') ||
+      PUBLIC_WEBHOOK_API_PATHS.has(cleanPath)
     ) {
       return next();
     }
@@ -129,22 +268,87 @@ export async function startTimeHeronServer(opts?: StartServerOptions): Promise<R
   const uploadsDir = path.join(dataDir, 'uploads');
   fs.mkdirSync(uploadsDir, { recursive: true });
   const upload = multer({ dest: uploadsDir, limits: { fileSize: 20 * 1024 * 1024 } });
+  const voiceUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 25 * 1024 * 1024 } });
 
-  // SSE Event Stream
-  const sseClients = new Set<express.Response>();
+  // P0-6 & P2-19: Track all active SSE responses + keepAlive timers, guard per-client writes
+  interface SseClientEntry {
+    res: express.Response;
+    keepAlive: ReturnType<typeof setInterval>;
+  }
+  const sseClients = new Map<express.Response, SseClientEntry>();
+  const removeSseClient = (res: express.Response) => {
+    const entry = sseClients.get(res);
+    if (!entry) return;
+    clearInterval(entry.keepAlive);
+    sseClients.delete(res);
+  };
+
   const broadcast = (event: { type: string; data: unknown }) => {
     const payload = `event: ${event.type}\ndata: ${JSON.stringify(event.data)}\n\n`;
-    for (const res of sseClients) {
-      res.write(payload);
+    for (const [res] of [...sseClients.entries()]) {
+      if (res.writableEnded || res.destroyed) {
+        removeSseClient(res);
+        continue;
+      }
+      try {
+        res.write(payload);
+      } catch {
+        removeSseClient(res);
+        try {
+          res.end();
+        } catch {
+          // ignore
+        }
+      }
     }
   };
 
-  ctx.orchestrator.subscribe(broadcast);
+  // Track Boss generation state across web, remote, scheduler, and watcher triggers -> emit `boss:state`
+  const generatingSessions = new Set<string>();
+  const setSessionGenerating = (sessionId: string, generating: boolean, runId?: string) => {
+    const sid = (sessionId || 'boss').trim() || 'boss';
+    const had = generatingSessions.has(sid);
+    if (generating) {
+      generatingSessions.add(sid);
+    } else {
+      generatingSessions.delete(sid);
+    }
+    if (had !== generating) {
+      broadcast({
+        type: 'boss:state',
+        data: {
+          sessionId: sid,
+          isGenerating: generating,
+          generating,
+          ...(runId ? { runId } : {}),
+        },
+      });
+    }
+  };
+
+  ctx.orchestrator.subscribe((ev) => {
+    const data = (ev.data || {}) as Record<string, unknown>;
+    const sid = typeof data.sessionId === 'string' && data.sessionId ? data.sessionId : 'boss';
+    const runId = typeof data.runId === 'string' ? data.runId : undefined;
+    if (
+      (ev.type === 'boss:turn' && data.role === 'user' && Boolean(runId)) ||
+      ev.type === 'boss:token' ||
+      ev.type === 'boss:reasoning' ||
+      ev.type === 'boss:pill' ||
+      ev.type === 'boss:regenerated'
+    ) {
+      setSessionGenerating(sid, true, runId);
+    } else if (ev.type === 'boss:done') {
+      setSessionGenerating(sid, false, runId);
+    }
+    broadcast(ev);
+  });
   ctx.sentinel.subscribe(broadcast);
   ctx.memory.subscribe(broadcast);
   ctx.tools.subscribe(broadcast);
   ctx.ideas.subscribe(broadcast);
   ctx.scheduler.subscribe(broadcast);
+  ctx.watchers.subscribe(broadcast);
   ctx.creator.subscribe((plugins) => broadcast({ type: 'plugins:updated', data: plugins }));
 
   app.get('/api/events', (req, res) => {
@@ -152,12 +356,36 @@ export async function startTimeHeronServer(opts?: StartServerOptions): Promise<R
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders();
-    res.write(`event: ready\ndata: ${JSON.stringify({ ok: true })}\n\n`);
-    sseClients.add(res);
-    const keepAlive = setInterval(() => res.write(': ping\n\n'), 20000);
+    try {
+      res.write(`event: ready\ndata: ${JSON.stringify({ ok: true })}\n\n`);
+    } catch {
+      try {
+        res.end();
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    const keepAlive = setInterval(() => {
+      if (res.writableEnded || res.destroyed) {
+        removeSseClient(res);
+        return;
+      }
+      try {
+        res.write(': ping\n\n');
+      } catch {
+        removeSseClient(res);
+        try {
+          res.end();
+        } catch {
+          // ignore
+        }
+      }
+    }, 20000);
+    keepAlive.unref?.();
+    sseClients.set(res, { res, keepAlive });
     req.on('close', () => {
-      clearInterval(keepAlive);
-      sseClients.delete(res);
+      removeSseClient(res);
     });
   });
 
@@ -165,14 +393,98 @@ export async function startTimeHeronServer(opts?: StartServerOptions): Promise<R
     res.json({ ok: true, time: new Date().toISOString(), port: PORT });
   });
 
-  // Boss Chat & History
-  app.get('/api/chat/history', (_req, res) => {
-    const turns = ctx.sessions.getRecentTurns('boss', 100);
-    res.json({ turns });
+  // UX-3: System data directories
+  app.get('/api/system/paths', (_req, res) => {
+    res.json({
+      ok: true,
+      dataDir,
+      skillsDir: path.join(dataDir, 'skills'),
+      pluginsDir: ctx.creator.getPluginsDir(),
+      memoryDir: path.join(dataDir, 'memory'),
+    });
+  });
+
+  // UX-1: Multi-Session Management
+  app.get('/api/sessions', (_req, res) => {
+    res.json({ ok: true, sessions: ctx.sessions.listSessions() });
+  });
+
+  app.post('/api/sessions', (req, res) => {
+    const title = typeof req.body?.title === 'string' ? req.body.title : undefined;
+    const session = ctx.sessions.createSession(title);
+    broadcast({ type: 'sessions:updated', data: ctx.sessions.listSessions() });
+    res.json({ ok: true, session });
+  });
+
+  app.patch('/api/sessions/:id', (req, res) => {
+    const title = String(req.body?.title || '').trim();
+    if (!title) {
+      res.status(400).json({ ok: false, error: '会话标题不能为空' });
+      return;
+    }
+    const ok = ctx.sessions.renameSession(req.params.id, title);
+    if (!ok) {
+      res.status(404).json({ ok: false, error: '会话不存在' });
+      return;
+    }
+    broadcast({ type: 'sessions:updated', data: ctx.sessions.listSessions() });
+    res.json({ ok: true });
+  });
+
+  app.delete('/api/sessions/:id', (req, res) => {
+    const ok = ctx.sessions.deleteSession(req.params.id);
+    if (!ok) {
+      res.status(404).json({ ok: false, error: '会话不存在' });
+      return;
+    }
+    broadcast({ type: 'sessions:updated', data: ctx.sessions.listSessions() });
+    res.json({ ok: true });
+  });
+
+  // Boss Chat, History, Search, Export & Regenerate (UX-1)
+  app.get('/api/chat/history', (req, res) => {
+    const sessionId =
+      typeof req.query.sessionId === 'string' && req.query.sessionId.trim()
+        ? req.query.sessionId.trim()
+        : 'boss';
+    const rawLimit = Number(req.query.limit);
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(1000, Math.floor(rawLimit)) : 200;
+    const turns = ctx.sessions.getRecentTurns(sessionId, limit);
+    const isGenerating = generatingSessions.has(sessionId);
+    res.json({ ok: true, turns, isGenerating, sessionId });
+  });
+
+  app.get('/api/chat/search', (req, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const sessionId =
+      typeof req.query.sessionId === 'string' && req.query.sessionId.trim()
+        ? req.query.sessionId.trim()
+        : undefined;
+    const rawLimit = Number(req.query.limit);
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(200, Math.floor(rawLimit)) : 50;
+    const turns = q ? ctx.sessions.searchTurns(q, sessionId, limit) : [];
+    res.json({ ok: true, turns });
+  });
+
+  app.get('/api/chat/export', (req, res) => {
+    const sessionId =
+      typeof req.query.sessionId === 'string' && req.query.sessionId.trim()
+        ? req.query.sessionId.trim()
+        : 'boss';
+    const md = ctx.sessions.exportSessionMarkdown(sessionId);
+    const safeId = sessionId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const filename = `timeheron-chat-${safeId}-${new Date().toISOString().slice(0, 10)}.md`;
+    res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.send(md);
   });
 
   app.post('/api/chat', async (req, res) => {
     const message = String(req.body?.message || '').trim();
+    const sessionId =
+      typeof req.body?.sessionId === 'string' && req.body.sessionId.trim()
+        ? req.body.sessionId.trim()
+        : 'boss';
     const rawImages = Array.isArray(req.body?.images) ? req.body.images : [];
     const safeImages = rawImages
       .slice(0, 4)
@@ -203,18 +515,103 @@ export async function startTimeHeronServer(opts?: StartServerOptions): Promise<R
     try {
       const out = await ctx.orchestrator.handleUserMessage(message, {
         source: 'web',
+        sessionId,
         thinkingLevel,
         images: safeImages.length > 0 ? safeImages : undefined,
       });
-      res.json(out);
+      broadcast({ type: 'sessions:updated', data: ctx.sessions.listSessions() });
+      res.json({ ok: true, ...out });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setSessionGenerating(sessionId, false);
     }
   });
 
-  app.post('/api/chat/stop', (_req, res) => {
-    const stopped = ctx.orchestrator.abortBossStream();
-    res.json({ stopped });
+  app.post('/api/chat/regenerate', async (req, res) => {
+    const sessionId =
+      typeof req.body?.sessionId === 'string' && req.body.sessionId.trim()
+        ? req.body.sessionId.trim()
+        : 'boss';
+    const turnId = String(req.body?.turnId || '').trim();
+    if (!turnId) {
+      res.status(400).json({ ok: false, error: 'turnId 不能为空' });
+      return;
+    }
+    const rawThinking = req.body?.thinkingLevel;
+    const validThinking: ThinkingLevel[] = ['auto', 'off', 'low', 'medium', 'high'];
+    const thinkingLevel = validThinking.includes(rawThinking) ? (rawThinking as ThinkingLevel) : undefined;
+    const editedMessage = typeof req.body?.editedMessage === 'string' ? req.body.editedMessage.trim() : '';
+
+    try {
+      if (editedMessage) {
+        const allTurns = ctx.sessions.readAll(sessionId);
+        const idx = allTurns.findIndex((t) => t.turnId === turnId);
+        if (idx === -1) {
+          res.status(404).json({ ok: false, error: `未在会话「${sessionId}」中找到消息 ${turnId}` });
+          return;
+        }
+        let anchorTurn = allTurns[idx];
+        if (anchorTurn.role !== 'user') {
+          for (let i = idx - 1; i >= 0; i--) {
+            if (allTurns[i].role === 'user') {
+              anchorTurn = allTurns[i];
+              break;
+            }
+          }
+        }
+        ctx.sessions.truncateFromTurn(sessionId, anchorTurn.turnId);
+        broadcast({
+          type: 'boss:regenerated',
+          data: { sessionId, fromTurnId: anchorTurn.turnId, userTurnId: anchorTurn.turnId },
+        });
+        const out = await ctx.orchestrator.handleUserMessage(editedMessage, {
+          source: 'web',
+          sessionId,
+          thinkingLevel,
+          images: anchorTurn.images,
+        });
+        broadcast({ type: 'sessions:updated', data: ctx.sessions.listSessions() });
+        res.json({ ok: true, ...out });
+        return;
+      }
+
+      const out = await ctx.orchestrator.regenerateFromTurn(sessionId, turnId, { thinkingLevel });
+      broadcast({ type: 'sessions:updated', data: ctx.sessions.listSessions() });
+      res.json({ ok: true, ...out });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(msg.includes('未在会话') ? 404 : 500).json({ ok: false, error: msg });
+    } finally {
+      setSessionGenerating(sessionId, false);
+    }
+  });
+
+  app.post('/api/chat/stop', (req, res) => {
+    const sessionId =
+      typeof req.body?.sessionId === 'string' && req.body.sessionId.trim()
+        ? req.body.sessionId.trim()
+        : undefined;
+    const stopped = ctx.orchestrator.abortBossStream(sessionId);
+    res.json({ ok: true, stopped });
+  });
+
+  // FEAT-5: Voice Speech-to-Text fallback endpoint
+  app.post('/api/voice/transcribe', voiceUpload.single('file'), async (req, res) => {
+    if (!req.file || !req.file.buffer || req.file.buffer.length === 0) {
+      res.status(400).json({ ok: false, error: '未收到音频文件' });
+      return;
+    }
+    const origName = req.file.originalname
+      ? Buffer.from(req.file.originalname, 'latin1').toString('utf8')
+      : 'recording.webm';
+    const mimeType = req.file.mimetype || 'audio/webm';
+    const out = await ctx.llm.transcribeAudio(req.file.buffer, origName, mimeType);
+    if (!out.ok) {
+      res.status(400).json({ ok: false, error: out.error || '语音转文字失败' });
+      return;
+    }
+    res.json({ ok: true, text: out.text || '' });
   });
 
   app.post('/api/upload', upload.single('file'), (req, res) => {
@@ -300,6 +697,26 @@ export async function startTimeHeronServer(opts?: StartServerOptions): Promise<R
     res.status(out.ok ? 200 : 400).json(out);
   });
 
+  // UX-2 & FEAT-7: Task retry + File Safety Net (Snapshots & Rollback)
+  app.post('/api/tasks/:id/retry', async (req, res) => {
+    const task = await ctx.orchestrator.retryTask(req.params.id);
+    if (!task) {
+      res.status(404).json({ ok: false, error: '任务不存在' });
+      return;
+    }
+    res.json({ ok: true, task });
+  });
+
+  app.get('/api/tasks/:id/snapshots', (req, res) => {
+    const snapshots = ctx.sentinel.listTaskSnapshots(req.params.id);
+    res.json({ ok: true, snapshots });
+  });
+
+  app.post('/api/tasks/:id/rollback', (req, res) => {
+    const out = ctx.sentinel.rollbackTaskSnapshots(req.params.id);
+    res.json({ ok: out.ok, restored: out.restored, errors: out.errors });
+  });
+
   // Artifacts
   app.get('/api/artifacts', (req, res) => {
     const taskId = typeof req.query.taskId === 'string' ? req.query.taskId : undefined;
@@ -353,6 +770,81 @@ export async function startTimeHeronServer(opts?: StartServerOptions): Promise<R
   // 4-Layer AOCI Memory Studio
   app.get('/api/memory', (_req, res) => {
     res.json(ctx.memory.getAllLayersSnapshot());
+  });
+
+  // UX-3, UX-5, TECH-7: Structured Memory Facts CRUD, Sleep Consolidation & Full Backup Export
+  app.get('/api/memory/facts', (req, res) => {
+    const rawVol = typeof req.query.volume === 'string' ? req.query.volume.trim() : '';
+    let volume: VolumeName | undefined;
+    if (rawVol && rawVol !== 'all') {
+      if (!VOLUME_NAMES.includes(rawVol as VolumeName)) {
+        res.status(400).json({ ok: false, error: '未知分卷' });
+        return;
+      }
+      volume = rawVol as VolumeName;
+    }
+    const rawSup = String(req.query.includeSuperseded || '').trim().toLowerCase();
+    const includeSuperseded = rawSup === '1' || rawSup === 'true';
+    const q = typeof req.query.q === 'string' && req.query.q.trim() ? req.query.q.trim() : undefined;
+    const facts = ctx.memory.listFactItems(volume, includeSuperseded, q);
+    res.json({ ok: true, facts });
+  });
+
+  app.patch('/api/memory/facts/:id', (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ ok: false, error: '无效的记忆条目 ID' });
+      return;
+    }
+    const body = (req.body || {}) as Record<string, unknown>;
+    const patch: Record<string, unknown> = {};
+    if (body.subject !== undefined) patch.subject = String(body.subject);
+    if (body.scope !== undefined) patch.scope = String(body.scope);
+    if (body.relation !== undefined) patch.relation = String(body.relation);
+    if (body.fact !== undefined) patch.fact = String(body.fact);
+    if (body.constraintText !== undefined) patch.constraintText = String(body.constraintText);
+    if (body.validFrom !== undefined) patch.validFrom = body.validFrom === null ? '' : String(body.validFrom);
+    if (body.validTo !== undefined) patch.validTo = body.validTo === null ? '' : String(body.validTo);
+    if (body.importance !== undefined) patch.importance = Number(body.importance);
+    if (Array.isArray(body.linkedFactIds)) {
+      patch.linkedFactIds = body.linkedFactIds.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n > 0);
+    }
+    const fact = ctx.memory.updateFactItem(id, patch);
+    if (!fact) {
+      res.status(404).json({ ok: false, error: '未找到记忆条目' });
+      return;
+    }
+    broadcast({ type: 'memory:updated', data: { action: 'updated', id, fact } });
+    res.json({ ok: true, fact });
+  });
+
+  app.delete('/api/memory/facts/:id', (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ ok: false, error: '无效的记忆条目 ID' });
+      return;
+    }
+    const deleted = ctx.memory.deleteFactItem(id);
+    if (!deleted) {
+      res.status(404).json({ ok: false, error: '未找到记忆条目' });
+      return;
+    }
+    broadcast({ type: 'memory:updated', data: { action: 'deleted', id } });
+    res.json({ ok: true });
+  });
+
+  app.post('/api/memory/consolidate', async (_req, res) => {
+    const out = await ctx.memory.runSleepConsolidation();
+    broadcast({ type: 'memory:updated', data: { action: 'consolidated', ...out } });
+    res.json({ ok: true, ...out });
+  });
+
+  app.get('/api/memory/export', (_req, res) => {
+    const bundle = ctx.memory.exportAllMemoryBundle();
+    const filename = `timeheron-memory-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.send(JSON.stringify(bundle, null, 2));
   });
 
   app.get('/api/memory/volume/:name', (req, res) => {
@@ -453,6 +945,16 @@ export async function startTimeHeronServer(opts?: StartServerOptions): Promise<R
     ctx.llm.updateConfig(req.body || {});
     ctx.ideas.startScheduler();
     ctx.bridges.syncBridges();
+    try {
+      ctx.docs?.syncAuthorizedFolderWatchers?.();
+    } catch {
+      // ignore invalid folder watch errors during config save
+    }
+    try {
+      ctx.watchers?.syncWatchers?.();
+    } catch {
+      // ignore watcher sync errors during config save
+    }
     if (req.body?.mcpServers) {
       void ctx.mcpSkills.syncServers().catch(() => undefined);
     }
@@ -503,15 +1005,16 @@ export async function startTimeHeronServer(opts?: StartServerOptions): Promise<R
   };
 
   const checkInboundToken = (req: express.Request): boolean => {
-    const cfg = ctx.llm.getConfig().remote;
-    if (!cfg.inboundToken) return true;
-    const token =
+    const expected = (ctx.llm.getConfig().remote.inboundToken || '').trim();
+    if (!expected) return false;
+    const token = String(
       req.headers['x-timeheron-token'] ||
-      req.headers['x-muse-token'] ||
-      (typeof req.query.token === 'string' ? req.query.token : '') ||
-      req.body?.token ||
-      '';
-    return token === cfg.inboundToken;
+        req.headers['x-muse-token'] ||
+        (typeof req.query.token === 'string' ? req.query.token : '') ||
+        req.body?.token ||
+        ''
+    ).trim();
+    return Boolean(token) && token === expected;
   };
 
   // 1. Generic Inbound (Mobile Shortcuts / OpenClaw / Custom Webhook)
@@ -574,7 +1077,7 @@ export async function startTimeHeronServer(opts?: StartServerOptions): Promise<R
           res.status(401).json({ error: 'QQ 官方 Ed25519 签名校验失败' });
           return;
         }
-      } else if (req.headers['x-timeheron-token'] !== cfg.inboundToken && cfg.qq.clientSecret) {
+      } else if (!checkInboundToken(req)) {
         res.status(401).json({ error: '缺少 QQ 官方签名头或本地调试 Token' });
         return;
       }
@@ -619,6 +1122,29 @@ export async function startTimeHeronServer(opts?: StartServerOptions): Promise<R
         }).catch(() => undefined);
       };
 
+      // FEAT-1: Intercept mobile approval commands (`批准 #短号` / `驳回 #短号`)
+      const isAuthorizedForOfficialApproval = Boolean(
+        senderOpenid &&
+          (cfg.qq.allowedUserIds.length > 0
+            ? cfg.qq.allowedUserIds.includes(senderOpenid)
+            : Boolean(cfg.qq.defaultOpenid && senderOpenid === cfg.qq.defaultOpenid))
+      );
+      const officialApr = ctx.bridges.tryHandleRemoteApprovalCommand(text, {
+        channel: 'qq',
+        senderId: senderOpenid,
+        isAuthorizedSender: isAuthorizedForOfficialApproval,
+      });
+      if (officialApr.handled) {
+        if (req.query.sync === '1') {
+          if (officialApr.replyText) await replyOfficial(officialApr.replyText);
+          res.json({ ok: true, channel: 'qq_official', reply: officialApr.replyText || '', approvalHandled: true });
+          return;
+        }
+        res.json({ op: 12, d: 0 });
+        if (officialApr.replyText) void replyOfficial(officialApr.replyText);
+        return;
+      }
+
       if (req.query.sync === '1') {
         const out = await ctx.orchestrator.handleUserMessage(`[来自QQ官方-${isGroup ? '群聊' : '私聊'}] ${text}`, {
           source: 'remote',
@@ -638,12 +1164,14 @@ export async function startTimeHeronServer(opts?: StartServerOptions): Promise<R
     }
 
     // Branch B: OneBot v11 Community Protocol (NapCat / Lagrange / go-cqhttp)
+    // P0-1: Always fall back to checkInboundToken when accessToken/onebotAccessToken is unconfigured (never pass open!)
     const authHeader = String(req.headers.authorization || '');
     const bearer = authHeader.replace(/^Bearer\s+/i, '').trim();
-    const tokenOk =
-      (!cfg.qq.accessToken && checkInboundToken(req)) ||
-      (cfg.qq.accessToken && (bearer === cfg.qq.accessToken || req.headers['x-timeheron-token'] === cfg.inboundToken));
-    if (!tokenOk && cfg.qq.accessToken) {
+    const onebotToken = (cfg.qq.accessToken || cfg.qq.onebotAccessToken || '').trim();
+    const tokenOk = onebotToken
+      ? Boolean(bearer && bearer === onebotToken) || checkInboundToken(req)
+      : checkInboundToken(req);
+    if (!tokenOk) {
       res.status(401).json({ error: 'QQ OneBot Access Token 校验失败' });
       return;
     }
@@ -689,11 +1217,34 @@ export async function startTimeHeronServer(opts?: StartServerOptions): Promise<R
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(cfg.qq.accessToken ? { Authorization: `Bearer ${cfg.qq.accessToken}` } : {}),
+          ...(onebotToken ? { Authorization: `Bearer ${onebotToken}` } : {}),
         },
         body: JSON.stringify(payload),
       }).catch(() => undefined);
     };
+
+    // FEAT-1: Intercept mobile approval commands (`批准 #短号` / `驳回 #短号`)
+    const isAuthorizedForOneBotApproval = Boolean(
+      userId &&
+        (cfg.qq.allowedUserIds.length > 0
+          ? cfg.qq.allowedUserIds.includes(userId)
+          : Boolean(cfg.qq.targetId && userId === cfg.qq.targetId))
+    );
+    const onebotApr = ctx.bridges.tryHandleRemoteApprovalCommand(cleanText, {
+      channel: 'qq',
+      senderId: userId,
+      isAuthorizedSender: isAuthorizedForOneBotApproval,
+    });
+    if (onebotApr.handled) {
+      if (req.query.sync === '1') {
+        if (onebotApr.replyText) await sendBackToOneBot(onebotApr.replyText);
+        res.json({ ok: true, channel: 'qq_onebot', reply: onebotApr.replyText || '', approvalHandled: true });
+        return;
+      }
+      res.json({ ok: true, approvalHandled: true });
+      if (onebotApr.replyText) void sendBackToOneBot(onebotApr.replyText);
+      return;
+    }
 
     if (req.query.sync === '1') {
       const out = await ctx.orchestrator.handleUserMessage(`[来自QQ-${groupId ? `群${groupId}` : `私聊${userId}`}] ${cleanText}`, {
@@ -799,6 +1350,29 @@ export async function startTimeHeronServer(opts?: StartServerOptions): Promise<R
         }).catch(() => undefined);
       };
 
+      // FEAT-1: Intercept mobile approval commands (`批准 #短号` / `驳回 #短号`)
+      const isAuthorizedWeCom = Boolean(
+        fromUser &&
+          (cfg.wechat.allowedSenders.length > 0
+            ? cfg.wechat.allowedSenders.includes(fromUser)
+            : Boolean(cfg.wechat.defaultToUser && fromUser === cfg.wechat.defaultToUser))
+      );
+      const wecomApr = ctx.bridges.tryHandleRemoteApprovalCommand(content, {
+        channel: 'wechat',
+        senderId: fromUser,
+        isAuthorizedSender: isAuthorizedWeCom,
+      });
+      if (wecomApr.handled) {
+        if (req.query.sync === '1') {
+          if (wecomApr.replyText) await replyWeCom(wecomApr.replyText);
+          res.json({ ok: true, channel: 'wecom_app', fromUser, reply: wecomApr.replyText || '', approvalHandled: true });
+          return;
+        }
+        res.send('success');
+        if (wecomApr.replyText) void replyWeCom(wecomApr.replyText);
+        return;
+      }
+
       if (req.query.sync === '1') {
         const out = await ctx.orchestrator.handleUserMessage(`[来自企业微信-${fromUser}] ${content}`, { source: 'remote' });
         await replyWeCom(out.reply);
@@ -816,9 +1390,19 @@ export async function startTimeHeronServer(opts?: StartServerOptions): Promise<R
     }
 
     // Branch B: JSON Bridge (Gewechat / Wechaty / Custom Forwarder)
-    const reqToken = String(req.headers['x-timeheron-token'] || req.query.token || req.body?.token || '');
-    const expected = cfg.wechat.token || cfg.inboundToken;
-    if (expected && reqToken !== expected && reqToken !== cfg.inboundToken) {
+    // P0-1: Fail closed when no valid bridge or inbound token matches
+    const reqToken = String(
+      req.headers['x-timeheron-token'] ||
+        (typeof req.query.token === 'string' ? req.query.token : '') ||
+        req.body?.token ||
+        ''
+    ).trim();
+    const expectedWechat = (cfg.wechat.token || cfg.wechat.webhookSecret || '').trim();
+    const expectedInbound = (cfg.inboundToken || '').trim();
+    const tokenValid =
+      (Boolean(expectedWechat) && reqToken === expectedWechat) ||
+      (Boolean(expectedInbound) && reqToken === expectedInbound);
+    if (!tokenValid) {
       res.status(401).json({ error: '微信桥接 Token 校验失败' });
       return;
     }
@@ -837,6 +1421,26 @@ export async function startTimeHeronServer(opts?: StartServerOptions): Promise<R
       return;
     }
 
+    // FEAT-1: Intercept mobile approval commands (`批准 #短号` / `驳回 #短号`)
+    const isAuthorizedBridge = Boolean(
+      sender &&
+        (cfg.wechat.allowedSenders.length > 0
+          ? cfg.wechat.allowedSenders.includes(sender)
+          : Boolean(cfg.wechat.defaultToUser && sender === cfg.wechat.defaultToUser))
+    );
+    const bridgeApr = ctx.bridges.tryHandleRemoteApprovalCommand(text, {
+      channel: 'wechat',
+      senderId: sender,
+      isAuthorizedSender: isAuthorizedBridge,
+    });
+    if (bridgeApr.handled) {
+      if (bridgeApr.replyText && cfg.wechat.webhookUrl) {
+        void ctx.tools.sendRemoteNotification('wechat', bridgeApr.replyText).catch(() => undefined);
+      }
+      res.json({ ok: true, channel: 'wechat', reply: bridgeApr.replyText || '', approvalHandled: true });
+      return;
+    }
+
     const out = await ctx.orchestrator.handleUserMessage(`[来自微信${sender ? `-${sender}` : ''}] ${text}`, {
       source: 'remote',
     });
@@ -851,6 +1455,7 @@ export async function startTimeHeronServer(opts?: StartServerOptions): Promise<R
   app.post('/api/remote/feishu/events', async (req, res) => {
     const cfg = ctx.llm.getConfig().remote;
     let body = (req.body || {}) as Record<string, any>;
+    let wasEncrypted = false;
 
     // Official Feishu Encrypt Key AES-256-CBC decryption if payload is encrypted
     if (typeof body.encrypt === 'string') {
@@ -860,6 +1465,7 @@ export async function startTimeHeronServer(opts?: StartServerOptions): Promise<R
       }
       try {
         body = decryptFeishuEvent(cfg.feishu.encryptKey, body.encrypt);
+        wasEncrypted = true;
       } catch (err) {
         res.status(400).json({ error: `飞书事件解密失败: ${err instanceof Error ? err.message : String(err)}` });
         return;
@@ -876,9 +1482,15 @@ export async function startTimeHeronServer(opts?: StartServerOptions): Promise<R
       res.status(403).json({ error: '飞书远程通道未开启' });
       return;
     }
-    const incomingToken = body.header?.token || body.token || req.headers['x-timeheron-token'] || '';
-    if (cfg.feishu.verificationToken && incomingToken !== cfg.feishu.verificationToken && incomingToken !== cfg.inboundToken) {
-      res.status(401).json({ error: '飞书 Verification Token 校验失败' });
+    const incomingToken = String(body.header?.token || body.token || req.headers['x-timeheron-token'] || '').trim();
+    const expectedFsToken = (cfg.feishu.verificationToken || '').trim();
+    if (expectedFsToken) {
+      if (!incomingToken || (incomingToken !== expectedFsToken && incomingToken !== (cfg.inboundToken || '').trim())) {
+        res.status(401).json({ error: '飞书 Verification Token 校验失败' });
+        return;
+      }
+    } else if (!wasEncrypted && !checkInboundToken(req)) {
+      res.status(401).json({ error: '飞书 Webhook 缺少校验凭证' });
       return;
     }
 
@@ -889,6 +1501,10 @@ export async function startTimeHeronServer(opts?: StartServerOptions): Promise<R
     }
 
     const messageId = String(body.event?.message?.message_id || '');
+    const senderOpenId = String(
+      body.event?.sender?.sender_id?.open_id || body.event?.sender?.sender_id?.user_id || ''
+    );
+    const feishuChatId = String(body.event?.message?.chat_id || '');
     let text = '';
     const msgContent = body.event?.message?.content;
     if (typeof msgContent === 'string') {
@@ -916,6 +1532,28 @@ export async function startTimeHeronServer(opts?: StartServerOptions): Promise<R
       }
     };
 
+    // FEAT-1: Intercept mobile approval commands (`批准 #短号` / `驳回 #短号`)
+    const isAuthorizedFeishu = Boolean(
+      !cfg.feishu.defaultReceiveId ||
+        (senderOpenId && senderOpenId === cfg.feishu.defaultReceiveId) ||
+        (feishuChatId && feishuChatId === cfg.feishu.defaultReceiveId)
+    );
+    const feishuApr = ctx.bridges.tryHandleRemoteApprovalCommand(text, {
+      channel: 'feishu',
+      senderId: senderOpenId || feishuChatId,
+      isAuthorizedSender: isAuthorizedFeishu,
+    });
+    if (feishuApr.handled) {
+      if (req.query.sync === '1') {
+        if (feishuApr.replyText) await sendFeishuReply(feishuApr.replyText);
+        res.json({ ok: true, channel: 'feishu', reply: feishuApr.replyText || '', approvalHandled: true });
+        return;
+      }
+      res.json({ ok: true, received: true, approvalHandled: true });
+      if (feishuApr.replyText) void sendFeishuReply(feishuApr.replyText);
+      return;
+    }
+
     if (req.query.sync === '1') {
       const out = await ctx.orchestrator.handleUserMessage(`[来自飞书] ${text}`, { source: 'remote' });
       await sendFeishuReply(out.reply);
@@ -938,8 +1576,14 @@ export async function startTimeHeronServer(opts?: StartServerOptions): Promise<R
       res.status(403).json({ error: 'Telegram 远程通道未开启' });
       return;
     }
-    const secret = String(req.headers['x-telegram-bot-api-secret-token'] || req.query.token || '');
-    if (cfg.inboundToken && secret && secret !== cfg.inboundToken) {
+    // P0-1: Mandatory non-empty secret verification (no null short-circuit!)
+    const expectedSecret = (cfg.telegram.webhookSecret || cfg.inboundToken || '').trim();
+    const providedSecret = String(
+      req.headers['x-telegram-bot-api-secret-token'] ||
+        (typeof req.query.token === 'string' ? req.query.token : '') ||
+        ''
+    ).trim();
+    if (!expectedSecret || !providedSecret || providedSecret !== expectedSecret) {
       res.status(401).json({ error: 'Telegram Webhook Secret 校验失败' });
       return;
     }
@@ -964,6 +1608,23 @@ export async function startTimeHeronServer(opts?: StartServerOptions): Promise<R
         body: JSON.stringify({ chat_id: chatId || cfg.telegram.chatId, text: replyText }),
       }).catch(() => undefined);
     };
+
+    // FEAT-1: Intercept mobile approval commands (`批准 #短号` / `驳回 #短号`)
+    const tgApr = ctx.bridges.tryHandleRemoteApprovalCommand(text, {
+      channel: 'telegram',
+      senderId: chatId,
+      isAuthorizedSender: Boolean(!cfg.telegram.chatId || chatId === cfg.telegram.chatId),
+    });
+    if (tgApr.handled) {
+      if (req.query.sync === '1') {
+        if (tgApr.replyText) await replyTg(tgApr.replyText);
+        res.json({ ok: true, channel: 'telegram', reply: tgApr.replyText || '', approvalHandled: true });
+        return;
+      }
+      res.json({ ok: true, approvalHandled: true });
+      if (tgApr.replyText) void replyTg(tgApr.replyText);
+      return;
+    }
 
     if (req.query.sync === '1') {
       const out = await ctx.orchestrator.handleUserMessage(`[来自Telegram] ${text}`, { source: 'remote' });
@@ -1045,6 +1706,77 @@ export async function startTimeHeronServer(opts?: StartServerOptions): Promise<R
     res.json({ ok: true, imported: result.imported, servers, config: ctx.llm.getSanitizedConfig() });
   });
 
+  // FEAT-2: Local Personal MCP Server Configuration & Token Rotation
+  app.get('/api/mcp-server/config', (_req, res) => {
+    res.json({ ok: true, ...ctx.mcpServerHost.getClientConfig(PORT) });
+  });
+
+  app.post('/api/mcp-server/rotate-token', (_req, res) => {
+    const token = ctx.mcpServerHost.rotateToken();
+    res.json({ ok: true, ...ctx.mcpServerHost.getClientConfig(PORT), token });
+  });
+
+  // FEAT-6: 0-Token Watchers (Folder & Webpage) + Built-in `/skill` Recipes
+  app.get('/api/watchers', (_req, res) => {
+    res.json({ ok: true, rules: ctx.watchers.listRules() });
+  });
+
+  app.post('/api/watchers', (req, res) => {
+    const out = ctx.watchers.addRule({
+      name: String(req.body?.name || ''),
+      kind: req.body?.kind === 'webpage' ? 'webpage' : 'folder',
+      target: String(req.body?.target || ''),
+      pattern: req.body?.pattern !== undefined ? String(req.body.pattern) : undefined,
+      intervalMinutes: req.body?.intervalMinutes !== undefined ? Number(req.body.intervalMinutes) : undefined,
+      prompt: String(req.body?.prompt || ''),
+      enabled: req.body?.enabled !== undefined ? Boolean(req.body.enabled) : true,
+      pushRemote: req.body?.pushRemote !== undefined ? Boolean(req.body.pushRemote) : true,
+    });
+    res.status(out.ok ? 200 : 400).json(out);
+  });
+
+  app.patch('/api/watchers/:id', (req, res) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const patch: Record<string, unknown> = {};
+    if (body.name !== undefined) patch.name = String(body.name);
+    if (body.kind !== undefined) patch.kind = body.kind === 'webpage' ? 'webpage' : 'folder';
+    if (body.enabled !== undefined) patch.enabled = Boolean(body.enabled);
+    if (body.target !== undefined) patch.target = String(body.target);
+    if (body.pattern !== undefined) patch.pattern = String(body.pattern);
+    if (body.intervalMinutes !== undefined) patch.intervalMinutes = Number(body.intervalMinutes);
+    if (body.prompt !== undefined) patch.prompt = String(body.prompt);
+    if (body.pushRemote !== undefined) patch.pushRemote = Boolean(body.pushRemote);
+    const out = ctx.watchers.updateRule(req.params.id, patch);
+    if (!out.ok) {
+      res.status(out.error?.includes('未找到') ? 404 : 400).json(out);
+      return;
+    }
+    res.json(out);
+  });
+
+  app.delete('/api/watchers/:id', (req, res) => {
+    const out = ctx.watchers.deleteRule(req.params.id);
+    res.status(out.ok ? 200 : 404).json(out);
+  });
+
+  app.post('/api/watchers/:id/run', async (req, res) => {
+    const forceTrigger = Boolean(req.body?.forceTrigger);
+    const result = await ctx.watchers.runRuleNow(req.params.id, { forceTrigger });
+    if (!result.ok && result.error?.includes('未找到')) {
+      res.status(404).json({ ok: false, error: result.error, result });
+      return;
+    }
+    res.status(result.ok ? 200 : 400).json({
+      ok: result.ok,
+      result,
+      ...(result.error ? { error: result.error } : {}),
+    });
+  });
+
+  app.get('/api/recipes', (_req, res) => {
+    res.json({ ok: true, recipes: ctx.watchers.listBuiltinRecipes() });
+  });
+
   // Natural Language Scheduler (One-shot Reminders + Local Cron Automation)
   app.get('/api/schedules', (_req, res) => {
     res.json({ jobs: ctx.scheduler.listJobs() });
@@ -1064,9 +1796,45 @@ export async function startTimeHeronServer(opts?: StartServerOptions): Promise<R
     res.status(out.ok ? 200 : 400).json(out);
   });
 
+  // P2-20 & UX-5: Full-field schedule editing with strict 5-field Cron validation
   app.patch('/api/schedules/:id', (req, res) => {
-    const out = ctx.scheduler.toggleJob(req.params.id, Boolean(req.body?.enabled));
-    res.status(out.ok ? 200 : 404).json(out);
+    const body = (req.body || {}) as Record<string, unknown>;
+    const editableKeys = ['title', 'kind', 'cron', 'runAt', 'delayMinutes', 'action', 'prompt', 'pushRemote'];
+    const hasEditFields = editableKeys.some((k) => body[k] !== undefined);
+
+    if (!hasEditFields && body.enabled !== undefined) {
+      const out = ctx.scheduler.toggleJob(req.params.id, Boolean(body.enabled));
+      res.status(out.ok ? 200 : 404).json(out);
+      return;
+    }
+
+    if (body.cron !== undefined && (body.kind === undefined || body.kind === 'cron')) {
+      const cronCheck = validateCronExpr(String(body.cron));
+      if (!cronCheck.valid) {
+        res.status(400).json({
+          ok: false,
+          error: `无效的 5 位 Cron 表达式（${cronCheck.error}）`,
+        });
+        return;
+      }
+    }
+
+    const out = ctx.scheduler.updateJob(req.params.id, {
+      ...(body.title !== undefined ? { title: String(body.title) } : {}),
+      ...(body.enabled !== undefined ? { enabled: Boolean(body.enabled) } : {}),
+      ...(body.kind !== undefined ? { kind: body.kind === 'cron' ? 'cron' : 'once' } : {}),
+      ...(body.cron !== undefined ? { cron: String(body.cron) } : {}),
+      ...(body.runAt !== undefined ? { runAt: String(body.runAt) } : {}),
+      ...(body.delayMinutes !== undefined ? { delayMinutes: Number(body.delayMinutes) } : {}),
+      ...(body.action !== undefined ? { action: body.action === 'agent_task' ? 'agent_task' : 'reminder' } : {}),
+      ...(body.prompt !== undefined ? { prompt: String(body.prompt) } : {}),
+      ...(body.pushRemote !== undefined ? { pushRemote: Boolean(body.pushRemote) } : {}),
+    });
+    if (!out.ok) {
+      res.status(out.error?.includes('未找到') ? 404 : 400).json(out);
+      return;
+    }
+    res.json(out);
   });
 
   app.post('/api/schedules/:id/run', async (req, res) => {
@@ -1169,7 +1937,7 @@ export async function startTimeHeronServer(opts?: StartServerOptions): Promise<R
   if (fs.existsSync(webDist)) {
     app.use(express.static(webDist, { dotfiles: 'allow' }));
     app.get('/{*splat}', (req, res, next) => {
-      if (req.path.startsWith('/api/')) return next();
+      if (req.path.startsWith('/api/') || req.path === '/mcp') return next();
       res.sendFile(path.join(webDist, 'index.html'), { dotfiles: 'allow' });
     });
   } else {
@@ -1178,20 +1946,69 @@ export async function startTimeHeronServer(opts?: StartServerOptions): Promise<R
     });
   }
 
+  // P2-19: Unified JSON error middleware (handles malformed JSON payloads gracefully without leaking HTML stack traces)
+  app.use((err: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (!err) return next();
+    const status = typeof (err as { status?: number }).status === 'number' ? (err as { status: number }).status : 500;
+    const msg = err instanceof Error ? err.message : String(err);
+    if (req.path === '/mcp') {
+      res.status(status === 413 ? 413 : 400).json({
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32700, message: `Parse error: ${msg}` },
+      });
+      return;
+    }
+    res.status(status).json({ ok: false, error: msg });
+  });
+
   const server = await new Promise<ReturnType<typeof app.listen>>((resolve, reject) => {
     const srv = app.listen(requestedPort, HOST, () => {
       const addr = srv.address();
       if (addr && typeof addr === 'object') {
         PORT = addr.port;
       }
+      ctx.mcpServerHost?.setPort(PORT);
       console.log(`✨ TimeHeron (时间鹤) 私人 AI 助理已就绪: http://${HOST}:${PORT}`);
       resolve(srv);
     });
     srv.once('error', reject);
   });
 
+  // P0-6: Fast, non-blocking graceful shutdown even with active SSE connections
+  let isStopped = false;
   const stop = async () => {
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (isStopped) return;
+    isStopped = true;
+
+    for (const [res, entry] of [...sseClients.entries()]) {
+      clearInterval(entry.keepAlive);
+      sseClients.delete(res);
+      try {
+        res.end();
+      } catch {
+        // ignore
+      }
+    }
+
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      const forceTimer = setTimeout(finish, 400);
+      forceTimer.unref?.();
+
+      server.close(() => {
+        clearTimeout(forceTimer);
+        finish();
+      });
+      server.closeIdleConnections?.();
+      server.closeAllConnections?.();
+    });
+
     await kernel.stop();
   };
 
@@ -1208,7 +2025,10 @@ const isDirectEntry = Boolean(process.argv[1] && path.resolve(process.argv[1]) =
 if (isDirectEntry) {
   startTimeHeronServer()
     .then((running) => {
+      let shuttingDown = false;
       const shutdown = async () => {
+        if (shuttingDown) return;
+        shuttingDown = true;
         await running.stop();
         process.exit(0);
       };

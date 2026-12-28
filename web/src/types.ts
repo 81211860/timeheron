@@ -2,11 +2,15 @@ export type RoleKey = 'boss' | 'worker' | 'librarian';
 export type PermissionMode = 'strict' | 'balanced' | 'autonomous';
 export type ThinkingLevel = 'auto' | 'off' | 'low' | 'medium' | 'high';
 export type VolumeName = 'people' | 'projects' | 'preferences' | 'assets' | 'episodes';
+export type ProviderKind = 'openai' | 'anthropic' | 'gemini' | 'ollama';
+export type DocReadStrategy = 'auto' | 'economical' | 'full_first';
+export type TaskStatus = 'queued' | 'running' | 'waiting_approval' | 'paused' | 'completed' | 'failed' | 'cancelled';
+export type SafetyTier = 'green' | 'yellow' | 'red';
 
 export interface ProviderConfig {
   id: string;
   name: string;
-  kind: 'openai' | 'anthropic' | 'gemini' | 'ollama';
+  kind: ProviderKind;
   baseUrl: string;
   apiKey: string;
   models: string[];
@@ -19,7 +23,11 @@ export interface RoleRouteConfig {
   temperature: number;
   maxTokens: number;
   thinkingLevel?: ThinkingLevel;
+  fastModel?: string;
+  fallbackStrongModel?: string;
 }
+
+export type RoleConfig = RoleRouteConfig;
 
 export interface McpServerConfig {
   id: string;
@@ -68,6 +76,104 @@ export interface DiscoveredExternalAgent extends ExternalAgentConfig {
   builtin?: boolean;
 }
 
+export interface VoiceConfig {
+  sttBaseUrl?: string;
+  sttApiKey?: string;
+  sttModel?: string;
+  ttsMode?: 'off' | 'browser' | 'edge';
+  ttsVoice?: string;
+}
+
+export interface DesktopConfig {
+  launchAtLogin?: boolean;
+  quickBarShortcut?: string;
+  notifyOnTaskDone?: boolean;
+  notifyOnApproval?: boolean;
+}
+
+export interface LocalMcpServerConfig {
+  enabled?: boolean;
+  token?: string;
+}
+
+export interface WatcherRule {
+  id: string;
+  name: string;
+  kind: 'folder' | 'webpage';
+  enabled: boolean;
+  target: string;
+  pattern?: string;
+  intervalMinutes: number;
+  prompt: string;
+  pushRemote?: boolean;
+  lastHash?: string;
+  lastCheckedAt?: string;
+  lastTriggeredAt?: string;
+  lastError?: string;
+  triggerCount: number;
+}
+
+export interface RemoteChannelConfig {
+  enabled: boolean;
+  inboundToken: string;
+  publicBaseUrl?: string;
+  webAccessPin?: string;
+  telegram: {
+    enabled: boolean;
+    transport?: 'polling' | 'webhook';
+    botToken: string;
+    chatId: string;
+    webhookSecret?: string;
+  };
+  feishu: {
+    enabled: boolean;
+    mode: 'app' | 'webhook';
+    appId: string;
+    appSecret: string;
+    encryptKey: string;
+    verificationToken: string;
+    defaultReceiveId: string;
+    defaultReceiveIdType: 'open_id' | 'chat_id';
+    webhookUrl: string;
+    signSecret?: string;
+  };
+  qq: {
+    enabled: boolean;
+    mode: 'official' | 'onebot';
+    transport?: 'websocket' | 'webhook';
+    appId: string;
+    clientSecret: string;
+    sandbox?: boolean;
+    defaultOpenid: string;
+    onebotApiUrl: string;
+    accessToken: string;
+    onebotAccessToken?: string;
+    targetType: 'private' | 'group';
+    targetId: string;
+    allowedUserIds: string[];
+  };
+  wechat: {
+    enabled: boolean;
+    mode: 'clawbot' | 'wecom_app' | 'wecom_webhook' | 'bridge';
+    clawbotBaseUrl?: string;
+    clawbotToken?: string;
+    clawbotBotId?: string;
+    clawbotUserId?: string;
+    clawbotLastContextToken?: string;
+    corpId: string;
+    corpSecret: string;
+    agentId: string;
+    callbackToken: string;
+    encodingAesKey: string;
+    defaultToUser: string;
+    webhookUrl: string;
+    token: string;
+    webhookSecret?: string;
+    allowedSenders: string[];
+  };
+  openclaw: { enabled: boolean; webhookUrl: string; secret: string };
+}
+
 export interface AppConfig {
   version: number;
   userName: string;
@@ -82,7 +188,7 @@ export interface AppConfig {
     workerMaxTokens: number;
     hardCeilingTokens?: number;
     workerCompactEverySteps: number;
-    docReadStrategy?: 'auto' | 'economical' | 'full_first';
+    docReadStrategy?: DocReadStrategy;
   };
   proactive: {
     enabled: boolean;
@@ -90,60 +196,13 @@ export interface AppConfig {
     watchedTopics: string[];
     authorizedFolders: string[];
   };
-  remote: {
-    enabled: boolean;
-    inboundToken: string;
-    publicBaseUrl?: string;
-    webAccessPin?: string;
-    telegram: { enabled: boolean; transport?: 'polling' | 'webhook'; botToken: string; chatId: string };
-    feishu: {
-      enabled: boolean;
-      mode: 'app' | 'webhook';
-      appId: string;
-      appSecret: string;
-      encryptKey: string;
-      verificationToken: string;
-      defaultReceiveId: string;
-      defaultReceiveIdType: 'open_id' | 'chat_id';
-      webhookUrl: string;
-      signSecret?: string;
-    };
-    qq: {
-      enabled: boolean;
-      mode: 'official' | 'onebot';
-      transport?: 'websocket' | 'webhook';
-      appId: string;
-      clientSecret: string;
-      sandbox?: boolean;
-      defaultOpenid: string;
-      onebotApiUrl: string;
-      accessToken: string;
-      targetType: 'private' | 'group';
-      targetId: string;
-      allowedUserIds: string[];
-    };
-    wechat: {
-      enabled: boolean;
-      mode: 'clawbot' | 'wecom_app' | 'wecom_webhook' | 'bridge';
-      clawbotBaseUrl?: string;
-      clawbotToken?: string;
-      clawbotBotId?: string;
-      clawbotUserId?: string;
-      clawbotLastContextToken?: string;
-      corpId: string;
-      corpSecret: string;
-      agentId: string;
-      callbackToken: string;
-      encodingAesKey: string;
-      defaultToUser: string;
-      webhookUrl: string;
-      token: string;
-      allowedSenders: string[];
-    };
-    openclaw: { enabled: boolean; webhookUrl: string; secret: string };
-  };
+  remote: RemoteChannelConfig;
   externalAgents?: ExternalAgentConfig[];
   mcpServers?: McpServerConfig[];
+  voice?: VoiceConfig;
+  desktop?: DesktopConfig;
+  mcpServer?: LocalMcpServerConfig;
+  watchers?: WatcherRule[];
 }
 
 export interface ImageAttachment {
@@ -167,6 +226,32 @@ export interface SessionTurn {
   recalledMemories?: string[];
   source?: 'web' | 'remote' | 'idea' | 'worker_callback';
   tokensEstimate: number;
+}
+
+export interface SessionSummary {
+  id: string;
+  title: string;
+  updatedAt: string;
+  turnCount: number;
+  preview?: string;
+}
+
+export interface MemoryFactItem {
+  id: number;
+  volume: VolumeName;
+  subject: string;
+  scope?: string;
+  relation?: string;
+  fact: string;
+  constraintText?: string;
+  ref?: string;
+  superseded: boolean;
+  replacedDate?: string;
+  validFrom?: string;
+  validTo?: string;
+  importance?: number;
+  linkedFactIds?: number[];
+  updatedAt?: string;
 }
 
 export interface ArtifactRecord {
@@ -227,7 +312,7 @@ export interface TaskRecord {
   id: string;
   title: string;
   goal: string;
-  status: 'queued' | 'running' | 'waiting_approval' | 'paused' | 'completed' | 'failed' | 'cancelled';
+  status: TaskStatus;
   createdAt: string;
   updatedAt: string;
   completedAt?: string;
@@ -247,6 +332,19 @@ export interface TaskRecord {
   summary?: string;
   error?: string;
   source?: 'web' | 'remote' | 'idea';
+  snapshotCount?: number;
+  rolledBack?: boolean;
+}
+
+export interface FileSnapshotRecord {
+  id: string;
+  taskId: string;
+  targetPath: string;
+  existedBefore: boolean;
+  backupPath?: string;
+  createdAt: string;
+  action: 'write' | 'edit' | 'move' | 'delete';
+  diffPreview?: string;
 }
 
 export interface ApprovalRequest {
@@ -254,13 +352,16 @@ export interface ApprovalRequest {
   taskId?: string;
   taskTitle?: string;
   toolName: string;
-  tier: 'green' | 'yellow' | 'red';
+  tier: SafetyTier;
   actionSummary: string;
   args: Record<string, unknown>;
   status: 'pending' | 'approved' | 'rejected';
   createdAt: string;
   resolvedAt?: string;
   note?: string;
+  shortCode?: string;
+  diffPreview?: string;
+  taintReason?: string;
 }
 
 export interface IdeaCard {
@@ -297,4 +398,56 @@ export interface UsageMetrics {
     completionTokens: number;
     cachedTokens: number;
   }>;
+}
+
+export interface BuiltinSkillRecipe {
+  id: string;
+  command: string;
+  title: string;
+  category: string;
+  description: string;
+  promptTemplate: string;
+  placeholder?: string;
+  suggestedKind: 'chat' | 'task' | 'watcher' | 'schedule';
+}
+
+export interface McpServerClientConfig {
+  enabled: boolean;
+  url: string;
+  token: string;
+  mcpJson: string;
+}
+
+export interface SystemPathsInfo {
+  dataDir?: string;
+  skillsDir?: string;
+  pluginsDir?: string;
+  uploadsDir?: string;
+  artifactsDir?: string;
+  memoryDir?: string;
+  workspaceDir?: string;
+}
+
+export interface TimeHeronDesktopAPI {
+  isDesktop: boolean;
+  platform: string;
+  readClipboardText: () => string;
+  captureScreenDataUrl: () => Promise<string | null>;
+  hideQuickBar: () => void;
+  openMainWindow: (route?: string) => void;
+  openPathInExplorer: (targetPath: string) => Promise<string>;
+  trashPath: (targetPath: string) => Promise<boolean>;
+  getLoginItem: () => Promise<boolean>;
+  setLoginItem: (enabled: boolean) => Promise<boolean>;
+  notify: (title: string, body: string) => void;
+  getQuickBarShortcut: () => Promise<string>;
+  setQuickBarShortcut: (shortcut: string) => Promise<boolean>;
+  onNavigate: (callback: (route: string) => void) => () => void;
+  onQuickBarShown: (callback: () => void) => () => void;
+}
+
+declare global {
+  interface Window {
+    timeheronDesktop?: TimeHeronDesktopAPI;
+  }
 }

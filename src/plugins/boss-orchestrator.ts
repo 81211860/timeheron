@@ -1,8 +1,17 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { Context, Service } from '@deepseek-ai/cordis';
-import type { ChatMessage, ImageAttachment, SessionTurn, TaskRecord, ThinkingLevel, ToolDefinition } from '../types.js';
-import { shortId, todayDateStr } from '../utils/tokens.js';
+import type {
+  ApprovalRequest,
+  ChatImageInput,
+  ChatMessage,
+  ImageAttachment,
+  SessionTurn,
+  TaskRecord,
+  ThinkingLevel,
+  ToolDefinition,
+} from '../types.js';
+import { estimateMessagesTokens, shortId, todayDateStr } from '../utils/tokens.js';
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -12,6 +21,16 @@ declare module '@deepseek-ai/cordis' {
 
 export interface OrchestratorConfig {
   dataDir: string;
+}
+
+export interface HandleUserMessageOptions {
+  source?: 'web' | 'remote' | 'idea';
+  sessionId?: string;
+  skipWait?: boolean;
+  thinkingLevel?: ThinkingLevel;
+  images?: ImageAttachment[];
+  /** Internal: skip appending a duplicate user turn when regenerating after exclusive truncation */
+  reuseExistingUserTurn?: SessionTurn;
 }
 
 interface PendingTaskEvent {
@@ -31,9 +50,10 @@ function buildBossPersonaPrompt(
   profile?: { userName?: string; assistantName?: string; personaStyle?: string }
 ): string {
   const assistantLabel = profile?.assistantName?.trim() || 'TimeHeron（时间鹤）';
-  const userAddress = profile?.userName && profile.userName.trim() && profile.userName.trim() !== '你'
-    ? `对用户可自然称呼为「${profile.userName.trim()}」或“你”。`
-    : '统一用“你”自然交流。';
+  const userAddress =
+    profile?.userName && profile.userName.trim() && profile.userName.trim() !== '你'
+      ? `对用户可自然称呼为「${profile.userName.trim()}」或“你”。`
+      : '统一用“你”自然交流。';
   const customTone = profile?.personaStyle?.trim()
     ? `\n- **用户指定的语气与相处偏好**：${profile.personaStyle.trim()}`
     : '';
@@ -65,6 +85,7 @@ export class BossOrchestratorService extends Service {
   private taskAborts = new Map<string, AbortController>();
   private taskSteerQueues = new Map<string, string[]>();
   private activeBossAbort: AbortController | null = null;
+  private activeBossSessionId: string | null = null;
   private bossChatLock: Promise<void> = Promise.resolve();
   private pendingEvents: PendingTaskEvent[] = [];
   private eventFlushTimer: NodeJS.Timeout | null = null;
@@ -76,9 +97,17 @@ export class BossOrchestratorService extends Service {
     super(ctx, 'orchestrator');
     this.tasksPath = path.join(config.dataDir, 'tasks.json');
     this.loadTasks();
-    // Immediately purge stale approval_required callbacks once user clicks Approve/Reject in UI!
+
+    // Subscribe to Sentinel lifecycle events:
+    // 1. FEAT-1: Proactively push newly created approvals to connected mobile channels (WeChat/TG/QQ/Feishu)
+    // 2. Purge stale approval_required callbacks once user clicks Approve/Reject in UI or mobile
     this.ctx.sentinel.subscribe((ev) => {
-      if (ev.type === 'approval:resolved') {
+      if (ev.type === 'approval:created') {
+        const apr = ev.data as ApprovalRequest | undefined;
+        if (apr?.id) {
+          void this.ctx.get('bridges')?.pushApprovalRequest?.(apr).catch(() => undefined);
+        }
+      } else if (ev.type === 'approval:resolved') {
         const apr = ev.data as { taskId?: string };
         if (apr?.taskId) {
           this.pendingEvents = this.pendingEvents.filter(
@@ -158,9 +187,7 @@ export class BossOrchestratorService extends Service {
                   ? '遇到阻碍未完成'
                   : '已暂停/取消';
         const artNames = t.artifacts.map((a) => `《${a.title}》`).join('、');
-        const note = t.summary
-          ? t.summary.replace(/\s+/g, ' ').slice(0, 120)
-          : t.currentAction;
+        const note = t.summary ? t.summary.replace(/\s+/g, ' ').slice(0, 120) : t.currentAction;
         return `- **${t.title}**（${badge}）：${note}${artNames ? `；已整理成品：${artNames}` : ''}`;
       })
       .join('\n');
@@ -173,7 +200,8 @@ export class BossOrchestratorService extends Service {
         type: 'function',
         function: {
           name: 'spawn_task',
-          description: '派发后台专职执行引擎异步执行重型任务（如深度长报告、多文件/代码分析、本地文件写入、网页交互等）；简单问答请直接回答或用 web_search/arxiv_search 速查',
+          description:
+            '派发后台专职执行引擎异步执行重型任务（如深度长报告、多文件/代码分析、本地文件写入、网页交互等）；简单问答请直接回答或用 web_search/arxiv_search 速查',
           parameters: {
             type: 'object',
             properties: {
@@ -242,8 +270,16 @@ export class BossOrchestratorService extends Service {
               kind: { type: 'string', enum: ['once', 'cron'], description: 'once=一次性提醒/任务，cron=周期循环' },
               delayMinutes: { type: 'number', description: '仅 once 使用：多少分钟后触发（如 20）' },
               runAt: { type: 'string', description: '仅 once 使用：绝对触发时间 ISO 字符串（如 2026-12-08T08:30:00+08:00）' },
-              cron: { type: 'string', description: '仅 cron 使用：标准 5 位 Cron（分 时 日 月 周），如 "30 8 * * *" 代表每天 08:30，"0 17 * * 5" 代表每周五 17:00' },
-              action: { type: 'string', enum: ['reminder', 'agent_task'], description: 'reminder=直接发提醒，agent_task=到点让助理自动查资料/干活并汇报' },
+              cron: {
+                type: 'string',
+                description:
+                  '仅 cron 使用：标准 5 位 Cron（分 时 日 月 周），如 "30 8 * * *" 代表每天 08:30，"0 17 * * 5" 代表每周五 17:00',
+              },
+              action: {
+                type: 'string',
+                enum: ['reminder', 'agent_task'],
+                description: 'reminder=直接发提醒，agent_task=到点让助理自动查资料/干活并汇报',
+              },
               prompt: { type: 'string', description: '提醒文案或到点要执行的具体任务指令' },
               pushRemote: { type: 'boolean', description: '是否同步推送到已绑定的微信/Telegram等手机通道，默认 true' },
             },
@@ -278,7 +314,8 @@ export class BossOrchestratorService extends Service {
         type: 'function',
         function: {
           name: 'create_skill',
-          description: '【轻量 Creator Mode】把用户提出的工作流规则、习惯或模板直接沉淀为一个永久渐进式 SKILL.md 技能，免重启立即生效',
+          description:
+            '【轻量 Creator Mode】把用户提出的工作流规则、习惯或模板直接沉淀为一个永久渐进式 SKILL.md 技能，免重启立即生效',
           parameters: {
             type: 'object',
             properties: {
@@ -300,7 +337,10 @@ export class BossOrchestratorService extends Service {
             type: 'object',
             properties: {
               id: { type: 'string', description: '英文下划线插件 ID，如 gold_price' },
-              code: { type: 'string', description: '完整的 .mjs 插件代码，必须 export default 包含 name/description/tools 数组（或 apply(ctx)）' },
+              code: {
+                type: 'string',
+                description: '完整的 .mjs 插件代码，必须 export default 包含 name/description/tools 数组（或 apply(ctx)）',
+              },
             },
             required: ['id', 'code'],
           },
@@ -333,7 +373,8 @@ export class BossOrchestratorService extends Service {
         type: 'function',
         function: {
           name: 'list_external_agents',
-          description: '查看用户电脑上已安装且可指挥的外部 AI Agent（支持 ACP 协议的 Gemini CLI / Claude Code / Codex / OpenCode / Goose 及自定义 ACP 智能体）',
+          description:
+            '查看用户电脑上已安装且可指挥的外部 AI Agent（支持 ACP 协议的 Gemini CLI / Claude Code / Codex / OpenCode / Goose 及自定义 ACP 智能体）',
           parameters: { type: 'object', properties: {} },
         },
       },
@@ -378,41 +419,249 @@ export class BossOrchestratorService extends Service {
       .trim();
   }
 
-  abortBossStream(): boolean {
-    if (this.activeBossAbort) {
-      this.activeBossAbort.abort();
-      this.activeBossAbort = null;
-      return true;
+  /**
+   * Heuristic for TECH-6 (RouteLLM): detect lightweight casual chat where a configured fastModel
+   * can respond quickly & cheaply without needing heavy multi-tool reasoning.
+   */
+  private isSimpleCasualChat(
+    message: string,
+    images?: ImageAttachment[],
+    thinkingLevel?: ThinkingLevel
+  ): boolean {
+    if (images && images.length > 0) return false;
+    if (thinkingLevel === 'high' || thinkingLevel === 'medium') return false;
+    const text = message.replace(/^\[来自[^\]]+\]\s*/, '').trim();
+    if (!text || text.length > 48) return false;
+    // Exclude URLs, file paths, slash commands, code blocks, or explicit tool/action/research intents
+    if (/https?:\/\/|[~\/\\][\w.-]+|```|^\/[a-z]/i.test(text)) return false;
+    if (
+      /(搜索|搜一下|查一下|最新|新闻|论文|arxiv|报告|调研|总结|分析|整理|归档|文件|目录|桌面|写入|删除|重命名|移动|脚本|代码|运行|执行|打开网页|浏览器|提醒我|定时|每天|每周|插件|技能|claude|codex|gemini|mcp|监控|哨兵|翻译|对比|表格|csv|pdf|docx|xlsx)/i.test(
+        text
+      )
+    ) {
+      return false;
     }
-    return false;
+    return true;
+  }
+
+  /**
+   * Build isolated Boss context for non-default sessions (`sessionId !== 'boss'`),
+   * keeping living user sketch + associative auto-recall + task board without bleeding into `'boss'`.
+   */
+  private buildSecondarySessionContext(
+    sessionId: string,
+    employeeStatusBoardMarkdown: string,
+    bossSystemPrompt: string,
+    currentUserMessage: string
+  ): { messages: ChatMessage[]; recalledMemories: string[] } {
+    const cfg = this.ctx.llm.getConfig();
+    const living = this.ctx.memory.getLivingUserContext();
+    const allTurns = this.ctx.sessions.readAll(sessionId);
+
+    const recentTailForRecall = allTurns
+      .slice(-4)
+      .filter((t) => t.role === 'user')
+      .map((t) => t.content)
+      .join(' ');
+    const recallQuery = (currentUserMessage || allTurns[allTurns.length - 1]?.content || '').trim();
+    const recallBudget = Math.min(1400, Math.max(400, Math.floor(cfg.budgets.bossEoCCMaxTokens * 0.14)));
+    const recalled = recallQuery
+      ? this.ctx.memory.autoRecallForTurn(recallQuery, recentTailForRecall, recallBudget)
+      : { markdown: '', matchedFacts: [] as Array<{ subject: string }>, matchedRawRefs: [] as string[], tokensUsed: 0, elapsedMs: 0 };
+
+    const stableSystem = `${bossSystemPrompt}
+
+---
+## 你对他的了解
+${living.sketch}
+${living.entityDirectory ? `\n### 你平时记在心里的线索轮廓\n${living.entityDirectory}` : ''}`;
+
+    const dynamicParts: string[] = [];
+    if (employeeStatusBoardMarkdown) {
+      dynamicParts.push(`## 当前手头在办的事\n${employeeStatusBoardMarkdown}`);
+    }
+    if (recalled.markdown) {
+      dynamicParts.push(
+        `## 此刻脑海自然浮现的相关记忆（直接自然用出来，绝对不要说“我查了记忆库/检索到”）\n${recalled.markdown}`
+      );
+    }
+    const dynamicMsg = dynamicParts.join('\n\n---\n\n') || '（当前没有正在跑的后台事务）';
+
+    const hydrateTurnImages = (imgs?: ImageAttachment[]): ChatImageInput[] | undefined => {
+      if (!imgs || imgs.length === 0) return undefined;
+      const out: ChatImageInput[] = [];
+      for (const img of imgs.slice(0, 4)) {
+        if (!img.filePath || !fs.existsSync(img.filePath)) continue;
+        try {
+          const stat = fs.statSync(img.filePath);
+          if (stat.size <= 0 || stat.size > 10 * 1024 * 1024) continue;
+          const buf = fs.readFileSync(img.filePath);
+          out.push({
+            mimeType: img.mimeType || 'image/png',
+            base64: buf.toString('base64'),
+            name: img.name,
+          });
+        } catch {
+          // ignore unreadable upload
+        }
+      }
+      return out.length > 0 ? out : undefined;
+    };
+
+    const filtered = allTurns.filter(
+      (t) => t.role === 'user' || t.role === 'assistant' || t.role === 'system_notice'
+    );
+    const imageTurnSeqs = new Set(
+      filtered
+        .filter((t) => t.images && t.images.length > 0)
+        .slice(-2)
+        .map((t) => t.seq)
+    );
+
+    const chatMsgs: ChatMessage[] = filtered.map((t) => {
+      const baseText = t.role === 'system_notice' ? `[后台系统同步] ${t.content}` : t.content;
+      const hasImgs = t.images && t.images.length > 0;
+      const imgNote =
+        hasImgs && !baseText.includes('本地路径：')
+          ? `\n[附带 ${t.images!.length} 张图片：${t.images!.map((i) => `${i.name}${i.filePath ? `（本地路径：${i.filePath}）` : ''}`).join('、')}]`
+          : '';
+      const hydrated = hasImgs && imageTurnSeqs.has(t.seq) ? hydrateTurnImages(t.images) : undefined;
+      return {
+        role: (t.role === 'system_notice' ? 'user' : t.role) as ChatMessage['role'],
+        content: `${baseText}${imgNote}`.trim(),
+        ...(hydrated ? { images: hydrated } : {}),
+      };
+    });
+
+    // Keep tail within bossEoCCMaxTokens budget and ensure first history message is a user turn
+    const sysMsgs: ChatMessage[] = [
+      { role: 'system', content: stableSystem },
+      { role: 'system', content: dynamicMsg },
+    ];
+    const maxTokens = Math.max(8000, cfg.budgets.bossEoCCMaxTokens || 48000);
+    let trimmed = [...chatMsgs];
+    while (trimmed.length > 2 && estimateMessagesTokens([...sysMsgs, ...trimmed]) > maxTokens) {
+      trimmed.shift();
+    }
+    while (trimmed.length > 1 && trimmed[0].role !== 'user') {
+      trimmed.shift();
+    }
+
+    const recalledMemories = Array.from(
+      new Set((recalled.matchedFacts || []).map((f) => f.subject).filter(Boolean))
+    ).slice(0, 4);
+
+    return {
+      messages: [...sysMsgs, ...trimmed],
+      recalledMemories,
+    };
+  }
+
+  abortBossStream(sessionId?: string): boolean {
+    if (!this.activeBossAbort) return false;
+    if (sessionId && this.activeBossSessionId && this.activeBossSessionId !== sessionId) {
+      return false;
+    }
+    this.activeBossAbort.abort();
+    this.activeBossAbort = null;
+    this.activeBossSessionId = null;
+    return true;
+  }
+
+  /**
+   * UX-1 alias for `handleUserMessage` supporting multi-session `sessionId?: string`.
+   */
+  async handleUserChat(
+    message: string,
+    opts?: HandleUserMessageOptions
+  ): Promise<{ reply: string; turn: SessionTurn; spawnedTaskIds: string[] }> {
+    return this.handleUserMessage(message, opts);
+  }
+
+  /**
+   * UX-1: Truncate conversation history from `turnId` and re-generate Boss's reply cleanly.
+   * Accepts either an assistant turnId (re-runs the preceding user turn) or a user turnId.
+   */
+  async regenerateFromTurn(
+    sessionId: string,
+    turnId: string,
+    opts?: { thinkingLevel?: ThinkingLevel }
+  ): Promise<{ reply: string; turn: SessionTurn; spawnedTaskIds: string[] }> {
+    const sid = (sessionId || 'boss').trim() || 'boss';
+    const allTurns = this.ctx.sessions.readAll(sid);
+    const idx = allTurns.findIndex((t) => t.turnId === turnId);
+    if (idx === -1) {
+      throw new Error(`未在会话「${sid}」中找到消息 ${turnId}`);
+    }
+
+    let userTurn: SessionTurn | undefined;
+    if (allTurns[idx].role === 'user') {
+      userTurn = allTurns[idx];
+    } else {
+      for (let i = idx - 1; i >= 0; i--) {
+        if (allTurns[i].role === 'user') {
+          userTurn = allTurns[i];
+          break;
+        }
+      }
+    }
+    if (!userTurn) {
+      throw new Error(`无法重生成：消息 ${turnId} 之前没有对应的用户提问`);
+    }
+
+    const sessionsAny = this.ctx.sessions as any;
+    if (typeof sessionsAny.truncateFromTurn === 'function') {
+      // If user clicked regenerate on an assistant turn, truncate from that assistant turn if possible,
+      // or from the user turn if user clicked regenerate/resend on the user turn.
+      const truncateAnchor = allTurns[idx].role === 'user' ? userTurn.turnId : allTurns[idx].turnId;
+      sessionsAny.truncateFromTurn(sid, truncateAnchor);
+    }
+
+    // Inspect remaining turns to be resilient to both inclusive and exclusive truncation semantics
+    const afterTurns = this.ctx.sessions.readAll(sid);
+    const tail = afterTurns[afterTurns.length - 1];
+    const reuseTurn = tail && tail.turnId === userTurn.turnId && tail.role === 'user' ? tail : undefined;
+
+    this.emit('boss:regenerated', { sessionId: sid, fromTurnId: turnId, userTurnId: userTurn.turnId });
+
+    const src = userTurn.source === 'remote' || userTurn.source === 'idea' ? userTurn.source : 'web';
+    return this.handleUserMessage(userTurn.content, {
+      sessionId: sid,
+      source: src,
+      images: userTurn.images,
+      thinkingLevel: opts?.thinkingLevel,
+      reuseExistingUserTurn: reuseTurn,
+    });
   }
 
   async handleUserMessage(
     message: string,
-    opts?: {
-      source?: 'web' | 'remote' | 'idea';
-      skipWait?: boolean;
-      thinkingLevel?: ThinkingLevel;
-      images?: ImageAttachment[];
-    }
+    opts?: HandleUserMessageOptions
   ): Promise<{ reply: string; turn: SessionTurn; spawnedTaskIds: string[] }> {
     let result!: { reply: string; turn: SessionTurn; spawnedTaskIds: string[] };
 
     const run = async () => {
       const source = opts?.source || 'web';
+      const sessionId = (opts?.sessionId || 'boss').trim() || 'boss';
       const runId = shortId('run');
       const images = opts?.images && opts.images.length > 0 ? opts.images : undefined;
       const effectiveMessage = message.trim() || (images ? '请帮我看看这张图片。' : '');
-      const userTurn = await this.ctx.sessions.appendTurn('boss', {
-        role: 'user',
-        content: effectiveMessage,
-        ...(images ? { images } : {}),
-        source,
-      });
-      this.emit('boss:turn', { ...userTurn, runId });
+
+      const userTurn =
+        opts?.reuseExistingUserTurn ||
+        (await this.ctx.sessions.appendTurn(sessionId, {
+          role: 'user',
+          content: effectiveMessage,
+          ...(images ? { images } : {}),
+          source,
+        }));
+      if (!opts?.reuseExistingUserTurn) {
+        this.emit('boss:turn', { ...userTurn, runId, sessionId });
+      }
 
       const abort = new AbortController();
       this.activeBossAbort = abort;
+      this.activeBossSessionId = sessionId;
 
       const spawnedTaskIds: string[] = [];
       const statusPills: string[] = [];
@@ -423,18 +672,21 @@ export class BossOrchestratorService extends Service {
 
       const appCfg = this.ctx.llm.getConfig();
       const permissionMode = appCfg.permissionMode || 'balanced';
+      const personaPrompt = buildBossPersonaPrompt(permissionMode, {
+        userName: appCfg.userName,
+        assistantName: appCfg.assistantName,
+        personaStyle: appCfg.personaStyle,
+      });
+      const isSimpleChat = this.isSimpleCasualChat(effectiveMessage, images, opts?.thinkingLevel);
 
       try {
         const skillsCatalog = this.ctx.mcpSkills.buildCompactSkillsIndex();
-        const built = await this.ctx.sssm.buildBossContext(
-          this.getStatusBoardMarkdown(),
-          buildBossPersonaPrompt(permissionMode, {
-            userName: appCfg.userName,
-            assistantName: appCfg.assistantName,
-            personaStyle: appCfg.personaStyle,
-          }) + skillsCatalog,
-          effectiveMessage
-        );
+        const fullSystemPrompt = personaPrompt + skillsCatalog;
+        const built =
+          sessionId === 'boss'
+            ? await this.ctx.sssm.buildBossContext(this.getStatusBoardMarkdown(), fullSystemPrompt, effectiveMessage)
+            : this.buildSecondarySessionContext(sessionId, this.getStatusBoardMarkdown(), fullSystemPrompt, effectiveMessage);
+
         recalledMemories = built.recalledMemories || [];
         const workingMessages: ChatMessage[] = [...built.messages];
         const bossTools = this.getBossTools(permissionMode);
@@ -443,22 +695,26 @@ export class BossOrchestratorService extends Service {
           if (abort.signal.aborted) break;
           if (iter > 0) {
             // Wipe any intermediate pre-tool narration before streaming the clean final reply!
-            this.emit('boss:stream_reset', { runId });
+            this.emit('boss:stream_reset', { runId, sessionId });
           }
 
-          const res = await this.ctx.llm.streamChat({
+          // TECH-6: Pass preferFast: true on first-turn casual chat (non-tool scenarios)
+          const streamOpts: Parameters<typeof this.ctx.llm.streamChat>[0] & { preferFast?: boolean } = {
             role: 'boss',
             messages: workingMessages,
             tools: bossTools,
             thinkingLevel: opts?.thinkingLevel,
             signal: abort.signal,
+            ...(iter === 0 && isSimpleChat ? { preferFast: true } : {}),
             onToken: (delta) => {
-              this.emit('boss:token', { delta, runId });
+              this.emit('boss:token', { delta, runId, sessionId });
             },
             onReasoning: (delta) => {
-              this.emit('boss:reasoning', { delta, runId });
+              this.emit('boss:reasoning', { delta, runId, sessionId });
             },
-          });
+          };
+
+          const res = await this.ctx.llm.streamChat(streamOpts);
 
           if (res.reasoning) finalReasoning += (finalReasoning ? '\n' : '') + res.reasoning;
 
@@ -468,7 +724,7 @@ export class BossOrchestratorService extends Service {
           }
 
           // This iteration called tools -> immediately clear any pre-tool self-talk from live bubble!
-          this.emit('boss:stream_reset', { runId });
+          this.emit('boss:stream_reset', { runId, sessionId });
 
           workingMessages.push({
             role: 'assistant',
@@ -477,6 +733,7 @@ export class BossOrchestratorService extends Service {
           });
 
           for (const tc of res.toolCalls) {
+            if (abort.signal.aborted) break;
             let args: Record<string, unknown> = {};
             try {
               args = JSON.parse(tc.arguments || '{}') as Record<string, unknown>;
@@ -488,7 +745,7 @@ export class BossOrchestratorService extends Service {
             if (tc.name === 'spawn_task') {
               const label = `安排后台处理：${String(args.title || '任务')}`;
               statusPills.push(label);
-              this.emit('boss:pill', { label, runId });
+              this.emit('boss:pill', { label, runId, sessionId });
               const task = this.spawnTask({
                 title: String(args.title || '后台任务'),
                 goal: String(args.goal || message),
@@ -519,7 +776,7 @@ export class BossOrchestratorService extends Service {
                 : '当前没有找到对应任务。';
             } else if (tc.name === 'list_external_agents') {
               statusPills.push('扫描本机可用 Agent');
-              this.emit('boss:pill', { label: '扫描本机可用 Agent', runId });
+              this.emit('boss:pill', { label: '扫描本机可用 Agent', runId, sessionId });
               const list = this.ctx.externalAgents.listAgents().map((a) => ({
                 id: a.id,
                 name: a.name,
@@ -537,7 +794,7 @@ export class BossOrchestratorService extends Service {
               const cwd = args.cwd ? String(args.cwd) : undefined;
               const label = `通过 ACP 唤起外部 Agent：${agentId}`;
               statusPills.push(label);
-              this.emit('boss:pill', { label, runId });
+              this.emit('boss:pill', { label, runId, sessionId });
               const task = this.spawnExternalAgentTask({ agentId, title, prompt, cwd, source });
               spawnedTaskIds.push(task.id);
               output = JSON.stringify({
@@ -551,14 +808,15 @@ export class BossOrchestratorService extends Service {
               output = ok ? '已停止该后台任务' : '未找到运行中的对应任务';
             } else if (tc.name === 'steer_task') {
               statusPills.push('给后台任务发送中途纠偏');
-              this.emit('boss:pill', { label: '给后台任务发送中途纠偏', runId });
+              this.emit('boss:pill', { label: '给后台任务发送中途纠偏', runId, sessionId });
               const resSteer = this.steerTask(String(args.taskId || ''), String(args.instruction || ''));
               output = JSON.stringify(resSteer);
             } else if (tc.name === 'schedule_create') {
               statusPills.push('设定定时提醒/周期任务');
-              this.emit('boss:pill', { label: '设定定时提醒/周期任务', runId });
-              const resSch = this.ctx.scheduler
-                ? this.ctx.scheduler.createJob({
+              this.emit('boss:pill', { label: '设定定时提醒/周期任务', runId, sessionId });
+              const schedulerSvc = this.ctx.get('scheduler');
+              const resSch = schedulerSvc
+                ? schedulerSvc.createJob({
                     title: String(args.title || '定时任务'),
                     kind: args.kind === 'cron' ? 'cron' : 'once',
                     delayMinutes: args.delayMinutes !== undefined ? Number(args.delayMinutes) : undefined,
@@ -571,27 +829,29 @@ export class BossOrchestratorService extends Service {
                 : { ok: false, error: '调度服务尚未就绪' };
               output = JSON.stringify(resSch);
             } else if (tc.name === 'schedule_list') {
-              const jobs = this.ctx.scheduler ? this.ctx.scheduler.listJobs() : [];
+              const schedulerSvc = this.ctx.get('scheduler');
+              const jobs = schedulerSvc ? schedulerSvc.listJobs() : [];
               output = JSON.stringify({ jobs }, null, 2);
             } else if (tc.name === 'schedule_manage') {
               const jid = String(args.jobId || '');
               const act = String(args.action || '');
-              if (!this.ctx.scheduler) {
+              const schedulerSvc = this.ctx.get('scheduler');
+              if (!schedulerSvc) {
                 output = JSON.stringify({ ok: false, error: '调度服务尚未就绪' });
               } else if (act === 'enable') {
-                output = JSON.stringify(this.ctx.scheduler.toggleJob(jid, true));
+                output = JSON.stringify(schedulerSvc.toggleJob(jid, true));
               } else if (act === 'disable') {
-                output = JSON.stringify(this.ctx.scheduler.toggleJob(jid, false));
+                output = JSON.stringify(schedulerSvc.toggleJob(jid, false));
               } else if (act === 'delete') {
-                output = JSON.stringify(this.ctx.scheduler.deleteJob(jid));
+                output = JSON.stringify(schedulerSvc.deleteJob(jid));
               } else if (act === 'run_now') {
-                output = JSON.stringify(await this.ctx.scheduler.runJobNow(jid));
+                output = JSON.stringify(await schedulerSvc.runJobNow(jid));
               } else {
                 output = JSON.stringify({ ok: false, error: '不支持的操作' });
               }
             } else if (tc.name === 'create_skill') {
               statusPills.push('沉淀新技能 (SKILL.md)');
-              this.emit('boss:pill', { label: '沉淀新技能 (SKILL.md)', runId });
+              this.emit('boss:pill', { label: '沉淀新技能 (SKILL.md)', runId, sessionId });
               const resSk = this.ctx.creator.createOrUpdateSkill({
                 name: String(args.name || ''),
                 description: String(args.description || ''),
@@ -600,23 +860,41 @@ export class BossOrchestratorService extends Service {
               output = JSON.stringify(resSk);
             } else if (tc.name === 'create_plugin') {
               statusPills.push('编写并热加载 Cordis 插件');
-              this.emit('boss:pill', { label: '编写并热加载 Cordis 插件', runId });
-              const resPl = await this.ctx.creator.createOrUpdatePlugin({
-                id: String(args.id || ''),
-                code: String(args.code || ''),
-                enableNow: true,
-              });
+              this.emit('boss:pill', { label: '编写并热加载 Cordis 插件', runId, sessionId });
+              // P1-7: Forward AbortController.signal into plugin creation -> sentinel.guard
+              const resPl = await this.ctx.creator.createOrUpdatePlugin(
+                {
+                  id: String(args.id || ''),
+                  code: String(args.code || ''),
+                  enableNow: true,
+                },
+                { signal: abort.signal } as any
+              );
               output = JSON.stringify(resPl);
             } else if (tc.name === 'list_plugins') {
               output = JSON.stringify({ plugins: this.ctx.creator.listPlugins() }, null, 2);
             } else if (tc.name === 'manage_plugin') {
               const pid = String(args.pluginId || '');
               const act = String(args.action || '');
-              if (act === 'enable') output = JSON.stringify(await this.ctx.creator.setPluginEnabled(pid, true));
-              else if (act === 'disable') output = JSON.stringify(await this.ctx.creator.setPluginEnabled(pid, false));
-              else if (act === 'reload') output = JSON.stringify(await this.ctx.creator.reloadPlugin(pid));
-              else if (act === 'remove') output = JSON.stringify(this.ctx.creator.removePlugin(pid));
-              else output = JSON.stringify({ ok: false, error: '不支持的插件操作' });
+              // P1-7: Pass abort.signal through sentinel.guard so stopping during approval never deadlocks bossChatLock
+              const gate = await this.ctx.sentinel.guard(
+                'manage_plugin',
+                { pluginId: pid, action: act },
+                { signal: abort.signal } as any
+              );
+              if (!gate.allowed) {
+                output = JSON.stringify({ ok: false, error: gate.reason || '操作被安全闸门拦截' });
+              } else if (act === 'enable') {
+                output = JSON.stringify(await this.ctx.creator.setPluginEnabled(pid, true));
+              } else if (act === 'disable') {
+                output = JSON.stringify(await this.ctx.creator.setPluginEnabled(pid, false));
+              } else if (act === 'reload') {
+                output = JSON.stringify(await this.ctx.creator.reloadPlugin(pid));
+              } else if (act === 'remove') {
+                output = JSON.stringify(this.ctx.creator.removePlugin(pid));
+              } else {
+                output = JSON.stringify({ ok: false, error: '不支持的插件操作' });
+              }
             } else {
               const pillName = tc.name.startsWith('memory_')
                 ? '翻阅过往细节'
@@ -624,11 +902,12 @@ export class BossOrchestratorService extends Service {
                   ? '联网速查'
                   : `处理中 (${tc.name})`;
               statusPills.push(pillName);
-              this.emit('boss:pill', { label: pillName, runId });
+              this.emit('boss:pill', { label: pillName, runId, sessionId });
+              // P1-7: Forward abort.signal to tool execution (and downstream sentinel.guard)
               output = await this.ctx.tools.executeTool(
                 tc.name,
                 args,
-                { actor: 'boss', sessionId: 'boss' },
+                { actor: 'boss', sessionId },
                 { signal: abort.signal }
               );
             }
@@ -657,10 +936,10 @@ export class BossOrchestratorService extends Service {
             thinkingLevel: opts?.thinkingLevel,
             signal: abort.signal,
             onToken: (delta) => {
-              this.emit('boss:token', { delta, runId });
+              this.emit('boss:token', { delta, runId, sessionId });
             },
             onReasoning: (delta) => {
-              this.emit('boss:reasoning', { delta, runId });
+              this.emit('boss:reasoning', { delta, runId, sessionId });
             },
           });
           if (closing.reasoning) finalReasoning += (finalReasoning ? '\n' : '') + closing.reasoning;
@@ -676,12 +955,13 @@ export class BossOrchestratorService extends Service {
       } finally {
         if (this.activeBossAbort === abort) {
           this.activeBossAbort = null;
+          this.activeBossSessionId = null;
         }
       }
 
       finalReply = this.sanitizeUserFacingReply(finalReply) || '好的，已经安排上了。';
 
-      const assistantTurn = await this.ctx.sessions.appendTurn('boss', {
+      const assistantTurn = await this.ctx.sessions.appendTurn(sessionId, {
         role: 'assistant',
         content: finalReply,
         reasoning: finalReasoning || undefined,
@@ -690,7 +970,7 @@ export class BossOrchestratorService extends Service {
         source,
       });
 
-      this.emit('boss:done', { ...assistantTurn, runId });
+      this.emit('boss:done', { ...assistantTurn, runId, sessionId });
       this.ctx.memory.scheduleShadowLibrarian(500);
 
       result = { reply: finalReply, turn: assistantTurn, spawnedTaskIds };
@@ -740,6 +1020,7 @@ export class BossOrchestratorService extends Service {
 
   /**
    * Living-Voice Boss Callback Turn (serialized inside bossChatLock, tools=[] so it never spawns recursive tasks!).
+   * P2-21: Correctly forwards userName / assistantName / personaStyle / permissionMode.
    */
   private async flushPendingEventsInLock(): Promise<void> {
     if (this.disposed || this.pendingEvents.length === 0) return;
@@ -751,7 +1032,10 @@ export class BossOrchestratorService extends Service {
           return `- 【需要主人拍板】任务「${ev.title}」准备执行敏感操作：${ev.approvalSummary}（右侧审批卡片已弹出，等主人点同意或驳回）`;
         }
         if (ev.kind === 'completed') {
-          const arts = ev.artifactTitles.length > 0 ? `\n  已存好可点开预览/下载的成品：${ev.artifactTitles.map((t) => `《${t}》`).join('、')}` : '';
+          const arts =
+            ev.artifactTitles.length > 0
+              ? `\n  已存好可点开预览/下载的成品：${ev.artifactTitles.map((t) => `《${t}》`).join('、')}`
+              : '';
           return `- 【已办妥】任务「${ev.title}」完成了。核心结果：\n${ev.summary.slice(0, 1800)}${arts}`;
         }
         return `- 【遇到卡点未完整达标】任务「${ev.title}」，卡点：${ev.reason || '未完成'}。当前掌握线索：\n${ev.summary.slice(0, 900)}`;
@@ -759,17 +1043,24 @@ export class BossOrchestratorService extends Service {
       .join('\n\n');
 
     let spokenReply = '';
+    const appCfg = this.ctx.llm.getConfig();
+    const assistantLabel = appCfg.assistantName?.trim() || 'TimeHeron（时间鹤）';
+
     try {
       const built = await this.ctx.sssm.buildBossContext(
         this.getStatusBoardMarkdown(),
-        buildBossPersonaPrompt(),
+        buildBossPersonaPrompt(appCfg.permissionMode || 'balanced', {
+          userName: appCfg.userName,
+          assistantName: appCfg.assistantName,
+          personaStyle: appCfg.personaStyle,
+        }),
         batch.map((b) => b.title).join(' ')
       );
       const callbackMessages: ChatMessage[] = [
         ...built.messages,
         {
           role: 'user',
-          content: `[内部同步——请不要复述方括号里的提示]\n后台刚传回以下进展，请你以 TimeHeron（时间鹤）自己的自然活人口吻直接向用户汇报（简短清晰、先讲重点结论；如果有成品文件，顺口提一句放右上角后台抽屉随时可点开看；如果要拍板，温和说明点开右侧抽屉同意就行；绝不出现任何任务编号、构件ID或内部术语）：\n\n${eventBrief}`,
+          content: `[内部同步——请不要复述方括号里的提示]\n后台刚传回以下进展，请你以「${assistantLabel}」自己的自然活人口吻直接向用户汇报（简短清晰、先讲重点结论；如果有成品文件，顺口提一句放右上角后台抽屉随时可点开看；如果要拍板，温和说明点开右侧抽屉同意就行；绝不出现任何任务编号、构件ID或内部术语）：\n\n${eventBrief}`,
         },
       ];
 
@@ -808,8 +1099,35 @@ export class BossOrchestratorService extends Service {
       content: spokenReply,
       source: 'worker_callback',
     });
-    this.emit('boss:turn', turn);
+    this.emit('boss:turn', { ...turn, sessionId: 'boss' });
     this.ctx.memory.scheduleShadowLibrarian(800);
+  }
+
+  /**
+   * UX-2: One-click retry for failed/cancelled/completed tasks using original goal & title.
+   */
+  async retryTask(taskId: string): Promise<TaskRecord | null> {
+    const orig = this.getTask(taskId);
+    if (!orig) return null;
+
+    const extMatch = orig.goal.match(/^\[外部 Agent:\s*([^\]]+)\]\s*([\s\S]*)$/);
+    if (extMatch) {
+      const agentId = extMatch[1].trim();
+      const prompt = extMatch[2].trim() || orig.goal;
+      return this.spawnExternalAgentTask({
+        agentId,
+        title: orig.title,
+        prompt,
+        source: orig.source || 'web',
+      });
+    }
+
+    return this.spawnTask({
+      title: orig.title,
+      goal: orig.goal,
+      maxSteps: orig.maxSteps || 8,
+      source: orig.source || 'web',
+    });
   }
 
   spawnExternalAgentTask(input: {
@@ -839,7 +1157,8 @@ export class BossOrchestratorService extends Service {
       artifacts: [],
       source: input.source || 'web',
     };
-    this.tasks.unshift(task);
+    // P1-15: Append via push() to match spawnTask() ordering (listTasks() reverses to newest-first)
+    this.tasks.push(task);
     this.saveTasks();
     this.emit('task:created', task);
 
@@ -855,6 +1174,7 @@ export class BossOrchestratorService extends Service {
         taskTitle: task.title,
         signal: abort.signal,
         onProgress: (actionText) => {
+          if (this.disposed) return;
           task.currentAction = actionText;
           task.updatedAt = new Date().toISOString();
           this.emit('task:updated', task);
@@ -862,6 +1182,7 @@ export class BossOrchestratorService extends Service {
       })
       .then((res) => {
         this.taskAborts.delete(task.id);
+        if (this.disposed) return;
         task.updatedAt = new Date().toISOString();
         task.completedAt = new Date().toISOString();
         if (res.ok) {
@@ -879,6 +1200,7 @@ export class BossOrchestratorService extends Service {
             artifactTitles: [],
             createdAt: new Date().toISOString(),
           });
+          void this.ctx.get('bridges')?.pushTaskCompletion?.(task).catch(() => undefined);
         } else {
           task.status = abort.signal.aborted ? 'cancelled' : 'failed';
           task.error = res.error;
@@ -897,7 +1219,36 @@ export class BossOrchestratorService extends Service {
               artifactTitles: [],
               createdAt: new Date().toISOString(),
             });
+            void this.ctx.get('bridges')?.pushTaskCompletion?.(task).catch(() => undefined);
           }
+        }
+      })
+      .catch((err) => {
+        // P1-15: Prevent unhandled rejections from leaving external ACP tasks permanently stuck in 'running'
+        this.taskAborts.delete(task.id);
+        if (this.disposed) return;
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const cancelled = abort.signal.aborted;
+        task.status = cancelled ? 'cancelled' : 'failed';
+        task.error = errMsg;
+        task.summary = task.summary || errMsg;
+        task.currentAction = cancelled ? '已取消' : `⚠️ 外部 Agent 异常：${errMsg.slice(0, 80)}`;
+        task.updatedAt = new Date().toISOString();
+        task.completedAt = new Date().toISOString();
+        this.saveTasks();
+        this.emit('task:updated', task);
+        if (!cancelled) {
+          this.enqueueTaskEvent({
+            id: shortId('cb'),
+            taskId: task.id,
+            title: task.title,
+            kind: 'failed',
+            summary: errMsg,
+            reason: errMsg,
+            artifactTitles: [],
+            createdAt: new Date().toISOString(),
+          });
+          void this.ctx.get('bridges')?.pushTaskCompletion?.(task).catch(() => undefined);
         }
       });
 
@@ -938,21 +1289,37 @@ export class BossOrchestratorService extends Service {
     const ac = new AbortController();
     this.taskAborts.set(task.id, ac);
 
-    void this.executeWorkerBackground(task, ac.signal);
+    // P1-15: Belt-and-suspenders .catch() so background worker rejections can never go unhandled
+    void this.executeWorkerBackground(task, ac.signal).catch((err) => {
+      this.taskAborts.delete(task.id);
+      if (this.disposed) return;
+      const errMsg = err instanceof Error ? err.message : String(err);
+      task.status = ac.signal.aborted ? 'cancelled' : 'failed';
+      task.error = errMsg;
+      task.currentAction = ac.signal.aborted ? '已取消' : `⚠️ 执行异常：${errMsg.slice(0, 80)}`;
+      task.updatedAt = new Date().toISOString();
+      this.saveTasks();
+      this.emit('task:updated', task);
+    });
     return task;
   }
 
   /**
    * Append a proactive assistant turn directly into the Boss timeline (e.g. scheduled reminders).
    */
-  async postProactiveAssistantMessage(content: string, statusPills?: string[]): Promise<SessionTurn> {
-    const turn = await this.ctx.sessions.appendTurn('boss', {
+  async postProactiveAssistantMessage(
+    content: string,
+    statusPills?: string[],
+    sessionId = 'boss'
+  ): Promise<SessionTurn> {
+    const sid = (sessionId || 'boss').trim() || 'boss';
+    const turn = await this.ctx.sessions.appendTurn(sid, {
       role: 'assistant',
       content,
       statusPills,
       source: 'idea',
     });
-    this.emit('boss:turn', turn);
+    this.emit('boss:turn', { ...turn, sessionId: sid });
     return turn;
   }
 
@@ -1050,6 +1417,15 @@ export class BossOrchestratorService extends Service {
           artifactTitles: finalArtifacts.map((a) => a.title),
           createdAt: new Date().toISOString(),
         });
+      } else if (signal.aborted) {
+        update({
+          status: 'cancelled',
+          error: outcome.reason,
+          summary: outcome.summary,
+          latestHandover: outcome.handover,
+          artifacts: finalArtifacts,
+          currentAction: '已取消',
+        });
       } else {
         update({
           status: 'failed',
@@ -1072,11 +1448,19 @@ export class BossOrchestratorService extends Service {
         });
       }
 
-      if (task.source === 'remote') {
-        void this.ctx.tools.sendRemoteNotification(
-          'all',
-          `[TimeHeron 助理${outcome.verified ? '完成' : '未完成'}通知] ${task.title}\n${outcome.summary.slice(0, 300)}`
-        );
+      // FEAT-1: Push full task summary + artifacts via BotBridgesService (replaces legacy 300-char truncation)
+      if (!signal.aborted) {
+        const bridgesSvc = this.ctx.get('bridges');
+        if (bridgesSvc?.pushTaskCompletion) {
+          void bridgesSvc.pushTaskCompletion(task).catch(() => undefined);
+        } else if (task.source === 'remote') {
+          void this.ctx.tools
+            .sendRemoteNotification(
+              'all',
+              `[TimeHeron 助理${outcome.verified ? '完成' : '未完成'}通知] ${task.title}\n${outcome.summary.slice(0, 1200)}`
+            )
+            .catch(() => undefined);
+        }
       }
     } catch (err) {
       if (this.disposed) return;
@@ -1098,6 +1482,7 @@ export class BossOrchestratorService extends Service {
           reason: msg,
           createdAt: new Date().toISOString(),
         });
+        void this.ctx.get('bridges')?.pushTaskCompletion?.(task).catch(() => undefined);
       }
     } finally {
       this.taskAborts.delete(task.id);

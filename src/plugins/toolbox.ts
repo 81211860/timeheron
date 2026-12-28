@@ -24,6 +24,7 @@ import {
 } from '@mariozechner/pi-coding-agent';
 import type { ApprovalRequest, ArtifactRecord, ToolContext, ToolDefinition, VolumeName } from '../types.js';
 import { VOLUME_NAMES } from './aoci-memory.js';
+import { expandToolPath, isPathInsideDir, resolvePhysicalPath } from './sentinel-gate.js';
 import { shortId } from '../utils/tokens.js';
 import { detectSystemBrowser, expandUserHomePath } from '../utils/platform.js';
 
@@ -347,11 +348,12 @@ export class ToolboxService extends Service {
         type: 'function',
         function: {
           name: 'fs_delete_permanent',
-          description: '永久删除本地文件（🔴红灯权限，系统将强制拦截）',
+          description: '删除本地文件或目录（默认优先移入系统废纸篓可恢复，传 permanent: true 才永久删除；标准/保守模式下拦截，系统根目录与主目录受保护）',
           parameters: {
             type: 'object',
             properties: {
               path: { type: 'string' },
+              permanent: { type: 'boolean', description: '可选：true 强制永久删除跳过废纸篓，默认 false（优先进废纸篓）' },
             },
             required: ['path'],
           },
@@ -508,14 +510,29 @@ export class ToolboxService extends Service {
         type: 'function',
         function: {
           name: 'remote_send_message',
-          description: '通过已配置的 Telegram / 飞书 / OpenClaw 通道向主人手机发送通知（🟡黄灯权限）',
+          description: '通过已配置的 微信 / QQ / Telegram / 飞书 / OpenClaw 通道向主人手机发送通知（🟡黄灯权限）',
           parameters: {
             type: 'object',
             properties: {
-              channel: { type: 'string', enum: ['all', 'telegram', 'feishu', 'openclaw'] },
+              channel: { type: 'string', enum: ['all', 'telegram', 'feishu', 'wechat', 'qq', 'openclaw'] },
               text: { type: 'string' },
             },
             required: ['text'],
+          },
+        },
+      },
+      {
+        type: 'function',
+        function: {
+          name: 'manage_plugin',
+          description: '启用、停用、热重载或卸载本地 Cordis 插件（🟡黄灯权限，需经安全护栏审批）',
+          parameters: {
+            type: 'object',
+            properties: {
+              pluginId: { type: 'string', description: '插件 ID' },
+              action: { type: 'string', enum: ['enable', 'disable', 'reload', 'remove'] },
+            },
+            required: ['pluginId', 'action'],
           },
         },
       },
@@ -554,6 +571,80 @@ export class ToolboxService extends Service {
     ];
   }
 
+  private resolveUserPath(rawPath: string): string {
+    const expanded = expandToolPath(rawPath || '.');
+    return path.resolve(expanded || '.');
+  }
+
+  private isExternalUserPath(resolvedPath: string, sandboxDir?: string): boolean {
+    if (sandboxDir && isPathInsideDir(sandboxDir, resolvedPath)) {
+      return false;
+    }
+    const dataRoot = resolvePhysicalPath(this.config.dataDir);
+    if (isPathInsideDir(dataRoot, resolvedPath)) {
+      return false;
+    }
+    return true;
+  }
+
+  private simulatePiEditContent(targetPath: string, params: Record<string, unknown>): string | undefined {
+    if (!fs.existsSync(targetPath)) return undefined;
+    try {
+      const stat = fs.statSync(targetPath);
+      if (!stat.isFile() || stat.size > 2 * 1024 * 1024) return undefined;
+      let content = fs.readFileSync(targetPath, 'utf8');
+      const edits: Array<{ oldText: string; newText: string }> = [];
+      if (Array.isArray(params.edits)) {
+        for (const e of params.edits) {
+          if (e && typeof (e as any).oldText === 'string' && typeof (e as any).newText === 'string') {
+            edits.push({ oldText: (e as any).oldText, newText: (e as any).newText });
+          }
+        }
+      } else if (typeof params.oldText === 'string' && typeof params.newText === 'string') {
+        edits.push({ oldText: params.oldText, newText: params.newText });
+      }
+      if (edits.length === 0) return undefined;
+      for (const e of edits) {
+        const idx = content.indexOf(e.oldText);
+        if (idx !== -1) {
+          content = content.slice(0, idx) + e.newText + content.slice(idx + e.oldText.length);
+        }
+      }
+      return content;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Guarded helper for enabling/disabling/reloading/removing local Cordis plugins via Sentinel.
+   */
+  async managePluginGuarded(
+    pluginId: string,
+    action: string,
+    meta?: { taskId?: string; taskTitle?: string; signal?: AbortSignal; onApprovalRequested?: (req: ApprovalRequest) => void }
+  ): Promise<{ ok: boolean; plugin?: unknown; error?: string }> {
+    const verdict = await this.ctx.sentinel.guard(
+      'manage_plugin',
+      { pluginId, action },
+      {
+        taskId: meta?.taskId,
+        taskTitle: meta?.taskTitle,
+        scopeId: meta?.taskId || 'boss',
+        signal: meta?.signal,
+        onApprovalRequested: meta?.onApprovalRequested,
+      }
+    );
+    if (!verdict.allowed) {
+      return { ok: false, error: verdict.reason || '插件管理操作未获安全护栏授权' };
+    }
+    if (action === 'enable') return await this.ctx.creator.setPluginEnabled(pluginId, true);
+    if (action === 'disable') return await this.ctx.creator.setPluginEnabled(pluginId, false);
+    if (action === 'reload') return await this.ctx.creator.reloadPlugin(pluginId);
+    if (action === 'remove') return this.ctx.creator.removePlugin(pluginId);
+    return { ok: false, error: `不支持的插件操作: ${action}` };
+  }
+
   /**
    * Build real Pi AgentTool[] combining Pi's native coding tools (bash/grep/find/ls inside task sandbox)
    * + our custom research/memory/browser/artifact tools, ALL guarded by Sentinel!
@@ -561,7 +652,8 @@ export class ToolboxService extends Service {
   buildPiWorkerTools(
     taskId: string,
     taskTitle: string,
-    onApprovalRequested: (req: ApprovalRequest) => void
+    onApprovalRequested: (req: ApprovalRequest) => void,
+    onSnapshotCreated?: (snapshotCount: number) => void
   ): AgentTool<any>[] {
     const sandboxDir = this.getTaskSandboxDir(taskId);
     const tctx: ToolContext = { actor: 'worker', sessionId: taskId, taskId };
@@ -575,25 +667,97 @@ export class ToolboxService extends Service {
     const piGrep = createGrepTool(sandboxDir);
     const piLs = createLsTool(sandboxDir);
 
-    const wrapPiTool = (piTool: AgentTool<any>, labelOverride?: string): AgentTool<any> => ({
-      ...piTool,
-      label: labelOverride || piTool.label,
-      execute: async (toolCallId, params, signal, onUpdate) => {
-        const verdict = await this.ctx.sentinel.guard(piTool.name, (params || {}) as Record<string, unknown>, {
-          taskId,
-          taskTitle,
-          sandboxDir,
-          onApprovalRequested,
-        });
-        if (!verdict.allowed) {
-          return {
-            content: [{ type: 'text', text: verdict.reason || '操作被安全闸门拦截。' }],
-            details: { blocked: true },
-          };
-        }
-        return piTool.execute(toolCallId, params, signal, onUpdate);
-      },
-    });
+    const wrapPiTool = (piTool: AgentTool<any>, labelOverride?: string): AgentTool<any> => {
+      const origPrepare = piTool.prepareArguments;
+      return {
+        ...piTool,
+        label: labelOverride || piTool.label,
+        prepareArguments: (rawArgs: unknown) => {
+          if (
+            rawArgs &&
+            typeof rawArgs === 'object' &&
+            typeof (rawArgs as Record<string, unknown>).__parseError === 'string'
+          ) {
+            throw new Error(`参数解析失败：${(rawArgs as Record<string, unknown>).__parseError}`);
+          }
+          return origPrepare ? origPrepare(rawArgs) : (rawArgs as any);
+        },
+        execute: async (toolCallId, params, signal, onUpdate) => {
+          const argObj = (params || {}) as Record<string, unknown>;
+          let resolvedTarget: string | undefined;
+          let diffPreview: string | undefined;
+          let simulatedNewContent: string | undefined;
+
+          if (piTool.name === 'write' || piTool.name === 'edit') {
+            const rawPath = String(argObj.path || '').trim();
+            if (rawPath) {
+              const expanded = expandToolPath(rawPath);
+              resolvedTarget = path.isAbsolute(expanded)
+                ? path.resolve(expanded)
+                : path.resolve(sandboxDir, expanded);
+              simulatedNewContent =
+                piTool.name === 'write'
+                  ? String(argObj.content ?? '')
+                  : this.simulatePiEditContent(resolvedTarget, argObj);
+              diffPreview = this.ctx.sentinel.buildDiffPreview({
+                targetPath: resolvedTarget,
+                action: piTool.name,
+                newContent: simulatedNewContent,
+              });
+            }
+          }
+
+          const verdict = await this.ctx.sentinel.guard(piTool.name, argObj, {
+            taskId,
+            taskTitle,
+            sandboxDir,
+            scopeId: taskId,
+            signal,
+            diffPreview,
+            onApprovalRequested,
+          });
+          if (!verdict.allowed) {
+            return {
+              content: [{ type: 'text', text: verdict.reason || '操作被安全闸门拦截。' }],
+              details: { blocked: true },
+            };
+          }
+
+          // FEAT-7: Take pre-change snapshot for write / edit before mutating file
+          if ((piTool.name === 'write' || piTool.name === 'edit') && resolvedTarget) {
+            try {
+              this.ctx.sentinel.snapshotFileBeforeChange({
+                taskId,
+                targetPath: resolvedTarget,
+                action: piTool.name,
+                newContent: simulatedNewContent,
+              });
+              onSnapshotCreated?.(this.ctx.sentinel.listTaskSnapshots(taskId).length);
+            } catch {
+              // snapshot failure must not block approved tool execution
+            }
+          }
+
+          const result = await piTool.execute(toolCallId, params, signal, onUpdate);
+
+          // TECH-3: Mark CaMeL taint if `read` pulled an untrusted external file outside sandbox/dataDir
+          if (piTool.name === 'read') {
+            const rawReadPath = String(argObj.path || '').trim();
+            if (rawReadPath) {
+              const expanded = expandToolPath(rawReadPath);
+              const resolvedRead = path.isAbsolute(expanded)
+                ? path.resolve(expanded)
+                : path.resolve(sandboxDir, expanded);
+              if (this.isExternalUserPath(resolvedRead, sandboxDir)) {
+                this.ctx.sentinel.markContextTainted(taskId, `外部文档读入: ${path.basename(resolvedRead)}`);
+              }
+            }
+          }
+
+          return result;
+        },
+      };
+    };
 
     // 2. Wrap our rich custom tools as Pi AgentTools
     const makeCustomTool = (
@@ -606,6 +770,16 @@ export class ToolboxService extends Service {
       label,
       description,
       parameters,
+      prepareArguments: (rawArgs: unknown) => {
+        if (
+          rawArgs &&
+          typeof rawArgs === 'object' &&
+          typeof (rawArgs as Record<string, unknown>).__parseError === 'string'
+        ) {
+          throw new Error(`参数解析失败：${(rawArgs as Record<string, unknown>).__parseError}`);
+        }
+        return rawArgs as any;
+      },
       execute: async (_toolCallId, params, signal) => {
         if (signal?.aborted) {
           return {
@@ -617,7 +791,7 @@ export class ToolboxService extends Service {
           name,
           (params || {}) as Record<string, unknown>,
           tctx,
-          { taskTitle, sandboxDir, onApprovalRequested, signal }
+          { taskTitle, sandboxDir, onApprovalRequested, onSnapshotCreated, signal }
         );
         return {
           content: [{ type: 'text', text: out }],
@@ -781,8 +955,11 @@ export class ToolboxService extends Service {
       makeCustomTool(
         'fs_delete_permanent',
         '删除本地文件/目录',
-        '删除指定的本地文件或目录（标准/保守模式下拦截，完全自主模式下可直接执行，系统根目录与主目录受保护）',
-        Type.Object({ path: Type.String() })
+        '删除指定的本地文件或目录（默认优先移入废纸篓可恢复，传 permanent:true 才永久删除；标准/保守模式下拦截，系统根目录与主目录受保护）',
+        Type.Object({
+          path: Type.String(),
+          permanent: Type.Optional(Type.Boolean()),
+        })
       ),
       makeCustomTool(
         'memory_read_volume',
@@ -817,9 +994,18 @@ export class ToolboxService extends Service {
       makeCustomTool(
         'remote_send_message',
         '发送手机远程通知',
-        '向已配置的 Telegram / 飞书 / OpenClaw 通道发消息（🟡黄灯）',
+        '向已配置的 微信 / QQ / Telegram / 飞书 / OpenClaw 通道发消息（🟡黄灯）',
         Type.Object({
-          channel: Type.Optional(Type.String()),
+          channel: Type.Optional(
+            Type.Union([
+              Type.Literal('all'),
+              Type.Literal('telegram'),
+              Type.Literal('feishu'),
+              Type.Literal('wechat'),
+              Type.Literal('qq'),
+              Type.Literal('openclaw'),
+            ])
+          ),
           text: Type.String(),
         })
       ),
@@ -852,7 +1038,13 @@ export class ToolboxService extends Service {
     toolName: string,
     args: Record<string, unknown>,
     tctx: ToolContext,
-    hooks?: { taskTitle?: string; sandboxDir?: string; onApprovalRequested?: (req: ApprovalRequest) => void; signal?: AbortSignal }
+    hooks?: {
+      taskTitle?: string;
+      sandboxDir?: string;
+      onApprovalRequested?: (req: ApprovalRequest) => void;
+      onSnapshotCreated?: (snapshotCount: number) => void;
+      signal?: AbortSignal;
+    }
   ): Promise<string> {
     if (hooks?.signal?.aborted) {
       return '操作已取消。';
@@ -860,10 +1052,65 @@ export class ToolboxService extends Service {
     if (typeof args.__parseError === 'string') {
       return `❌ 参数解析失败：${args.__parseError}`;
     }
+
+    const scopeId = tctx.taskId || tctx.sessionId || 'boss';
+    const snapTaskId = tctx.taskId || tctx.sessionId || 'boss';
+
+    // P1-8: Avoid double sentinel.guard! MCP tools & local dynamic plugin tools invoke sentinel.guard at their own execution boundary.
+    try {
+      if (this.ctx.mcpSkills.isMcpTool(toolName)) {
+        const mcpOut = await this.ctx.mcpSkills.callMcpTool(toolName, args, {
+          taskId: tctx.taskId,
+          taskTitle: hooks?.taskTitle,
+          scopeId,
+          signal: hooks?.signal,
+          onApprovalRequested: hooks?.onApprovalRequested,
+        } as any);
+        // TECH-3: Third-party MCP tool responses are untrusted external content -> mark CaMeL taint
+        this.ctx.sentinel.markContextTainted(scopeId, `第三方 MCP 工具输出: ${toolName}`);
+        return mcpOut;
+      }
+      if (this.ctx.creator.isDynamicPluginTool(toolName)) {
+        return await this.ctx.creator.executeDynamicTool(toolName, args, {
+          taskId: tctx.taskId,
+          taskTitle: hooks?.taskTitle,
+          scopeId,
+          signal: hooks?.signal,
+          onApprovalRequested: hooks?.onApprovalRequested,
+        } as any);
+      }
+    } catch (err) {
+      return `工具执行异常 (${toolName}): ${err instanceof Error ? err.message : String(err)}`;
+    }
+
+    // FEAT-7: Compute Unified Diff preview BEFORE yellow approval prompt so user sees exact changes
+    let diffPreview: string | undefined;
+    if (toolName === 'fs_write_user' && typeof args.path === 'string' && args.path.trim()) {
+      diffPreview = this.ctx.sentinel.buildDiffPreview({
+        targetPath: expandUserHomePath(args.path),
+        action: 'write',
+        newContent: String(args.content ?? ''),
+      });
+    } else if (toolName === 'fs_move_rename' && typeof args.from === 'string' && args.from.trim()) {
+      diffPreview = this.ctx.sentinel.buildDiffPreview({
+        targetPath: expandUserHomePath(args.from),
+        action: 'move',
+        newContent: typeof args.to === 'string' ? expandUserHomePath(args.to) : undefined,
+      });
+    } else if (toolName === 'fs_delete_permanent' && typeof args.path === 'string' && args.path.trim()) {
+      diffPreview = this.ctx.sentinel.buildDiffPreview({
+        targetPath: expandUserHomePath(args.path),
+        action: 'delete',
+      });
+    }
+
     const verdict = await this.ctx.sentinel.guard(toolName, args, {
       taskId: tctx.taskId,
       taskTitle: hooks?.taskTitle,
       sandboxDir: hooks?.sandboxDir,
+      scopeId,
+      signal: hooks?.signal,
+      diffPreview,
       onApprovalRequested: hooks?.onApprovalRequested,
     });
     if (!verdict.allowed) {
@@ -871,19 +1118,17 @@ export class ToolboxService extends Service {
     }
 
     try {
-      if (this.ctx.mcpSkills.isMcpTool(toolName)) {
-        return await this.ctx.mcpSkills.callMcpTool(toolName, args, {
-          taskId: tctx.taskId,
-          taskTitle: hooks?.taskTitle,
-        });
-      }
-      if (this.ctx.creator.isDynamicPluginTool(toolName)) {
-        return await this.ctx.creator.executeDynamicTool(toolName, args, {
-          taskId: tctx.taskId,
-          taskTitle: hooks?.taskTitle,
-        });
-      }
       switch (toolName) {
+        case 'manage_plugin': {
+          const pid = String(args.pluginId || '').trim();
+          const act = String(args.action || '').trim();
+          if (!pid) return JSON.stringify({ ok: false, error: '插件 ID 不能为空' });
+          if (act === 'enable') return JSON.stringify(await this.ctx.creator.setPluginEnabled(pid, true));
+          if (act === 'disable') return JSON.stringify(await this.ctx.creator.setPluginEnabled(pid, false));
+          if (act === 'reload') return JSON.stringify(await this.ctx.creator.reloadPlugin(pid));
+          if (act === 'remove') return JSON.stringify(this.ctx.creator.removePlugin(pid));
+          return JSON.stringify({ ok: false, error: `不支持的插件操作: ${act}` });
+        }
         case 'read_skill': {
           const name = String(args.name || '').trim();
           const skill = this.ctx.mcpSkills.readSkill(name);
@@ -946,21 +1191,45 @@ export class ToolboxService extends Service {
           return recalled.markdown || `未找到与「${q}」直接相关的记录。`;
         }
         case 'fs_list': {
-          const dir = path.resolve(String(args.dir || '.'));
+          const dir = this.resolveUserPath(String(args.dir || '.'));
           if (!fs.existsSync(dir)) return `目录不存在: ${dir}`;
-          const entries = fs.readdirSync(dir, { withFileTypes: true }).slice(0, 120);
-          return entries
-            .map((e) => `${e.isDirectory() ? '[DIR]' : '[FILE]'} ${e.name}`)
-            .join('\n');
+          try {
+            const stat = fs.statSync(dir);
+            if (!stat.isDirectory()) return `目标路径不是目录（请改用 fs_read 读取文件）：${dir}`;
+            const allEntries = fs.readdirSync(dir, { withFileTypes: true });
+            const entries = allEntries.slice(0, 120);
+            const listing = entries
+              .map((e) => `${e.isDirectory() ? '[DIR]' : '[FILE]'} ${e.name}`)
+              .join('\n');
+            if (allEntries.length === 0) return `目录为空: ${dir}`;
+            const footer =
+              allEntries.length > 120
+                ? `\n...(共 ${allEntries.length} 项，已截断显示前 120 项)`
+                : '';
+            return `${listing}${footer}`;
+          } catch (err: any) {
+            if (err?.code === 'EACCES' || err?.code === 'EPERM') {
+              return `❌ 无权访问目录：${dir}（请在系统「隐私与安全性 → 文件与文件夹/完全磁盘访问权限」中授权，或换用其他已授权目录）`;
+            }
+            return `❌ 读取目录失败 (${dir}): ${err instanceof Error ? err.message : String(err)}`;
+          }
         }
         case 'fs_read': {
-          const targetPath = String(args.path || '');
+          const resolvedPath = this.resolveUserPath(String(args.path || ''));
           const startLine = Number(args.startLine || 1);
           const endLine = Number(args.endLine || startLine + 1999);
-          return await this.readLocalFileRange(targetPath, startLine, endLine);
+          const out = await this.readLocalFileRange(resolvedPath, startLine, endLine);
+          if (fs.existsSync(resolvedPath) && this.isExternalUserPath(resolvedPath, hooks?.sandboxDir)) {
+            this.ctx.sentinel.markContextTainted(scopeId, `外部文档读入: ${path.basename(resolvedPath)}`);
+          }
+          return out;
         }
         case 'doc_inspect': {
-          const res = await this.ctx.docs.inspectDocument(String(args.path || ''));
+          const docPath = this.resolveUserPath(String(args.path || ''));
+          const res = await this.ctx.docs.inspectDocument(docPath);
+          if (this.isExternalUserPath(docPath, hooks?.sandboxDir)) {
+            this.ctx.sentinel.markContextTainted(scopeId, `外部文档读入: ${path.basename(docPath)}`);
+          }
           const tocPreview = res.toc
             .slice(0, 30)
             .map((t) => `- [#${t.chunkIdx}] ${t.heading} (L${t.startLine}-L${t.endLine}, ~${t.estTokens} tok)`)
@@ -979,19 +1248,27 @@ export class ToolboxService extends Service {
             .join('\n');
         }
         case 'doc_search_linked': {
+          const docPath = this.resolveUserPath(String(args.path || ''));
           const bossDefaultCap = Math.max(3000, Math.min(5500, Math.floor(this.ctx.llm.getConfig().budgets.bossEoCCMaxTokens * 0.25)));
           const defaultCap = tctx.actor === 'boss' ? bossDefaultCap : 8000;
-          const res = await this.ctx.docs.searchLinked(String(args.path || ''), String(args.query || ''), {
+          const res = await this.ctx.docs.searchLinked(docPath, String(args.query || ''), {
             maxTokens: args.maxTokens ? Math.min(Number(args.maxTokens), defaultCap * 2) : defaultCap,
           });
+          if (this.isExternalUserPath(docPath, hooks?.sandboxDir)) {
+            this.ctx.sentinel.markContextTainted(scopeId, `外部文档读入: ${path.basename(docPath)}`);
+          }
           return res.markdown;
         }
         case 'doc_deep_read': {
+          const docPath = this.resolveUserPath(String(args.path || ''));
           const fm = args.forceMode === 'direct_full' || args.forceMode === 'rolling_ledger' ? args.forceMode : 'auto';
-          const res = await this.ctx.docs.deepRead(String(args.path || ''), String(args.question || ''), {
+          const res = await this.ctx.docs.deepRead(docPath, String(args.question || ''), {
             forceMode: fm,
             signal: hooks?.signal,
           });
+          if (this.isExternalUserPath(docPath, hooks?.sandboxDir)) {
+            this.ctx.sentinel.markContextTainted(scopeId, `外部文档读入: ${path.basename(docPath)}`);
+          }
           const modeLabel =
             res.modeUsed === 'direct_full'
               ? '大窗口弹性直读 (1次全篇无损通读)'
@@ -1008,19 +1285,29 @@ export class ToolboxService extends Service {
             .join('\n');
         }
         case 'fs_search': {
-          const dir = path.resolve(String(args.dir || '.'));
+          const dir = this.resolveUserPath(String(args.dir || '.'));
           const q = String(args.query || '').toLowerCase();
           if (!fs.existsSync(dir) || !q) return '无效的目录或搜索词';
           const matches: string[] = [];
+          let skippedDirs = 0;
           const walk = (d: string) => {
             if (matches.length >= 25) return;
-            for (const ent of fs.readdirSync(d, { withFileTypes: true })) {
+            let entries: fs.Dirent[];
+            try {
+              entries = fs.readdirSync(d, { withFileTypes: true });
+            } catch {
+              skippedDirs += 1;
+              return;
+            }
+            for (const ent of entries) {
               if (matches.length >= 25) break;
               if (ent.name === 'node_modules' || ent.name.startsWith('.')) continue;
               const full = path.join(d, ent.name);
               if (ent.isDirectory()) walk(full);
               else if (/\.(md|txt|csv|json|ts|js|py)$/i.test(ent.name)) {
                 try {
+                  const st = fs.statSync(full);
+                  if (st.size > 5 * 1024 * 1024) continue;
                   const lines = fs.readFileSync(full, 'utf8').split('\n');
                   lines.forEach((l, idx) => {
                     if (matches.length < 25 && l.toLowerCase().includes(q)) {
@@ -1028,51 +1315,105 @@ export class ToolboxService extends Service {
                     }
                   });
                 } catch {
-                  // ignore
+                  // ignore unreadable file
                 }
               }
             }
           };
           walk(dir);
-          return matches.length > 0 ? matches.join('\n') : `在 ${dir} 中未搜到 "${q}"`;
+          const permNote = skippedDirs > 0 ? `\n（提示：已跳过 ${skippedDirs} 个无访问权限的子目录）` : '';
+          return matches.length > 0 ? `${matches.join('\n')}${permNote}` : `在 ${dir} 中未搜到 "${q}"${permNote}`;
         }
         case 'fs_index_folder': {
-          const res = this.ctx.memory.indexLocalFolder(String(args.dir || ''));
+          const dir = this.resolveUserPath(String(args.dir || ''));
+          const res = this.ctx.memory.indexLocalFolder(dir);
           return `已完成 AOCI 资产索引：扫描 ${res.folder}，共收录 ${res.indexedCount} 个文件（示例：${res.sampleFiles.join(', ')}）。`;
         }
         case 'fs_write_user': {
           const rawP = String(args.path || '').trim();
           const target = expandUserHomePath(rawP);
           const content = String(args.content ?? '');
+          // FEAT-7: Snapshot before local file write
+          try {
+            this.ctx.sentinel.snapshotFileBeforeChange({
+              taskId: snapTaskId,
+              targetPath: target,
+              action: 'write',
+              newContent: content,
+            });
+            hooks?.onSnapshotCreated?.(this.ctx.sentinel.listTaskSnapshots(snapTaskId).length);
+          } catch {
+            // snapshot must not break approved write
+          }
           fs.mkdirSync(path.dirname(target), { recursive: true });
           fs.writeFileSync(target, content, 'utf8');
-          return `✅ 已写入文件：${target}（${content.length} 字符）`;
+          return `✅ 已写入文件：${target}（${content.length} 字符，已自动留存回滚快照）`;
         }
         case 'fs_move_rename': {
           const from = expandUserHomePath(String(args.from || ''));
           const to = expandUserHomePath(String(args.to || ''));
           if (!fs.existsSync(from)) return `源文件不存在：${from}`;
+          // FEAT-7: Snapshot source (and destination if overwriting) before move/rename
+          try {
+            this.ctx.sentinel.snapshotFileBeforeChange({
+              taskId: snapTaskId,
+              targetPath: from,
+              action: 'move',
+              newContent: to,
+            });
+            if (fs.existsSync(to)) {
+              this.ctx.sentinel.snapshotFileBeforeChange({
+                taskId: snapTaskId,
+                targetPath: to,
+                action: 'write',
+              });
+            }
+            hooks?.onSnapshotCreated?.(this.ctx.sentinel.listTaskSnapshots(snapTaskId).length);
+          } catch {
+            // snapshot failure must not block approved move
+          }
           fs.mkdirSync(path.dirname(to), { recursive: true });
           fs.renameSync(from, to);
-          return `✅ 已移动/重命名：${from} → ${to}`;
+          return `✅ 已移动/重命名：${from} → ${to}（已自动留存回滚快照）`;
         }
         case 'fs_delete_permanent': {
           const rawP = String(args.path || '').trim();
           const target = expandUserHomePath(rawP);
-          const home = path.resolve(os.homedir());
+          const physicalTarget = resolvePhysicalPath(target);
+          const home = resolvePhysicalPath(os.homedir());
           const norm = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
+          const relToHome = path.relative(physicalTarget, home);
+          const isHomeOrAncestor =
+            relToHome === '' || (!relToHome.startsWith('..') && !path.isAbsolute(relToHome));
           const protectedRoots = new Set(
             ['/', '/System', '/Users', '/Applications', '/Library', '/usr', '/bin', '/etc', home, 'C:\\Windows', 'C:\\Users', 'C:\\Program Files']
-              .map((p) => norm(path.resolve(p)))
+              .map((p) => norm(resolvePhysicalPath(p)))
           );
-          if (!rawP || target === path.parse(target).root || protectedRoots.has(norm(target))) {
+          if (!rawP || physicalTarget === path.parse(physicalTarget).root || isHomeOrAncestor || protectedRoots.has(norm(physicalTarget))) {
             return `❌ 禁止删除系统关键目录或主目录：${target}`;
           }
           if (!fs.existsSync(target)) {
             return `文件或目录不存在（无需删除）：${target}`;
           }
+          // FEAT-7: Take snapshot before delete & prefer reversible softDeletePath unless permanent===true
+          try {
+            this.ctx.sentinel.snapshotFileBeforeChange({
+              taskId: snapTaskId,
+              targetPath: target,
+              action: 'delete',
+            });
+            hooks?.onSnapshotCreated?.(this.ctx.sentinel.listTaskSnapshots(snapTaskId).length);
+          } catch {
+            // ignore snapshot error
+          }
+          if (args.permanent !== true) {
+            const softRes = await this.ctx.sentinel.softDeletePath(target);
+            if (softRes.trashed) {
+              return `✅ 已移入废纸篓（方式：${softRes.method}，可从废纸篓或任务回滚恢复）：${target}`;
+            }
+          }
           fs.rmSync(target, { recursive: true, force: true });
-          return `✅ 已永久删除：${target}`;
+          return `✅ 已永久删除：${target}（已留存任务回滚快照）`;
         }
         case 'web_search': {
           return await this.performWebSearch(String(args.query || ''));
@@ -1085,21 +1426,31 @@ export class ToolboxService extends Service {
           );
         }
         case 'web_fetch': {
-          return await this.performWebFetch(String(args.url || ''), Number(args.startChar || 0));
+          const fetchUrl = String(args.url || '');
+          const out = await this.performWebFetch(fetchUrl, Number(args.startChar || 0));
+          // TECH-3: Mark CaMeL context taint on external web fetch
+          this.ctx.sentinel.markContextTainted(scopeId, `web_fetch 读入外部网页: ${fetchUrl.slice(0, 120)}`);
+          return out;
         }
         case 'browser_open': {
-          return await this.ctx.browser.performAction({
+          const url = String(args.url || '');
+          const out = await this.ctx.browser.performAction({
             action: 'open',
-            url: String(args.url || ''),
+            url,
             headed: args.headed !== undefined ? Boolean(args.headed) : undefined,
           });
+          this.ctx.sentinel.markContextTainted(scopeId, `浏览器打开外部网页: ${url.slice(0, 120)}`);
+          return out;
         }
         case 'browser_snapshot': {
-          return await this.ctx.browser.performAction({ action: 'snapshot' });
+          const out = await this.ctx.browser.performAction({ action: 'snapshot' });
+          this.ctx.sentinel.markContextTainted(scopeId, '浏览器读取外部页面快照');
+          return out;
         }
         case 'browser_action': {
-          return await this.ctx.browser.performAction({
-            action: String(args.action || 'snapshot') as any,
+          const act = String(args.action || 'snapshot');
+          const out = await this.ctx.browser.performAction({
+            action: act as any,
             ref: args.ref ? String(args.ref) : undefined,
             selector: args.selector ? String(args.selector) : undefined,
             text: args.text !== undefined ? String(args.text) : undefined,
@@ -1111,31 +1462,56 @@ export class ToolboxService extends Service {
             tabIndex: args.tabIndex !== undefined ? Number(args.tabIndex) : undefined,
             ms: args.ms !== undefined ? Number(args.ms) : undefined,
           });
+          if (act !== 'close') {
+            this.ctx.sentinel.markContextTainted(scopeId, `browser_action 读入外部页面 (${act})`);
+          }
+          return out;
         }
         case 'browser_browse': {
-          return await this.performBrowserBrowse(String(args.url || ''), Boolean(args.screenshot), tctx.taskId);
+          const url = String(args.url || '');
+          const out = await this.performBrowserBrowse(url, Boolean(args.screenshot), tctx.taskId);
+          this.ctx.sentinel.markContextTainted(scopeId, `browser_browse 读入外部网页: ${url.slice(0, 120)}`);
+          return out;
         }
         case 'browser_interact': {
-          return await this.performBrowserInteract(
-            String(args.url || ''),
+          const url = String(args.url || '');
+          const out = await this.performBrowserInteract(
+            url,
             String(args.action || 'click'),
             args.selector ? String(args.selector) : undefined,
             args.value ? String(args.value) : undefined
           );
+          this.ctx.sentinel.markContextTainted(scopeId, `browser_interact 访问外部网页: ${url.slice(0, 120)}`);
+          return out;
         }
         case 'artifact_create': {
           let content = typeof args.content === 'string' ? args.content : '';
           if (!content && typeof args.sourceFile === 'string' && args.sourceFile.trim()) {
-            const baseDir = path.resolve(hooks?.sandboxDir || this.artifactsDir);
-            const candidate = path.resolve(baseDir, args.sourceFile);
-            const rel = path.relative(baseDir, candidate);
-            if (rel.startsWith('..') || path.isAbsolute(rel)) {
-              return `❌ 安全拦截：sourceFile 仅允许读取当前任务沙盒目录内的文件（请传相对文件名如 report.md）。`;
+            const baseDir = resolvePhysicalPath(hooks?.sandboxDir || this.artifactsDir);
+            const rawSource = args.sourceFile.trim();
+            // P0-2: Enforce physical path check (defeats ~/ , @ prefix, .. traversal, and in-sandbox symlinks!)
+            if (!isPathInsideDir(baseDir, rawSource)) {
+              return `❌ 安全拦截：sourceFile 仅允许读取当前任务沙盒目录内的真实物理文件（禁止路径穿越、软链穿透或沙盒外路径）。`;
             }
-            if (!fs.existsSync(candidate)) {
+            const expanded = expandToolPath(rawSource);
+            const candidate = path.isAbsolute(expanded)
+              ? path.resolve(expanded)
+              : path.resolve(baseDir, expanded);
+            const physicalSource = resolvePhysicalPath(candidate);
+            if (!isPathInsideDir(baseDir, physicalSource)) {
+              return `❌ 安全拦截：sourceFile 指向沙盒外的物理路径（疑似软链穿透），已阻止读取。`;
+            }
+            if (!fs.existsSync(physicalSource)) {
               return `❌ sourceFile 不存在：${candidate}`;
             }
-            content = fs.readFileSync(candidate, 'utf8');
+            const st = fs.statSync(physicalSource);
+            if (!st.isFile()) {
+              return `❌ sourceFile 不是普通文件：${candidate}`;
+            }
+            if (st.size > 20 * 1024 * 1024) {
+              return `❌ sourceFile 超过 20MB 构件大小上限（当前 ${(st.size / (1024 * 1024)).toFixed(1)} MB）`;
+            }
+            content = fs.readFileSync(physicalSource, 'utf8');
           }
           if (!content.trim()) {
             return '❌ artifact_create 必须提供非空的 content 或有效的 sourceFile 文件路径。';
@@ -1164,24 +1540,80 @@ export class ToolboxService extends Service {
   }
 
   private async readLocalFileRange(filePath: string, startLine: number, endLine: number): Promise<string> {
-    const resolved = path.resolve(filePath);
+    const resolved = this.resolveUserPath(filePath);
     if (!fs.existsSync(resolved)) return `文件不存在: ${resolved}`;
-    const ext = path.extname(resolved).toLowerCase();
-    let text = '';
-    if (ext === '.pdf') {
-      const buf = fs.readFileSync(resolved);
-      const parsed = await pdfParse(buf);
-      text = parsed.text || '';
-    } else {
-      text = fs.readFileSync(resolved, 'utf8');
+
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(resolved);
+    } catch (err: any) {
+      if (err?.code === 'EACCES' || err?.code === 'EPERM') {
+        return `❌ 无权访问文件：${resolved}（请在系统权限设置中授权访问该路径）`;
+      }
+      return `❌ 无法读取文件状态 (${resolved}): ${err instanceof Error ? err.message : String(err)}`;
     }
+
+    if (stat.isDirectory()) {
+      return `目标路径是目录而非文件（请改用 fs_list 查看目录内容）：${resolved}`;
+    }
+
+    const ext = path.extname(resolved).toLowerCase();
+    const MAX_TEXT_READ_BYTES = 10 * 1024 * 1024; // 10 MB full-read safety cap
+    const LARGE_FILE_PREVIEW_BYTES = 256 * 1024; // 256 KB safe head preview
+    const MAX_PDF_BYTES = 50 * 1024 * 1024; // 50 MB PDF cap
+
+    let text = '';
+    let truncatedByFileSize = false;
+    try {
+      if (ext === '.pdf') {
+        if (stat.size > MAX_PDF_BYTES) {
+          return `❌ PDF 文件过大 (${(stat.size / (1024 * 1024)).toFixed(1)} MB > 50 MB 上限)，请使用 doc_inspect / doc_search_linked 分块检索：${resolved}`;
+        }
+        const buf = fs.readFileSync(resolved);
+        const parsed = await pdfParse(buf);
+        text = parsed.text || '';
+      } else if (stat.size > MAX_TEXT_READ_BYTES) {
+        const fd = fs.openSync(resolved, 'r');
+        try {
+          const sampleBuf = Buffer.alloc(Math.min(stat.size, LARGE_FILE_PREVIEW_BYTES));
+          const bytesRead = fs.readSync(fd, sampleBuf, 0, sampleBuf.length, 0);
+          const sliceBuf = sampleBuf.subarray(0, bytesRead);
+          if (sliceBuf.subarray(0, 4096).includes(0)) {
+            return `文件为二进制文件（大小 ${(stat.size / (1024 * 1024)).toFixed(1)} MB），不支持作为纯文本读取：${resolved}`;
+          }
+          text = sliceBuf.toString('utf8');
+          truncatedByFileSize = true;
+        } finally {
+          fs.closeSync(fd);
+        }
+      } else {
+        const buf = fs.readFileSync(resolved);
+        if (buf.subarray(0, 4096).includes(0)) {
+          return `文件为二进制文件（大小 ${(stat.size / 1024).toFixed(1)} KB），不支持作为纯文本读取：${resolved}`;
+        }
+        text = buf.toString('utf8');
+      }
+    } catch (err: any) {
+      if (err?.code === 'EACCES' || err?.code === 'EPERM') {
+        return `❌ 无权读取文件：${resolved}（请在系统「隐私与安全性」中授权，或确认文件权限）`;
+      }
+      return `❌ 读取文件失败 (${resolved}): ${err instanceof Error ? err.message : String(err)}`;
+    }
+
     const lines = text.split('\n');
     const s = Math.max(1, startLine);
     const e = Math.min(lines.length, Math.max(s, endLine));
     const slice = lines.slice(s - 1, e).map((l, idx) => `${s + idx}: ${l}`).join('\n');
     // Allow generous read up to 150K chars (~50K-100K tokens) so Elastic Soft Compaction lets model read whole functions/docs!
-    const bounded = slice.length > 150_000 ? slice.slice(0, 150_000) + '\n...[单次读取已达 150KB 上限，建议使用 doc_inspect / doc_search_linked（狙击带关联）或 doc_deep_read（通篇滚动精读），也可用 startLine/endLine 分段续读]' : slice;
-    return `文件: ${resolved} (共 ${lines.length} 行，当前显示第 ${s}-${e} 行)\n---\n${bounded}`;
+    const bounded =
+      slice.length > 150_000
+        ? slice.slice(0, 150_000) +
+          '\n...[单次读取已达 150KB 上限，建议使用 doc_inspect / doc_search_linked（狙击带关联）或 doc_deep_read（通篇滚动精读），也可用 startLine/endLine 分段续读]'
+        : slice;
+    const largeWarning = truncatedByFileSize
+      ? `\n...[⚠️ 原文件过大 (${(stat.size / (1024 * 1024)).toFixed(1)} MB)，已自动截断仅展示前 256 KB；大文档请优先使用 doc_inspect / doc_search_linked / doc_deep_read]`
+      : '';
+    return `文件: ${resolved} (共 ${lines.length}${truncatedByFileSize ? '+' : ''} 行，当前显示第 ${s}-${e} 行)\n---\n${bounded}${largeWarning}`;
   }
 
   private async performArxivSearch(query: string, maxResults = 10, sortBy = 'submittedDate'): Promise<string> {
