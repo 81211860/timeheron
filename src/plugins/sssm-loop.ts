@@ -60,7 +60,7 @@ function buildWorkerSystemPrompt(sandboxDir: string): string {
    - 查全网新闻与中文/英文资料用 \`web_search\`；需要算数据、处理文件、生成图表或脚本时用沙盒 \`bash\`（支持 python3 / node / shell）。
 3. **智能读大文件（按大小与信噪比选最优策略）**：
    - 遇到大于 20KB 的大文件（PDF / 合同 / 长篇小说 / 财报 / 超大日志），**首选 \`doc_inspect\` 毫秒摸底目录与估算 token 数**；
-   - **低信噪比查特定信息**：用 \`doc_search_linked\` 毫秒狙击并自动带出术语定义、相邻段和跨章交叉引用条款；
+   - **低信噪比查特定信息**：用 \`doc_search_linked\` 毫秒狙击并自动带出术语定义、相邻段和跨章交叉引用条款；若要跨多份本地授权文件夹文档找线索，直接用 \`doc_search_knowledge\` 做纯本地全文检索；
    - **必须通读全篇、找上下半部因果/伏笔/矛盾**：直接调用 \`doc_deep_read\`（系统会根据当前模型上限自动在“大窗口弹性直读”和“带前情账本滚动精读+双向回翻原文”间选最优路线，不消耗你的步数配额！）。
    - 普通中小文件或代码函数直接 \`fs_read\` 一次读完，后台会自动完成软压缩卸货。
 4. **必须交付正式构件**：只要任务要求“整理报告 / 对比表 / 文档 / 网页”，务必调用 \`artifact_create\` 保存正式交付物，且严禁重复创建同名构件。报告请写得**凝练有干货（1,500～3,000 字左右，结构清晰、带真实数据与原链接即可，切忌注水冗长拖慢生成速度）**；既可直接传入 \`content\`，也可先用 \`bash\` 用**相对路径**写入当前沙盒目录（如 \`cat << 'EOF' > report.md\`，**严禁写到 \`/tmp/\`**）再调用 \`artifact_create({ title, kind, filename, sourceFile: 'report.md' })\` 提交。
@@ -149,14 +149,6 @@ function emptyUsage() {
     totalTokens: 0,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
   };
-}
-
-function hasActionablePitfalls(failedApproaches?: string): boolean {
-  if (!failedApproaches) return false;
-  const clean = failedApproaches.replace(/[\s\-•*·：:（）()]/g, '').toLowerCase();
-  if (clean.length < 12) return false;
-  if (/^(无|暂无|没有|none|n\/a|nil|无失败路线|无明显踩坑)$/.test(clean)) return false;
-  return true;
 }
 
 export class SssmLoopService extends Service {
@@ -1220,13 +1212,7 @@ ${snippetText.slice(-9000)}`;
         hooks.onUpdate({ latestHandover: finalBrief });
       }
 
-      // TECH-5: AWM + EvoSkill async skill draft distillation (strictly non-blocking!)
       const effectiveBrief = finalBrief || currentHandover;
-      if (verdict.verified && (currentStep >= 5 || hasActionablePitfalls(effectiveBrief?.failedApproaches))) {
-        void this.distillSkillDraftAsync(task, effectiveBrief, currentStep).catch((err) => {
-          console.warn('[TECH-5 SkillDistill] async distillation skipped:', err instanceof Error ? err.message : err);
-        });
-      }
 
       const rawSummary = verdict.userFacingSummary || candidateAnswer || '';
       const helpfulSummary =
@@ -1244,80 +1230,6 @@ ${snippetText.slice(-9000)}`;
       unsub();
       hooks.signal.removeEventListener('abort', onAbort);
       this.ctx.sentinel.clearContextTaint(task.id);
-    }
-  }
-
-  /**
-   * TECH-5: AWM + EvoSkill background distillation of parameterized reusable `SKILL.md` drafts
-   * after complex verified tasks (>= 5 steps or containing real pitfalls). Never blocks task return.
-   */
-  private async distillSkillDraftAsync(
-    task: TaskRecord,
-    brief: HandoverBrief | undefined,
-    stepsUsed: number
-  ): Promise<void> {
-    const prompt = `你是 TimeHeron 的 AWM + EvoSkill 技能沉淀器。
-一个复杂任务刚刚高质量验收通过（执行了 ${stepsUsed} 步）。请判断该任务是否具备**可参数化复用**的工作流价值（例如：固定调研流程、数据处理/生成模板、特定工具链避坑经验）。
-如果值得沉淀，请提炼为一份参数化、去硬编码、简洁可复用的 \`SKILL.md\` 技能草稿；如果只是一次性琐碎问答，则 \`worthSaving: false\`。
-
-## 任务标题
-${task.title}
-
-## 任务目标
-${task.goal.slice(0, 1200)}
-
-## 最终交接与避坑记录
-${(brief?.rawMarkdown || task.summary || '').slice(0, 3200)}
-
-只输出严格 JSON：
-{
-  "worthSaving": true/false,
-  "name": "kebab-case-skill-name（仅小写字母、数字和短横线，3-32字符）",
-  "description": "一句话说明何时触发此技能",
-  "bodyMarkdown": "# 技能标题\\n\\n## 适用场景与输入参数\\n...\\n\\n## 标准执行步骤\\n1. ...\\n\\n## 避坑与校验清单\\n- ..."
-}`;
-
-    const res = await this.ctx.llm.streamChat({
-      role: 'librarian',
-      messages: [{ role: 'user', content: prompt }],
-      temperature: 0.2,
-      maxTokens: 1600,
-    });
-
-    const parsed = extractJson<{
-      worthSaving?: boolean;
-      name?: string;
-      description?: string;
-      bodyMarkdown?: string;
-    }>(res.content);
-
-    if (!parsed?.worthSaving || !parsed.name || !parsed.bodyMarkdown) return;
-    const safeName = parsed.name
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9-]+/g, '-')
-      .replace(/^-+|-+$/g, '')
-      .slice(0, 40);
-    const body = parsed.bodyMarkdown.trim();
-    const desc = (parsed.description || `${task.title} 可复用技能草稿`).trim();
-    if (!safeName || body.length < 80) return;
-
-    const ideasSvc = (this.ctx as any).ideas;
-    if (ideasSvc && typeof ideasSvc.proposeSkillDraft === 'function') {
-      await Promise.resolve(
-        ideasSvc.proposeSkillDraft({
-          name: safeName,
-          description: desc,
-          bodyMarkdown: body,
-          sourceTaskTitle: task.title,
-        })
-      );
-      return;
-    }
-
-    const mcpSkillsSvc = (this.ctx as any).mcpSkills;
-    if (mcpSkillsSvc && typeof mcpSkillsSvc.saveSkillDraft === 'function') {
-      await Promise.resolve(mcpSkillsSvc.saveSkillDraft(safeName, desc, body));
     }
   }
 

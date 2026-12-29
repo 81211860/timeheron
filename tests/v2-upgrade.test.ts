@@ -3,9 +3,13 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import JSZip from 'jszip';
 import { bootMuseKernel } from '../src/kernel.js';
+import { DocEngineService } from '../src/plugins/doc-engine.js';
+import { SqliteMemoryStore } from '../src/plugins/memory-store.js';
+import type { TaskRecord } from '../src/types.js';
 import { isRealLoopbackRemote, startTimeHeronServer } from '../src/server.js';
 import { isPathInsideDir } from '../src/plugins/sentinel-gate.js';
 
@@ -106,6 +110,22 @@ async function createSampleXlsx(filePath: string): Promise<void> {
   </sheetData>
 </worksheet>`
   );
+  const buf = await zip.generateAsync({ type: 'nodebuffer' });
+  fs.writeFileSync(filePath, buf);
+}
+
+async function createSamplePptx(filePath: string, slideTexts: string[]): Promise<void> {
+  const zip = new JSZip();
+  slideTexts.forEach((txt, idx) => {
+    const escaped = txt.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+    zip.file(
+      `ppt/slides/slide${idx + 1}.xml`,
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>${escaped}</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld>
+</p:sld>`
+    );
+  });
   const buf = await zip.generateAsync({ type: 'nodebuffer' });
   fs.writeFileSync(filePath, buf);
 }
@@ -346,7 +366,7 @@ test('P0-6: graceful server shutdown with an active open SSE connection complete
   }
 });
 
-test('FEAT-2: Local MCP Server (POST /mcp) enforces loopback + Bearer token, exposes 5 tools and runs memory_search', async () => {
+test('FEAT-2: Local MCP Server enforces loopback, Bearer token and doc_search_linked file permissions', async () => {
   const tmp = makeTempDir('timeheron-v2-feat2-');
   const srv = await startTimeHeronServer({ host: '127.0.0.1', port: 0, dataDir: tmp });
   try {
@@ -420,23 +440,55 @@ test('FEAT-2: Local MCP Server (POST /mcp) enforces loopback + Bearer token, exp
     const callJson = (await callResp.json()) as any;
     assert.ok(Array.isArray(callJson.result?.content));
     assert.equal(callJson.result?.isError, undefined);
+
+    const searchFile = async (file: string) => {
+      const response = await fetch(`${srv.url}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg0.token}` },
+        body: JSON.stringify({
+          jsonrpc: '2.0', id: 4, method: 'tools/call',
+          params: { name: 'doc_search_linked', arguments: { path: file, query: 'invoice' } },
+        }),
+      });
+      assert.equal(response.status, 200);
+      return (await response.json()).result;
+    };
+    const outside = path.join(tmp, 'private');
+    const artifacts = path.join(tmp, 'artifacts');
+    fs.mkdirSync(outside);
+    fs.writeFileSync(path.join(outside, 'invoice.md'), 'invoice private-amount-998');
+    fs.writeFileSync(path.join(artifacts, 'invoice.md'), 'invoice public-amount-345');
+    fs.symlinkSync(outside, path.join(artifacts, 'alias'), 'junction');
+    for (const dir of [outside, path.join(artifacts, 'alias')]) {
+      const denied = await searchFile(path.join(dir, 'invoice.md'));
+      assert.equal(denied.isError, true);
+      assert.match(denied.content[0].text, /不在已授权/);
+      assert.doesNotMatch(denied.content[0].text, /private-amount-998/);
+    }
+    const allowed = await searchFile(path.join(artifacts, 'invoice.md'));
+    assert.match(allowed.content[0].text, /public-amount-345/);
   } finally {
     await srv.stop();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 
-test('FEAT-4: pure-JS jszip document parser extracts real text from .docx and .xlsx files', async () => {
+test('FEAT-4: pure-JS jszip document parser extracts real text from .docx, .xlsx, and .pptx files', async () => {
   const tmp = makeTempDir('timeheron-v2-feat4-');
   const kernel = await bootMuseKernel(tmp);
   try {
     const docxPath = path.join(tmp, 'brief.docx');
     const xlsxPath = path.join(tmp, 'budget.xlsx');
+    const pptxPath = path.join(tmp, 'roadmap.pptx');
     await createSampleDocx(docxPath, [
       'TimeHeron Quarterly Report',
       'Core milestone: Zero-native Office parsing works cleanly.',
     ]);
     await createSampleXlsx(xlsxPath);
+    await createSamplePptx(pptxPath, [
+      'TimeHeron Q2 Deck: Local Full-Text Knowledge Search',
+      'Zero external vector DB required for local FTS5 recall.',
+    ]);
 
     const docxInfo = await kernel.ctx.docs.inspectDocument(docxPath);
     assert.ok(docxInfo.totalChars > 40);
@@ -447,13 +499,18 @@ test('FEAT-4: pure-JS jszip document parser extracts real text from .docx and .x
     assert.ok(xlsxInfo.totalChars > 20);
     const xlsxSearch = await kernel.ctx.docs.searchLinked(xlsxPath, 'TimeHeronLab');
     assert.match(xlsxSearch.markdown, /42800/);
+
+    const pptxInfo = await kernel.ctx.docs.inspectDocument(pptxPath);
+    assert.ok(pptxInfo.totalChars > 20);
+    const pptxSearch = await kernel.ctx.docs.searchLinked(pptxPath, 'Local Full-Text Knowledge Search');
+    assert.match(pptxSearch.markdown, /Local Full-Text Knowledge Search/);
   } finally {
     await kernel.stop();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 
-test('FEAT-6: folder watcher 0-Token hash baseline + change detection and /api/recipes returns 6 recipes', async () => {
+test('FEAT-6: folder watcher initializes 0-Token baseline immediately on creation and detects first change offline', async () => {
   const tmp = makeTempDir('timeheron-v2-feat6-');
   const watchDir = path.join(tmp, 'inbox');
   fs.mkdirSync(watchDir, { recursive: true });
@@ -481,25 +538,21 @@ test('FEAT-6: folder watcher 0-Token hash baseline + change detection and /api/r
     }).then((r) => r.json());
     assert.equal(created.ok, true);
     const ruleId = created.rule.id;
+    // P1: Baseline hash is recorded immediately on creation so first file drop triggers cleanly!
+    assert.ok(created.rule.lastHash && created.rule.lastHash.length >= 16);
 
-    // First run initializes 0-Token baseline
-    const run1 = await fetch(`${srv.url}/api/watchers/${ruleId}/run`, { method: 'POST' }).then((r) => r.json());
-    assert.equal(run1.ok, true);
-    assert.equal(run1.result.baselineInitialized, true);
-    assert.equal(run1.result.changed, false);
+    // Run with no changes -> 0-Token skip
+    const runUnchanged = await fetch(`${srv.url}/api/watchers/${ruleId}/run`, { method: 'POST' }).then((r) => r.json());
+    assert.equal(runUnchanged.ok, true);
+    assert.equal(runUnchanged.result.changed, false);
 
-    // Second run with no changes -> 0-Token skip
-    const run2 = await fetch(`${srv.url}/api/watchers/${ruleId}/run`, { method: 'POST' }).then((r) => r.json());
-    assert.equal(run2.ok, true);
-    assert.equal(run2.result.changed, false);
-
-    // Modify watched folder and test change detection via kernel dryRun (avoids external LLM call)
+    // Very first file drop triggers change detection cleanly (skipDispatch avoids live LLM call)
     fs.writeFileSync(path.join(watchDir, 'invoice-02.md'), 'Amount: 250', 'utf8');
     await srv.stop();
 
     const k2 = await bootMuseKernel(tmp);
     try {
-      const check3 = await k2.ctx.watchers.runRuleNow(ruleId, { dryRun: true });
+      const check3 = await k2.ctx.watchers.runRuleNow(ruleId, { skipDispatch: true });
       assert.equal(check3.ok, true);
       assert.equal(check3.changed, true);
       assert.match(check3.diffSummary || '', /invoice-02\.md/);
@@ -662,6 +715,423 @@ test('UX-1 / UX-3 / P2-20: multi-session CRUD, memory fact edit & delete, and in
     assert.equal(goodCronPatch.status, 200);
   } finally {
     await srv.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('v1.1.1: manual local folder full-text knowledge search is strictly scoped to authorizedFolders and exposed via doc_search_knowledge', async () => {
+  const tmp = makeTempDir('timeheron-v111-kb-');
+  const kbDir = path.join(tmp, 'kb_docs');
+  const secretDir = path.join(tmp, 'private_unindexed');
+  fs.mkdirSync(kbDir, { recursive: true });
+  fs.mkdirSync(secretDir, { recursive: true });
+  fs.writeFileSync(path.join(kbDir, 'policy.md'), '# 报销规定\n差旅住宿标准为每晚 680 元，需附电子发票。', 'utf8');
+  await createSampleDocx(path.join(kbDir, 'handbook.docx'), ['研发规范：禁止把未测试功能直接合入主分支。']);
+  fs.writeFileSync(path.join(secretDir, 'secret.md'), '# 私有文件\n报销口令为 SECRET-9999。', 'utf8');
+
+  const srv = await startTimeHeronServer({ host: '127.0.0.1', port: 0, dataDir: tmp });
+  try {
+    // Index authorized folder via HTTP endpoint (triggers both memory catalog + DocEngine full-text FTS5)
+    const idxResp = await fetch(`${srv.url}/api/memory/index-folder`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: kbDir }),
+    }).then((r) => r.json());
+    assert.equal(idxResp.fullTextIndexed, 2);
+
+    const summary = await fetch(`${srv.url}/api/docs/indexed`).then((r) => r.json());
+    assert.equal(summary.ok, true);
+    assert.equal(summary.totalIndexedDocs, 2);
+    assert.equal(summary.folders.length, 1);
+
+    // Search via doc_search_knowledge tool hits authorized docx & md, never unauthorized dirs
+    await srv.stop();
+    const k = await bootMuseKernel(tmp);
+    try {
+      // Even if a private file was individually inspected into doc_index.db, doc_search_knowledge MUST NOT return it!
+      await k.ctx.docs.inspectDocument(path.join(secretDir, 'secret.md'));
+      const hitMd = await k.ctx.tools.executeTool(
+        'doc_search_knowledge',
+        { query: '差旅住宿标准 680' },
+        { actor: 'boss', sessionId: 'boss' }
+      );
+      assert.match(hitMd, /^## 知识库检索结果（命中 1 处）/);
+      assert.match(hitMd, /^### 1\. policy\.md · .*\(L\d+-L\d+\)$/m);
+      assert.match(hitMd, /电子发票/);
+      assert.doesNotMatch(hitMd, /SECRET-9999/);
+
+      const hitDocx = await k.ctx.tools.executeTool(
+        'doc_search_knowledge',
+        { query: '禁止把未测试功能' },
+        { actor: 'boss', sessionId: 'boss' }
+      );
+      assert.match(hitDocx, /^## 知识库检索结果（命中 1 处）/);
+      assert.match(hitDocx, /^### 1\. handbook\.docx · .*\(L\d+-L\d+\)$/m);
+      assert.match(hitDocx, /研发规范/);
+
+      const leakAttempt = await k.ctx.tools.executeTool(
+        'doc_search_knowledge',
+        { query: 'SECRET-9999' },
+        { actor: 'boss', sessionId: 'boss' }
+      );
+      assert.match(leakAttempt, /未在.*知识库索引中命中/);
+      assert.doesNotMatch(leakAttempt, /secret\.md|私有文件/);
+    } finally {
+      await k.stop();
+    }
+  } finally {
+    try {
+      await srv.stop();
+    } catch {
+      // already stopped
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('v1.1.1: revocation during indexing removes both asset previews and late full-text writes', async (t) => {
+  const tmp = makeTempDir('timeheron-v111-revoke-');
+  const folder = path.join(tmp, 'managed');
+  fs.mkdirSync(folder);
+  fs.writeFileSync(path.join(folder, 'policy.md'), 'private-preview-456');
+  const srv = await startTimeHeronServer({ host: '127.0.0.1', port: 0, dataDir: tmp });
+  try {
+    const setFolders = (authorizedFolders: string[]) => fetch(`${srv.url}/api/config`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ proactive: { authorizedFolders } }),
+    });
+    const assets = () => fetch(`${srv.url}/api/memory/facts?volume=assets&includeSuperseded=1`).then((r) => r.text());
+    const index = DocEngineService.prototype.indexAuthorizedFolder;
+    t.mock.method(DocEngineService.prototype, 'indexAuthorizedFolder', async function (this: DocEngineService, dir: string) {
+      assert.match(await assets(), /private-preview-456/);
+      assert.equal((await setFolders([])).status, 200);
+      assert.doesNotMatch(await assets(), /private-preview-456/);
+      return index.call(this, dir);
+    });
+    const result = await fetch(`${srv.url}/api/memory/index-folder`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: folder }),
+    });
+    assert.equal(result.status, 409);
+    assert.doesNotMatch(await result.text(), /policy\.md/);
+    assert.equal((await setFolders([folder])).status, 200);
+    const summary = await fetch(`${srv.url}/api/docs/indexed`).then((r) => r.json());
+    assert.equal(summary.totalIndexedDocs, 0);
+    assert.doesNotMatch(await assets(), /private-preview-456/);
+  } finally {
+    await srv.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('v1.1.1: physical folder checks precede the hit limit and exclude redirected documents', async () => {
+  const tmp = makeTempDir('timeheron-v111-physical-');
+  const k = await bootMuseKernel(tmp);
+  try {
+    const root = path.join(tmp, 'managed');
+    const sub = path.join(root, 'sub');
+    const outside = path.join(tmp, 'outside');
+    fs.mkdirSync(sub, { recursive: true });
+    const allowed = path.join(root, 'policy.md');
+    fs.writeFileSync(allowed, 'travellimit authorized policy with additional detail');
+    // More high-ranking unauthorized hits than the old maxHits * 4 prefilter could return.
+    for (let i = 0; i < 5; i++) fs.writeFileSync(path.join(sub, `other-${i}.md`), 'travellimit');
+    const docs = k.ctx.docs;
+    const limited = await docs.indexAuthorizedFolder(root, { maxFiles: 1 });
+    assert.match(limited.warnings.join(' '), /上限.*1/);
+    await docs.indexAuthorizedFolder(root);
+    assert.equal(docs.getKnowledgeBaseSummary([root, sub]).totalIndexedDocs, 6);
+    fs.renameSync(sub, outside);
+    fs.symlinkSync(outside, sub, 'junction');
+    assert.equal(docs.getKnowledgeBaseSummary([root]).totalIndexedDocs, 1);
+    const result = docs.searchKnowledgeBase('travellimit', { allowedFolders: [root], maxHits: 1 });
+    assert.deepEqual(result.hits.map((hit) => hit.filePath), [allowed]);
+    assert.equal(docs.pruneOutsideFolders([root]), 5);
+    assert.equal(docs.getKnowledgeBaseSummary([outside]).totalIndexedDocs, 0);
+  } finally {
+    await k.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('v1.1.1: memory restore links all valid facts without expiring records and rolls back graph failures', () => {
+  const tmp = makeTempDir('timeheron-v111-graph-');
+  const store = new SqliteMemoryStore(tmp);
+  try {
+    const pair = [
+      { volume: 'people' as const, subject: 'Alice', factText: 'Runs BlueHarbor', refCoord: 'p1', linkedFactIds: [9876] },
+      { volume: 'projects' as const, subject: 'BlueHarbor', factText: 'Led by Alice', refCoord: 'p2' },
+    ];
+    store.replaceAllActiveFacts([
+      ...pair,
+      { volume: 'people', subject: 'Former', factText: 'Alice', refCoord: 'old', validTo: '2001-01-01' },
+      { volume: 'assets', subject: 'Archive', factText: 'BlueHarbor', refCoord: 'manual' },
+      ...Array.from({ length: 350 }, (_, i) => ({
+        volume: 'episodes' as const, subject: `note${i}`, scope: `log${i}`, factText: `item${i}`, refCoord: `e${i}`,
+      })),
+    ], { recapText: 'original' });
+    const facts = store.listFacts({ limit: 400 });
+    assert.equal(facts.length, 354);
+    const alice = facts.find((f) => f.subject === 'Alice')!;
+    const project = facts.find((f) => f.subject === 'BlueHarbor')!;
+    assert.deepEqual(alice.linkedFactIds, [project.numericId]);
+    assert.deepEqual(project.linkedFactIds, [alice.numericId]);
+
+    const db = new DatabaseSync(path.join(tmp, 'muse.db'));
+    try {
+      db.exec(`CREATE TRIGGER fail_links BEFORE UPDATE OF linked_fact_ids ON facts
+               BEGIN SELECT RAISE(ABORT, 'graph failure'); END;`);
+    } finally {
+      db.close();
+    }
+    assert.throws(() => store.replaceAllActiveFacts(pair, { recapText: 'changed' }), /graph failure/);
+    assert.equal(store.getCheckpoint().recapText, 'original');
+    assert.equal(store.listFacts({ limit: 400 }).length, 354);
+  } finally {
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('v1.1.1: sleep consolidation never merges distinct subjects and empty/STT/edge config guards fail safely', async () => {
+  const tmp = makeTempDir('timeheron-v111-safety-');
+  const k = await bootMuseKernel(tmp);
+  try {
+    // 1. P0 Memory consolidation: Client A & Client B with identical schedule text must NOT merge!
+    k.ctx.memory.upsertMemoryFact({
+      volume: 'people',
+      subject: '客户A',
+      scope: 'shipping',
+      factText: '每周四上午十点安排仓库统一发货并同步对账单',
+      refCoord: 'boss#t1',
+    });
+    k.ctx.memory.upsertMemoryFact({
+      volume: 'people',
+      subject: '客户B',
+      scope: 'shipping',
+      factText: '每周四上午十点安排仓库统一发货并同步对账单',
+      refCoord: 'boss#t2',
+    });
+    const cons = await k.ctx.memory.runSleepConsolidation();
+    assert.equal(cons.deduped, 0);
+    const peopleFacts = k.ctx.memory.listFactItems('people', false);
+    assert.ok(peopleFacts.some((f) => f.subject === '客户A'));
+    assert.ok(peopleFacts.some((f) => f.subject === '客户B'));
+
+    // 2. P0 Empty config: default providers are disabled -> getRoleRouteInfo throws instead of falling back!
+    assert.throws(() => k.ctx.llm.getRoleRouteInfo('boss'), /尚未启用可用的模型渠道/);
+
+    // 3. P0 Voice STT explicit opt-in: does NOT silently hijack enabled OpenAI chat provider when sttBaseUrl is empty!
+    const cfg = k.ctx.llm.getConfig();
+    const firstOpenAI = cfg.providers.find((p) => p.kind === 'openai');
+    assert.ok(firstOpenAI);
+    k.ctx.llm.updateConfig({
+      providers: cfg.providers.map((p) =>
+        p.id === firstOpenAI.id ? { ...p, enabled: true, apiKey: 'sk-test-1234567890' } : p
+      ),
+      voice: { ttsMode: 'edge' as any, sttBaseUrl: '' },
+    });
+    // Legacy 'edge' ttsMode normalizes cleanly to 'browser'
+    assert.equal(k.ctx.llm.getConfig().voice?.ttsMode, 'browser');
+    const sttRes = await k.ctx.llm.transcribeAudio(Buffer.from('fake-audio'), 'voice.webm', 'audio/webm');
+    assert.equal(sttRes.ok, false);
+    assert.match(sttRes.error || '', /尚未配置语音转文字/);
+  } finally {
+    await k.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('v1.1.1: soft-delete failure aborts without permanent rm, rename rollback removes new path, and rollback guards manual post-edits', async () => {
+  const tmp = makeTempDir('timeheron-v111-rollback-');
+  const k = await bootMuseKernel(tmp);
+  try {
+    // 1. P0 Soft-delete failure must NOT fall through to permanent fs.rmSync
+    const keepFile = path.join(tmp, 'precious.txt');
+    fs.writeFileSync(keepFile, 'do not permanently delete', 'utf8');
+    k.ctx.llm.updateConfig({ permissionMode: 'autonomous' });
+    const origSoftDelete = k.ctx.sentinel.softDeletePath.bind(k.ctx.sentinel);
+    k.ctx.sentinel.softDeletePath = async () => ({ trashed: false, method: 'trash_unavailable' });
+    try {
+      const delMsg = await k.ctx.tools.executeTool(
+        'fs_delete_permanent',
+        { path: keepFile },
+        { actor: 'boss', sessionId: 'boss', taskId: 'task_softdel_guard' }
+      );
+      assert.match(delMsg, /移入废纸篓失败/);
+      assert.equal(fs.existsSync(keepFile), true);
+      assert.equal(fs.readFileSync(keepFile, 'utf8'), 'do not permanently delete');
+    } finally {
+      k.ctx.sentinel.softDeletePath = origSoftDelete;
+    }
+
+    // 2. P1 Rename rollback deletes the new destination path AND restores the original path
+    const srcFile = path.join(tmp, 'old-name.md');
+    const dstFile = path.join(tmp, 'new-name.md');
+    fs.writeFileSync(srcFile, 'original rename content', 'utf8');
+    await k.ctx.tools.executeTool(
+      'fs_move_rename',
+      { from: srcFile, to: dstFile },
+      { actor: 'boss', sessionId: 'boss', taskId: 'task_rename_rb' }
+    );
+    assert.equal(fs.existsSync(srcFile), false);
+    assert.equal(fs.existsSync(dstFile), true);
+    const rbRename = k.ctx.sentinel.rollbackTaskSnapshots('task_rename_rb');
+    assert.equal(rbRename.ok, true);
+    assert.equal(fs.existsSync(srcFile), true);
+    assert.equal(fs.existsSync(dstFile), false);
+    assert.equal(fs.readFileSync(srcFile, 'utf8'), 'original rename content');
+
+    // 3. P1 Post-edit guard refuses to silently overwrite subsequent manual user edits
+    const editedFile = path.join(tmp, 'guarded.md');
+    fs.writeFileSync(editedFile, 'v1 before agent', 'utf8');
+    await k.ctx.tools.executeTool(
+      'fs_write_user',
+      { path: editedFile, content: 'v2 written by agent' },
+      { actor: 'boss', sessionId: 'boss', taskId: 'task_post_guard' }
+    );
+    // Simulate user manually editing the file after task completed
+    fs.writeFileSync(editedFile, 'v3 edited manually by user', 'utf8');
+    const rbGuard = k.ctx.sentinel.rollbackTaskSnapshots('task_post_guard');
+    assert.equal(rbGuard.ok, false);
+    assert.equal(rbGuard.restored, 0);
+    assert.match(rbGuard.errors[0] || '', /已被手动修改/);
+    assert.equal(fs.readFileSync(editedFile, 'utf8'), 'v3 edited manually by user');
+  } finally {
+    await k.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('v1.1.1: large moves roll back in place and a changed mtime protects both paths', async () => {
+  const tmp = makeTempDir('timeheron-move-large-');
+  const k = await bootMuseKernel(tmp);
+  try {
+    k.ctx.llm.updateConfig({ permissionMode: 'autonomous' });
+    const { tools, sentinel } = k.ctx;
+    const from = path.join(tmp, 'source.bin');
+    const to = path.join(tmp, 'destination.bin');
+    fs.writeFileSync(from, 'original');
+    fs.truncateSync(from, 26 * 1024 * 1024);
+    const original = fs.statSync(from);
+    const move = (taskId: string) =>
+      tools.executeTool('fs_move_rename', { from, to }, { actor: 'boss', sessionId: 'boss', taskId });
+
+    await move('large_move');
+    const snaps = sentinel.listTaskSnapshots('large_move');
+    assert.equal(snaps.length, 1);
+    assert.equal(snaps[0].action, 'move');
+    assert.equal(snaps[0].targetPath, from);
+    assert.equal(snaps[0].movedToPath, to);
+    assert.equal(snaps[0].backupPath, undefined);
+    assert.equal(snaps[0].afterHash, undefined);
+    assert.equal(typeof snaps[0].afterMtimeMs, 'number');
+    assert.equal(fs.existsSync(from), false);
+    assert.equal(sentinel.rollbackTaskSnapshots('large_move').ok, true);
+    assert.equal(fs.existsSync(to), false);
+    assert.equal(fs.statSync(from).size, original.size);
+    assert.equal(fs.statSync(from).ino, original.ino);
+
+    fs.writeFileSync(to, 'previous destination');
+    await move('changed_move');
+    const later = new Date(original.mtimeMs + 5000);
+    fs.utimesSync(to, later, later);
+    const blocked = sentinel.rollbackTaskSnapshots('changed_move');
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.restored, 0);
+    assert.equal(fs.existsSync(from), false);
+    assert.equal(fs.statSync(to).ino, original.ino);
+    assert.equal(sentinel.rollbackTaskSnapshots('changed_move', { force: true }).ok, true);
+    assert.equal(fs.statSync(from).size, original.size);
+    assert.equal(fs.readFileSync(to, 'utf8'), 'previous destination');
+  } finally {
+    await k.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('v1.1.1: rollback protects a recreated file and manual edits after Pi write/edit', async () => {
+  const tmp = makeTempDir('timeheron-recreated-');
+  const k = await bootMuseKernel(tmp);
+  try {
+    k.ctx.llm.updateConfig({ permissionMode: 'autonomous' });
+    const { tools, sentinel } = k.ctx;
+    const file = path.join(tmp, 'recreated.txt');
+    fs.writeFileSync(file, 'original');
+    await tools.executeTool(
+      'fs_delete_permanent',
+      { path: file, permanent: true },
+      { actor: 'boss', sessionId: 'boss', taskId: 'deleted' }
+    );
+    assert.equal(fs.existsSync(file), false);
+    fs.writeFileSync(file, 'recreated by user');
+    const deleted = sentinel.rollbackTaskSnapshots('deleted');
+    assert.equal(deleted.ok, false);
+    assert.equal(deleted.restored, 0);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'recreated by user');
+
+    const taskId = 'pi_changes';
+    const pi = tools.buildPiWorkerTools(taskId, 'Pi snapshot test', () => {});
+    const note = path.join(tools.getTaskSandboxDir(taskId), 'note.txt');
+    await pi.find((t) => t.name === 'write')!.execute('w', { path: 'note.txt', content: 'one' });
+    await pi.find((t) => t.name === 'edit')!.execute('e', {
+      path: 'note.txt', edits: [{ oldText: 'one', newText: 'two' }],
+    });
+    assert.equal(fs.readFileSync(note, 'utf8'), 'two');
+    const snaps = sentinel.listTaskSnapshots(taskId);
+    assert.deepEqual(snaps.map((s) => s.action), ['write', 'edit']);
+    assert.ok(snaps.every((s) => s.afterHash && typeof s.afterMtimeMs === 'number'));
+    fs.writeFileSync(note, 'manual edit');
+    const blocked = sentinel.rollbackTaskSnapshots(taskId);
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.restored, 0);
+    assert.equal(fs.readFileSync(note, 'utf8'), 'manual edit');
+  } finally {
+    await k.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('v1.1.1: web tasks stay local and failed remote tasks send no artifact data', async (t) => {
+  const tmp = makeTempDir('timeheron-v111-push-');
+  const k = await bootMuseKernel(tmp);
+  try {
+    const sent: string[] = [];
+    t.mock.method(globalThis, 'fetch', async (_url, init) => {
+      sent.push(String(init?.body));
+      return Response.json({ ok: true });
+    });
+    const { remote } = k.ctx.llm.getConfig();
+    remote.enabled = true;
+    remote.telegram = { enabled: true, transport: 'webhook', botToken: 'mock', chatId: '1' };
+    remote.wechat = { ...remote.wechat, enabled: true, mode: 'bridge', webhookUrl: 'https://wx.invalid' };
+    remote.qq = { ...remote.qq, enabled: true, mode: 'onebot', onebotApiUrl: 'https://qq.invalid', targetId: '1' };
+    remote.feishu = { ...remote.feishu, enabled: true, mode: 'webhook', webhookUrl: 'https://fs.invalid' };
+    remote.openclaw = { ...remote.openclaw, enabled: true, webhookUrl: 'https://oc.invalid' };
+    k.ctx.llm.updateConfig({ remote });
+
+    const now = new Date().toISOString();
+    const artifact = {
+      createdAt: now, id: 'private-id', title: 'private-title', kind: 'markdown' as const, relativePath: 'private.md',
+      get filePath(): string { throw new Error('Unexpected access to private artifact'); },
+    };
+    const task: TaskRecord = {
+      id: 'task_push', title: 'Report', goal: 'Report', summary: 'Status only', artifacts: [artifact],
+      source: 'web', status: 'completed', createdAt: now, updatedAt: now, currentStep: 1, maxSteps: 1,
+      currentAction: '', activeContextTokens: 0, peakContextTokens: 0, compactionCount: 0,
+      tokensSavedEstimate: 0, totalPromptTokens: 0, totalCompletionTokens: 0, handoverHistory: [],
+    };
+    assert.deepEqual(await k.ctx.bridges.pushTaskCompletion(task), {});
+    assert.equal(sent.length, 0);
+
+    await k.ctx.bridges.pushTaskCompletion({ ...task, source: 'remote', status: 'failed' });
+    assert.equal(sent.length, 5);
+    for (const body of sent) {
+      assert.match(body, /Status only/);
+      assert.doesNotMatch(body, /private-|private\.md/);
+    }
+    assert.deepEqual(sent.map((body) => JSON.parse(body)).find((msg) => msg.event === 'task_completed')?.artifacts, []);
+  } finally {
+    await k.stop();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

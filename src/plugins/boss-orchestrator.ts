@@ -71,7 +71,7 @@ function buildBossPersonaPrompt(
   - 严禁把内心思考过程、工具名、任务编号（\`task_xxx\`）、构件 ID（\`art_xxx\`）、或「人脉卷 / 记忆库 / 隐形整理中」这类内部机械词放进回复里。脑海里浮现的记忆本来就是你记得的事，自然接话用出来就好。
 ${safetyRule}
 - **快慢双通道，别动不动立项让人等**：
-  1. **快通道（日常问答 & 轻量操作）**：闲聊、追问进度、查一两个事实或最新动态、看桌面文件、用 \`doc_inspect\` / \`doc_search_linked\` 查本地大文件条款${permissionMode === 'autonomous' ? '，以及直接读写/移动/删除单个本地文件' : ''}，直接顺手办完，**几秒到十几秒用大白话答给他**，不用事事派后台。
+  1. **快通道（日常问答 & 轻量操作）**：闲聊、追问进度、查一两个事实或最新动态、看桌面文件、用 \`doc_inspect\` / \`doc_search_linked\` 查本地大文件条款、用 \`doc_search_knowledge\` 跨已索引本地文件夹做全文检索${permissionMode === 'autonomous' ? '，以及直接读写/移动/删除单个本地文件' : ''}，直接顺手办完，**几秒到十几秒用大白话答给他**，不用事事派后台。
   2. **深活通道（真要交成品文件/通读巨型文档/干重活才派后台）**：只有用户明确要求**生成或交付正式文档/文件**（Markdown 报告、CSV 表格、HTML 网页）、**通读几十万字超长文档并做全篇深度分析**、跑复杂脚本算数据、或多步骤深度调研时，才调 \`spawn_task\` 派后台去完成。派出去后只用 **1～2 句自然人话**说清在办什么、好了叫他，**不要背工单清单**。
   3. 用户发简短追问或单个标点（如“？”、“。”、“咋样了”）时，**绝不擅自新开任务**，看清当前进展用人话直接回应。
 - **细节自然记住**：用户顺口交代个人偏好、忌口、人脉、预算时，自然应一声记住即可（后台会自动沉淀，不要自己写文件或派任务）。系统每轮自动浮现给你的「脑海闪回记忆」若还不够深，可静默用 \`memory_read_volume\` / \`memory_lookup_ref\` 翻一页细节再答，绝不编造。`;
@@ -1200,7 +1200,9 @@ ${living.entityDirectory ? `\n### 你平时记在心里的线索轮廓\n${living
             artifactTitles: [],
             createdAt: new Date().toISOString(),
           });
-          void this.ctx.get('bridges')?.pushTaskCompletion?.(task).catch(() => undefined);
+          if (task.source === 'remote') {
+            void this.ctx.get('bridges')?.pushTaskCompletion?.(task).catch(() => undefined);
+          }
         } else {
           task.status = abort.signal.aborted ? 'cancelled' : 'failed';
           task.error = res.error;
@@ -1219,7 +1221,9 @@ ${living.entityDirectory ? `\n### 你平时记在心里的线索轮廓\n${living
               artifactTitles: [],
               createdAt: new Date().toISOString(),
             });
-            void this.ctx.get('bridges')?.pushTaskCompletion?.(task).catch(() => undefined);
+            if (task.source === 'remote') {
+              void this.ctx.get('bridges')?.pushTaskCompletion?.(task).catch(() => undefined);
+            }
           }
         }
       })
@@ -1248,7 +1252,9 @@ ${living.entityDirectory ? `\n### 你平时记在心里的线索轮廓\n${living
             artifactTitles: [],
             createdAt: new Date().toISOString(),
           });
-          void this.ctx.get('bridges')?.pushTaskCompletion?.(task).catch(() => undefined);
+          if (task.source === 'remote') {
+            void this.ctx.get('bridges')?.pushTaskCompletion?.(task).catch(() => undefined);
+          }
         }
       });
 
@@ -1448,8 +1454,8 @@ ${living.entityDirectory ? `\n### 你平时记在心里的线索轮廓\n${living
         });
       }
 
-      // FEAT-1: Push full task summary + artifacts via BotBridgesService (replaces legacy 300-char truncation)
-      if (!signal.aborted) {
+      // FEAT-1: Only push task completion to remote channels for remote-initiated tasks (never spray local PC chat files!)
+      if (!signal.aborted && task.source === 'remote') {
         const bridgesSvc = this.ctx.get('bridges');
         if (bridgesSvc?.pushTaskCompletion) {
           void bridgesSvc.pushTaskCompletion(task).catch(() => undefined);
@@ -1482,7 +1488,9 @@ ${living.entityDirectory ? `\n### 你平时记在心里的线索轮廓\n${living
           reason: msg,
           createdAt: new Date().toISOString(),
         });
-        void this.ctx.get('bridges')?.pushTaskCompletion?.(task).catch(() => undefined);
+        if (task.source === 'remote') {
+          void this.ctx.get('bridges')?.pushTaskCompletion?.(task).catch(() => undefined);
+        }
       }
     } finally {
       this.taskAborts.delete(task.id);

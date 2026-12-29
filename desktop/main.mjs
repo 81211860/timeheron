@@ -982,6 +982,16 @@ function registerIpcHandlers() {
     showMainWindow(typeof route === 'string' ? route : undefined);
   });
 
+  ipcMain.handle('timeheron:select-folder', async (event) => {
+    if (!isAuthorizedIpcSender(event)) return null;
+    const owner = BrowserWindow.fromWebContents(event.sender) || (isWindowAlive(mainWindow) ? mainWindow : undefined);
+    const res = owner
+      ? await dialog.showOpenDialog(owner, { properties: ['openDirectory'] })
+      : await dialog.showOpenDialog({ properties: ['openDirectory'] });
+    if (res.canceled || !res.filePaths || res.filePaths.length === 0) return null;
+    return res.filePaths[0];
+  });
+
   ipcMain.handle('timeheron:shell-open-path', async (event, targetPath) => {
     if (!isAuthorizedIpcSender(event)) return '未授权的调用来源';
     try {

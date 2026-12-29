@@ -2076,11 +2076,41 @@ export function PatrolRemote({
 
             {/* Add Watcher Form */}
             <div className="p-3.5 rounded-xl border border-dashed border-[var(--border-strong)] space-y-2.5 text-xs">
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                <span>快速套用模板：</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setWName('下载目录新文档');
+                    setWKind('folder');
+                    setWTarget('~/Downloads');
+                    setWPattern('*.pdf,*.docx,*.xlsx');
+                    setWInterval(15);
+                    setWPrompt('汇总新增或修改的文档核心要点');
+                  }}
+                  className="px-2 py-0.5 rounded-md bg-[var(--bg-canvas)] border border-[var(--border-soft)] hover:border-[var(--accent-ring)] text-[var(--text-secondary)] cursor-pointer"
+                >
+                  监听下载目录新文档
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setWName('网页变化监控');
+                    setWKind('webpage');
+                    setWTarget('https://');
+                    setWInterval(30);
+                    setWPrompt('对比本次网页正文变化，提炼核心变动发给我');
+                  }}
+                  className="px-2 py-0.5 rounded-md bg-[var(--bg-canvas)] border border-[var(--border-soft)] hover:border-[var(--accent-ring)] text-[var(--text-secondary)] cursor-pointer"
+                >
+                  监听网页更新
+                </button>
+              </div>
               <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
                 <input
                   value={wName}
                   onChange={(e) => setWName(e.target.value)}
-                  placeholder="哨兵名称"
+                  placeholder="哨兵名称（如：发票目录）"
                   className="px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
                 />
                 <select
@@ -2091,12 +2121,26 @@ export function PatrolRemote({
                   <option value="folder">文件夹哨兵</option>
                   <option value="webpage">网页哨兵</option>
                 </select>
-                <input
-                  value={wTarget}
-                  onChange={(e) => setWTarget(e.target.value)}
-                  placeholder={wKind === 'folder' ? '~/Downloads/invoices' : 'https://example.com/pricing'}
-                  className="px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)] font-mono"
-                />
+                <div className="flex items-center gap-1.5">
+                  <input
+                    value={wTarget}
+                    onChange={(e) => setWTarget(e.target.value)}
+                    placeholder={wKind === 'folder' ? '~/Downloads/invoices' : 'https://example.com/pricing'}
+                    className="w-full min-w-0 px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)] font-mono"
+                  />
+                  {wKind === 'folder' && window.timeheronDesktop?.selectFolder && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const picked = await window.timeheronDesktop?.selectFolder?.();
+                        if (picked) setWTarget(picked);
+                      }}
+                      className="px-2 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)] shrink-0 cursor-pointer"
+                    >
+                      选目录
+                    </button>
+                  )}
+                </div>
                 <div className="flex items-center gap-1.5">
                   <input
                     type="number"
@@ -2110,12 +2154,16 @@ export function PatrolRemote({
                 </div>
               </div>
               {wKind === 'folder' && (
-                <input
-                  value={wPattern}
-                  onChange={(e) => setWPattern(e.target.value)}
-                  placeholder="文件过滤规则（默认 *，如 *.pdf,*.xlsx）"
-                  className="w-full px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)] font-mono"
-                />
+                <div className="flex items-center gap-2">
+                  <span className="text-[11.5px] text-[var(--text-secondary)] whitespace-nowrap shrink-0">文件过滤：</span>
+                  <input
+                    value={wPattern}
+                    onChange={(e) => setWPattern(e.target.value)}
+                    placeholder="默认 * 匹配全部；可填 *.pdf,*.docx,*.xlsx"
+                    aria-label="文件过滤规则"
+                    className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)] font-mono"
+                  />
+                </div>
               )}
               <div className="flex flex-wrap items-center gap-2">
                 <input

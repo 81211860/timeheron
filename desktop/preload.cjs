@@ -121,6 +121,19 @@ contextBridge.exposeInMainWorld('timeheronDesktop', {
   },
 
   /**
+   * Open an OS-native folder selection dialog and return the chosen absolute path (or null if cancelled).
+   * @returns {Promise<string | null>}
+   */
+  selectFolder: async () => {
+    try {
+      const picked = await ipcRenderer.invoke('timeheron:select-folder');
+      return typeof picked === 'string' && picked.trim() ? picked : null;
+    } catch {
+      return null;
+    }
+  },
+
+  /**
    * Query the current Global Quick Bar accelerator string.
    * @returns {Promise<string>}
    */

@@ -152,13 +152,6 @@ export async function bootMuseKernel(dataDir?: string): Promise<MuseKernel> {
   // Hot-load enabled local Cordis plugins from <dataDir>/plugins/*.mjs
   await ctx.creator.syncAllPlugins();
 
-  // Activate incremental watchers for authorized knowledge folders
-  try {
-    ctx.docs?.syncAuthorizedFolderWatchers?.();
-  } catch (err) {
-    console.warn('[MuseKernel] 激活托管知识文件夹监听告警:', err instanceof Error ? err.message : err);
-  }
-
   return {
     ctx,
     dataDir: resolvedDataDir,

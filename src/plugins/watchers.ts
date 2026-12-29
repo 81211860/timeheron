@@ -431,6 +431,30 @@ export class WatchersService extends Service {
     const rules = this.readRulesFromConfig();
     rules.unshift(rule);
     this.saveRulesToConfig(rules);
+
+    // P1: Immediately record 0-Token baseline for folder rules so the VERY FIRST file change triggers cleanly!
+    if (rule.kind === 'folder') {
+      const resolvedDir = expandUserHomePath(rule.target);
+      if (fs.existsSync(resolvedDir)) {
+        try {
+          const files = scanFolderManifest(resolvedDir, rule.pattern);
+          const manifestStr = files.map((f) => `${f.relPath}|${f.size}|${f.mtimeMs}`).join('\n');
+          const initHash = sha256Hex(manifestStr);
+          const nowIso = new Date().toISOString();
+          const fileMap: Record<string, { absPath: string; size: number; mtimeMs: number }> = {};
+          for (const f of files) {
+            fileMap[f.relPath] = { absPath: f.absPath, size: f.size, mtimeMs: f.mtimeMs };
+          }
+          this.saveSnapshot(rule.id, { kind: 'folder', hash: initHash, updatedAt: nowIso, files: fileMap });
+          rule.lastHash = initHash;
+          rule.lastCheckedAt = nowIso;
+          this.persistRuleMetadata(rule.id, { lastHash: initHash, lastCheckedAt: nowIso, lastError: '' });
+        } catch {
+          // non-fatal: baseline will initialize on first check
+        }
+      }
+    }
+
     this.syncWatchers();
     return { ok: true, rule };
   }
@@ -609,8 +633,9 @@ export class WatchersService extends Service {
   /**
    * Check a single watcher rule right now.
    * Zero LLM tokens are consumed if the SHA-256 fingerprint has not changed (unless forceTrigger=true).
+   * Pass `skipDispatch: true` to verify change detection and diff computation without invoking Boss LLM.
    */
-  async runRuleNow(id: string, opts?: { forceTrigger?: boolean }): Promise<WatcherCheckResult> {
+  async runRuleNow(id: string, opts?: { forceTrigger?: boolean; skipDispatch?: boolean }): Promise<WatcherCheckResult> {
     const rule = this.getRule(id);
     if (!rule) return { ok: false, changed: false, error: `未找到哨兵规则：${id}` };
     if (this.runningIds.has(id)) {
@@ -621,9 +646,9 @@ export class WatchersService extends Service {
     const nowIso = new Date().toISOString();
     try {
       if (rule.kind === 'folder') {
-        return await this.checkFolderRule(rule, nowIso, Boolean(opts?.forceTrigger));
+        return await this.checkFolderRule(rule, nowIso, Boolean(opts?.forceTrigger), Boolean(opts?.skipDispatch));
       }
-      return await this.checkWebpageRule(rule, nowIso, Boolean(opts?.forceTrigger));
+      return await this.checkWebpageRule(rule, nowIso, Boolean(opts?.forceTrigger), Boolean(opts?.skipDispatch));
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
       this.persistRuleMetadata(id, { lastCheckedAt: nowIso, lastError: errMsg });
@@ -633,7 +658,12 @@ export class WatchersService extends Service {
     }
   }
 
-  private async checkFolderRule(rule: WatcherRule, nowIso: string, forceTrigger: boolean): Promise<WatcherCheckResult> {
+  private async checkFolderRule(
+    rule: WatcherRule,
+    nowIso: string,
+    forceTrigger: boolean,
+    skipDispatch = false
+  ): Promise<WatcherCheckResult> {
     const resolvedDir = expandUserHomePath(rule.target);
     if (!fs.existsSync(resolvedDir)) {
       const err = `监听目录不存在：${resolvedDir}`;
@@ -732,6 +762,15 @@ export class WatchersService extends Service {
       triggerCount: (rule.triggerCount || 0) + 1,
     });
 
+    if (skipDispatch) {
+      return {
+        ok: true,
+        changed: true,
+        hash: newHash,
+        diffSummary,
+      };
+    }
+
     const triggerMsg = `[文件夹哨兵触发：${rule.name}]\n监听目录：${resolvedDir}（匹配规则：${rule.pattern || '*'}）\n\n### 变动清单\n${diffSummary}\n\n### 请执行指令\n${rule.prompt}`;
     const out = await this.ctx.orchestrator.handleUserMessage(triggerMsg, { source: 'idea' });
 
@@ -803,7 +842,12 @@ export class WatchersService extends Service {
     return text.slice(0, 60_000);
   }
 
-  private async checkWebpageRule(rule: WatcherRule, nowIso: string, forceTrigger: boolean): Promise<WatcherCheckResult> {
+  private async checkWebpageRule(
+    rule: WatcherRule,
+    nowIso: string,
+    forceTrigger: boolean,
+    skipDispatch = false
+  ): Promise<WatcherCheckResult> {
     const cleanText = await this.fetchWebpageText(rule.target);
     const newHash = sha256Hex(cleanText);
     const prevSnap = this.loadSnapshot(rule.id);
@@ -844,6 +888,15 @@ export class WatchersService extends Service {
       lastError: '',
       triggerCount: (rule.triggerCount || 0) + 1,
     });
+
+    if (skipDispatch) {
+      return {
+        ok: true,
+        changed: true,
+        hash: newHash,
+        diffSummary,
+      };
+    }
 
     const triggerMsg = `[网页哨兵检测到内容变化：${rule.name}]\n目标网址：${rule.target}\n\n### 真实内容变动 Diff\n${diffSummary}\n\n### 请总结变化并执行指令\n${rule.prompt}`;
     const out = await this.ctx.orchestrator.handleUserMessage(triggerMsg, { source: 'idea' });

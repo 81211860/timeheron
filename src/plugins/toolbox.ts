@@ -22,7 +22,7 @@ import {
   createReadTool,
   createWriteTool,
 } from '@mariozechner/pi-coding-agent';
-import type { ApprovalRequest, ArtifactRecord, ToolContext, ToolDefinition, VolumeName } from '../types.js';
+import type { ApprovalRequest, ArtifactRecord, FileSnapshotRecord, ToolContext, ToolDefinition, VolumeName } from '../types.js';
 import { VOLUME_NAMES } from './aoci-memory.js';
 import { expandToolPath, isPathInsideDir, resolvePhysicalPath } from './sentinel-gate.js';
 import { shortId } from '../utils/tokens.js';
@@ -262,6 +262,22 @@ export class ToolboxService extends Service {
               maxTokens: { type: 'number', description: '最大返回 token 预算，默认 11000' },
             },
             required: ['path', 'query'],
+          },
+        },
+      },
+      {
+        type: 'function',
+        function: {
+          name: 'doc_search_knowledge',
+          description: '在用户已手动授权并建立本地全文索引的知识库文件夹中，跨多份 PDF/Word/Excel/PPT/Markdown/代码 文件做纯本地 SQLite FTS5 秒级全文检索（绿灯只读，零向量库、零云端上传）。',
+          parameters: {
+            type: 'object',
+            properties: {
+              query: { type: 'string', description: '要检索的问题或关键词' },
+              folder: { type: 'string', description: '可选：限定在某个已授权子目录内检索' },
+              maxHits: { type: 'number', description: '最多返回命中片段数，默认 6' },
+            },
+            required: ['query'],
           },
         },
       },
@@ -552,6 +568,7 @@ export class ToolboxService extends Service {
       'fs_read',
       'doc_inspect',
       'doc_search_linked',
+      'doc_search_knowledge',
       'artifact_create',
       'read_skill',
       'browser_open',
@@ -724,14 +741,16 @@ export class ToolboxService extends Service {
           }
 
           // FEAT-7: Take pre-change snapshot for write / edit before mutating file
+          let snapId: string | undefined;
           if ((piTool.name === 'write' || piTool.name === 'edit') && resolvedTarget) {
             try {
-              this.ctx.sentinel.snapshotFileBeforeChange({
+              const { snapshot } = this.ctx.sentinel.snapshotFileBeforeChange({
                 taskId,
                 targetPath: resolvedTarget,
                 action: piTool.name,
                 newContent: simulatedNewContent,
               });
+              snapId = snapshot.id;
               onSnapshotCreated?.(this.ctx.sentinel.listTaskSnapshots(taskId).length);
             } catch {
               // snapshot failure must not block approved tool execution
@@ -739,6 +758,7 @@ export class ToolboxService extends Service {
           }
 
           const result = await piTool.execute(toolCallId, params, signal, onUpdate);
+          if (snapId) this.ctx.sentinel.recordSnapshotAfterChange(taskId, snapId);
 
           // TECH-3: Mark CaMeL taint if `read` pulled an untrusted external file outside sandbox/dataDir
           if (piTool.name === 'read') {
@@ -916,6 +936,16 @@ export class ToolboxService extends Service {
           path: Type.String(),
           query: Type.String(),
           maxTokens: Type.Optional(Type.Number()),
+        })
+      ),
+      makeCustomTool(
+        'doc_search_knowledge',
+        '本地知识库跨文件全文检索',
+        '在已授权索引的本地知识库文件夹中跨多份 Word/Excel/PPT/PDF/MD 文档做零模型 SQLite FTS5 全文搜索（绿灯只读）',
+        Type.Object({
+          query: Type.String(),
+          folder: Type.Optional(Type.String()),
+          maxHits: Type.Optional(Type.Number()),
         })
       ),
       makeCustomTool(
@@ -1259,6 +1289,22 @@ export class ToolboxService extends Service {
           }
           return res.markdown;
         }
+        case 'doc_search_knowledge': {
+          const authorizedFolders = this.ctx.llm.getConfig().proactive?.authorizedFolders || [];
+          const folderPrefix = typeof args.folder === 'string' && args.folder.trim()
+            ? this.resolveUserPath(args.folder.trim())
+            : undefined;
+          const res = this.ctx.docs.searchKnowledgeBase(String(args.query || ''), {
+            folderPrefix,
+            allowedFolders: authorizedFolders,
+            maxHits: args.maxHits ? Number(args.maxHits) : 6,
+            maxTokens: tctx.actor === 'boss' ? 4000 : 7000,
+          });
+          if (res.totalHits > 0) {
+            this.ctx.sentinel.markContextTainted(scopeId, `外部文档读入: 本地知识库检索`);
+          }
+          return res.markdown;
+        }
         case 'doc_deep_read': {
           const docPath = this.resolveUserPath(String(args.path || ''));
           const fm = args.forceMode === 'direct_full' || args.forceMode === 'rolling_ledger' ? args.forceMode : 'auto';
@@ -1334,46 +1380,69 @@ export class ToolboxService extends Service {
           const target = expandUserHomePath(rawP);
           const content = String(args.content ?? '');
           // FEAT-7: Snapshot before local file write
+          let snapId: string | undefined;
+          let backupNote = '已自动留存回滚快照';
           try {
-            this.ctx.sentinel.snapshotFileBeforeChange({
+            const snapRes = this.ctx.sentinel.snapshotFileBeforeChange({
               taskId: snapTaskId,
               targetPath: target,
               action: 'write',
               newContent: content,
             });
+            snapId = snapRes.snapshot.id;
+            if (!snapRes.backedUp) {
+              backupNote = `⚠️ 未备份原文件内容（${snapRes.snapshot.skippedBackupReason || '超过备份上限'}）`;
+            }
             hooks?.onSnapshotCreated?.(this.ctx.sentinel.listTaskSnapshots(snapTaskId).length);
           } catch {
-            // snapshot must not break approved write
+            backupNote = '⚠️ 回滚快照保存失败';
           }
           fs.mkdirSync(path.dirname(target), { recursive: true });
           fs.writeFileSync(target, content, 'utf8');
-          return `✅ 已写入文件：${target}（${content.length} 字符，已自动留存回滚快照）`;
+          if (snapId) {
+            this.ctx.sentinel.recordSnapshotAfterChange(snapTaskId, snapId);
+          }
+          return `✅ 已写入文件：${target}（${content.length} 字符，${backupNote}）`;
         }
         case 'fs_move_rename': {
           const from = expandUserHomePath(String(args.from || ''));
           const to = expandUserHomePath(String(args.to || ''));
-          if (!fs.existsSync(from)) return `源文件不存在：${from}`;
-          // FEAT-7: Snapshot source (and destination if overwriting) before move/rename
+          const source = fs.lstatSync(from, { throwIfNoEntry: false });
+          if (!source) return `源文件不存在：${from}`;
+          const destination = fs.lstatSync(to, { throwIfNoEntry: false });
+          if (destination && source.dev === destination.dev && source.ino === destination.ino) {
+            return `源文件与目标文件相同，无需移动：${from}`;
+          }
+          fs.mkdirSync(path.dirname(to), { recursive: true });
+          const pending: FileSnapshotRecord[] = [];
+          let move: FileSnapshotRecord;
           try {
-            this.ctx.sentinel.snapshotFileBeforeChange({
-              taskId: snapTaskId,
-              targetPath: from,
-              action: 'move',
-              newContent: to,
-            });
-            if (fs.existsSync(to)) {
-              this.ctx.sentinel.snapshotFileBeforeChange({
+            // Restore in reverse order: move the original back before restoring an overwritten destination.
+            if (destination) {
+              const { snapshot } = this.ctx.sentinel.snapshotFileBeforeChange({
                 taskId: snapTaskId,
                 targetPath: to,
                 action: 'write',
               });
+              pending.push(snapshot);
+              if (!snapshot.backupPath) {
+                throw new Error(`无法备份原目标，已中止覆盖：${to}（${snapshot.skippedBackupReason || '不支持备份'}）`);
+              }
             }
-            hooks?.onSnapshotCreated?.(this.ctx.sentinel.listTaskSnapshots(snapTaskId).length);
-          } catch {
-            // snapshot failure must not block approved move
+            move = this.ctx.sentinel.snapshotFileBeforeChange({
+              taskId: snapTaskId,
+              targetPath: from,
+              action: 'move',
+              movedToPath: to,
+            }).snapshot;
+            pending.push(move);
+            fs.renameSync(from, to);
+          } catch (err) {
+            this.ctx.sentinel.discardSnapshots(snapTaskId, pending);
+            throw err;
           }
-          fs.mkdirSync(path.dirname(to), { recursive: true });
-          fs.renameSync(from, to);
+          this.ctx.sentinel.recordSnapshotAfterChange(snapTaskId, move.id);
+          hooks?.onSnapshotCreated?.(this.ctx.sentinel.listTaskSnapshots(snapTaskId).length);
           return `✅ 已移动/重命名：${from} → ${to}（已自动留存回滚快照）`;
         }
         case 'fs_delete_permanent': {
@@ -1396,24 +1465,30 @@ export class ToolboxService extends Service {
             return `文件或目录不存在（无需删除）：${target}`;
           }
           // FEAT-7: Take snapshot before delete & prefer reversible softDeletePath unless permanent===true
+          let backupNote = '已留存任务回滚快照';
           try {
-            this.ctx.sentinel.snapshotFileBeforeChange({
+            const snapRes = this.ctx.sentinel.snapshotFileBeforeChange({
               taskId: snapTaskId,
               targetPath: target,
               action: 'delete',
             });
+            if (!snapRes.backedUp) {
+              backupNote = `⚠️ 原文件未留存内容备份（${snapRes.snapshot.skippedBackupReason || '超过备份上限'}）`;
+            }
             hooks?.onSnapshotCreated?.(this.ctx.sentinel.listTaskSnapshots(snapTaskId).length);
           } catch {
-            // ignore snapshot error
+            backupNote = '⚠️ 回滚快照保存失败';
           }
           if (args.permanent !== true) {
             const softRes = await this.ctx.sentinel.softDeletePath(target);
             if (softRes.trashed) {
               return `✅ 已移入废纸篓（方式：${softRes.method}，可从废纸篓或任务回滚恢复）：${target}`;
             }
+            // P0 safety guard: NEVER silently fall through to permanent rmSync when soft-delete fails!
+            return `❌ 移入废纸篓失败（方式：${softRes.method || '系统回收站不可用'}），为防误删已中止操作，文件保持原样：${target}。如确认需要永久删除，请显式传入 permanent=true 并再次审批。`;
           }
           fs.rmSync(target, { recursive: true, force: true });
-          return `✅ 已永久删除：${target}（已留存任务回滚快照）`;
+          return `✅ 已永久删除：${target}（${backupNote}）`;
         }
         case 'web_search': {
           return await this.performWebSearch(String(args.query || ''));

@@ -14,24 +14,6 @@ export interface ProactivePluginConfig {
   dataDir: string;
 }
 
-export interface SkillDraftProposal {
-  name: string;
-  description: string;
-  bodyMarkdown: string;
-  sourceTaskTitle?: string;
-}
-
-function normalizeSkillSlug(raw: string): string {
-  return String(raw || '')
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, '-')
-    .replace(/_/g, '-')
-    .replace(/-+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 48);
-}
-
 function writeJsonAtomic(filePath: string, data: unknown): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
@@ -43,9 +25,7 @@ export class ProactiveIdeasService extends Service {
   static inject = ['llm', 'memory', 'orchestrator'];
 
   private ideasPath: string;
-  private skillDraftsPath: string;
   private ideas: IdeaCard[] = [];
-  private skillDrafts: Record<string, SkillDraftProposal> = {};
   private timer: NodeJS.Timeout | null = null;
   private disposed = false;
   private listeners = new Set<(event: { type: string; data: unknown }) => void>();
@@ -53,9 +33,7 @@ export class ProactiveIdeasService extends Service {
   constructor(ctx: Context, public config: ProactivePluginConfig) {
     super(ctx, 'ideas');
     this.ideasPath = path.join(config.dataDir, 'ideas.json');
-    this.skillDraftsPath = path.join(config.dataDir, 'skill-drafts.json');
     this.loadIdeas();
-    this.loadSkillDrafts();
 
     // P1-18: Manage polling interval cleanly via Cordis ctx.effect so shutdown never leaks timers
     ctx.effect(() => {
@@ -108,26 +86,6 @@ export class ProactiveIdeasService extends Service {
     }
   }
 
-  private loadSkillDrafts(): void {
-    if (!fs.existsSync(this.skillDraftsPath)) return;
-    try {
-      const parsed = JSON.parse(fs.readFileSync(this.skillDraftsPath, 'utf8'));
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        this.skillDrafts = parsed as Record<string, SkillDraftProposal>;
-      }
-    } catch {
-      this.skillDrafts = {};
-    }
-  }
-
-  private saveSkillDrafts(): void {
-    try {
-      writeJsonAtomic(this.skillDraftsPath, this.skillDrafts);
-    } catch {
-      // ignore disk errors
-    }
-  }
-
   listIdeas(): IdeaCard[] {
     return this.ideas.filter((i) => i.status === 'active').slice(-5).reverse();
   }
@@ -158,59 +116,6 @@ export class ProactiveIdeasService extends Service {
       void this.runPatrolNow(false);
     }, ms);
     this.timer.unref?.();
-  }
-
-  /**
-   * TECH-5 (AWM + EvoSkill): Propose a reusable SKILL.md draft card for the user to confirm and promote.
-   */
-  proposeSkillDraft(draft: SkillDraftProposal): IdeaCard | null {
-    const slug = normalizeSkillSlug(draft.name);
-    const body = String(draft.bodyMarkdown || '').trim();
-    if (!slug || !body) return null;
-
-    const desc = String(draft.description || '').trim() || `从历史任务沉淀的可复用技能 (${slug})`;
-    const title = `沉淀新技能：${slug}`;
-
-    // Deduplicate against active skill draft cards for the same skill
-    const existing = this.ideas.find(
-      (i) => i.status === 'active' && (i.title === title || this.skillDrafts[i.id]?.name === slug)
-    );
-    if (existing) {
-      this.skillDrafts[existing.id] = {
-        name: slug,
-        description: desc,
-        bodyMarkdown: body,
-        sourceTaskTitle: draft.sourceTaskTitle,
-      };
-      existing.description = desc;
-      this.saveSkillDrafts();
-      this.saveIdeas();
-      this.emit('ideas:updated', this.listIdeas());
-      return existing;
-    }
-
-    const fromNote = draft.sourceTaskTitle ? `任务「${draft.sourceTaskTitle}」` : '近期复杂任务';
-    const card: IdeaCard = {
-      id: shortId('idea'),
-      title,
-      description: `已从${fromNote}提炼可复用工作流技能「${slug}」：${desc}。点击确认即可保存为永久 SKILL.md 技能。`,
-      suggestedGoal: `将提炼好的技能「${slug}」(${desc}) 保存为本地永久技能 (SKILL.md)。`,
-      reason: draft.sourceTaskTitle ? `技能自动沉淀 · ${draft.sourceTaskTitle}` : '技能自动沉淀 (SKILL.md 草稿)',
-      status: 'active',
-      createdAt: new Date().toISOString(),
-    };
-
-    this.ideas.push(card);
-    this.skillDrafts[card.id] = {
-      name: slug,
-      description: desc,
-      bodyMarkdown: body,
-      sourceTaskTitle: draft.sourceTaskTitle,
-    };
-    this.saveSkillDrafts();
-    this.saveIdeas();
-    this.emit('ideas:updated', this.listIdeas());
-    return card;
   }
 
   async runPatrolNow(manual = true): Promise<IdeaCard[]> {
@@ -316,42 +221,6 @@ ${episodes.slice(0, 1000)}
     const idea = this.ideas.find((i) => i.id === id);
     if (!idea) return null;
 
-    // If this card is a TECH-5 skill draft proposal, install the SKILL.md directly on confirmation!
-    const draft = this.skillDrafts[id];
-    if (draft) {
-      let saved = false;
-      const mcpSkillsAny = this.ctx.get('mcpSkills') as any;
-      if (typeof mcpSkillsAny?.saveSkillDraft === 'function') {
-        const res = mcpSkillsAny.saveSkillDraft(draft.name, draft.description, draft.bodyMarkdown);
-        saved = Boolean(res?.ok);
-      }
-      const creatorAny = this.ctx.get('creator') as any;
-      if (!saved && typeof creatorAny?.createOrUpdateSkill === 'function') {
-        const res = creatorAny.createOrUpdateSkill({
-          name: draft.name,
-          description: draft.description,
-          instructions: draft.bodyMarkdown,
-        });
-        saved = Boolean(res?.ok);
-      }
-
-      if (saved) {
-        idea.status = 'accepted';
-        idea.taskId = `skill:${draft.name}`;
-        delete this.skillDrafts[id];
-        this.saveSkillDrafts();
-        this.saveIdeas();
-        this.emit('ideas:updated', this.listIdeas());
-        void this.ctx.orchestrator
-          .postProactiveAssistantMessage(
-            `✨ 已将技能 **${draft.name}**（${draft.description}）正式保存为本地永久技能，后续遇到同类任务将自动复用。`,
-            ['技能已沉淀']
-          )
-          .catch(() => undefined);
-        return { idea, taskId: idea.taskId };
-      }
-    }
-
     const task = this.ctx.orchestrator.spawnTask({
       title: idea.title,
       goal: idea.suggestedGoal,
@@ -368,10 +237,6 @@ ${episodes.slice(0, 1000)}
     const idea = this.ideas.find((i) => i.id === id);
     if (!idea) return false;
     idea.status = 'dismissed';
-    if (this.skillDrafts[id]) {
-      delete this.skillDrafts[id];
-      this.saveSkillDrafts();
-    }
     this.saveIdeas();
     this.emit('ideas:updated', this.listIdeas());
     return true;

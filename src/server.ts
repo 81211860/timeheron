@@ -875,7 +875,20 @@ export async function startTimeHeronServer(opts?: StartServerOptions): Promise<R
     res.json(out);
   });
 
-  app.post('/api/memory/index-folder', (req, res) => {
+  app.get('/api/docs/indexed', (_req, res) => {
+    const folders = ctx.llm.getConfig().proactive?.authorizedFolders || [];
+    res.json({ ok: true, ...ctx.docs.getKnowledgeBaseSummary(folders) });
+  });
+
+  const pruneUnauthorizedDocuments = (folders: string[]) => {
+    try {
+      ctx.docs.pruneOutsideFolders(folders);
+    } finally {
+      ctx.memory.pruneUnauthorizedAssetFacts(folders);
+    }
+  };
+
+  app.post('/api/memory/index-folder', async (req, res) => {
     const dirPath = String(req.body?.path || '').trim();
     if (!dirPath) {
       res.status(400).json({ error: '目录路径不能为空' });
@@ -892,7 +905,27 @@ export async function startTimeHeronServer(opts?: StartServerOptions): Promise<R
           },
         });
       }
-      res.json(out);
+      let fullText;
+      let revoked = false;
+      try {
+        fullText = await ctx.docs.indexAuthorizedFolder(out.folder);
+      } finally {
+        // A config update may have revoked the folder while an Office document was being parsed.
+        const folders = ctx.llm.getConfig().proactive.authorizedFolders || [];
+        revoked = !folders.includes(out.folder);
+        if (revoked) pruneUnauthorizedDocuments(folders);
+      }
+      if (revoked) {
+        res.status(409).json({ error: '索引期间目录授权已撤销。' });
+        return;
+      }
+      res.json({
+        ...out,
+        fullTextIndexed: fullText.indexed,
+        fullTextSkipped: fullText.skipped,
+        fullTextRemoved: fullText.removed,
+        fullTextWarnings: fullText.warnings,
+      });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
     }
@@ -943,13 +976,11 @@ export async function startTimeHeronServer(opts?: StartServerOptions): Promise<R
 
   app.put('/api/config', (req, res) => {
     ctx.llm.updateConfig(req.body || {});
+    if (req.body?.proactive?.authorizedFolders !== undefined) {
+      pruneUnauthorizedDocuments(ctx.llm.getConfig().proactive.authorizedFolders || []);
+    }
     ctx.ideas.startScheduler();
     ctx.bridges.syncBridges();
-    try {
-      ctx.docs?.syncAuthorizedFolderWatchers?.();
-    } catch {
-      // ignore invalid folder watch errors during config save
-    }
     try {
       ctx.watchers?.syncWatchers?.();
     } catch {

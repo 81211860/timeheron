@@ -90,7 +90,7 @@ export function MemoryStudio({
   const [flushing, setFlushing] = useState(false);
   const [consolidating, setConsolidating] = useState(false);
   const [exporting, setExporting] = useState(false);
-  const [notice, setNotice] = useState<{ text: string; isError?: boolean } | null>(null);
+  const [notice, setNotice] = useState<{ text: string; isError?: boolean; warnings?: string[] } | null>(null);
 
   const [refQuery, setRefQuery] = useState('');
   const [refResult, setRefResult] = useState('');
@@ -100,6 +100,12 @@ export function MemoryStudio({
   const [selectedCommitHash, setSelectedCommitHash] = useState('');
   const [selectedDiff, setSelectedDiff] = useState('');
   const [toolsOpen, setToolsOpen] = useState(false);
+  const [indexedSummary, setIndexedSummary] = useState<{
+    totalIndexedDocs: number;
+    folders: Array<{ folder: string; docCount: number; lastIndexedAt: string | null }>;
+  }>({ totalIndexedDocs: 0, folders: [] });
+  const [reindexingFolder, setReindexingFolder] = useState<string | null>(null);
+  const folderBusy = indexing || reindexingFolder !== null;
 
   const isVolumeTab = VOLUME_LABELS.some((v) => v.key === activeTab);
 
@@ -128,9 +134,42 @@ export function MemoryStudio({
     }
   }, [activeTab, isVolumeTab, showSuperseded, debouncedQuery]);
 
+  const loadIndexedSummary = useCallback(async () => {
+    try {
+      const r = await fetch('/api/docs/indexed');
+      if (!r.ok) return;
+      const d = await r.json();
+      if (d && Array.isArray(d.folders)) {
+        setIndexedSummary({
+          totalIndexedDocs: Number(d.totalIndexedDocs || 0),
+          folders: d.folders,
+        });
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
   useEffect(() => {
     void loadFacts();
   }, [loadFacts, memory?.state?.lastUpdatedAt]);
+
+  useEffect(() => {
+    void loadIndexedSummary();
+  }, [loadIndexedSummary]);
+
+  useEffect(() => {
+    if (toolsOpen || activeTab === 'assets') {
+      void loadIndexedSummary();
+    }
+  }, [toolsOpen, activeTab, loadIndexedSummary]);
+
+  const handlePickFolder = async () => {
+    const picked = await window.timeheronDesktop?.selectFolder?.();
+    if (picked) {
+      setFolderInput(picked);
+    }
+  };
 
   const handleFlush = async () => {
     setFlushing(true);
@@ -198,25 +237,38 @@ export function MemoryStudio({
     }
   };
 
-  const handleIndexFolder = async () => {
-    if (!folderInput.trim()) return;
-    setIndexing(true);
+  const handleIndexFolder = async (overridePath?: string) => {
+    const target = (overridePath ?? folderInput).trim();
+    if (!target || folderBusy) return;
+    if (overridePath) {
+      setReindexingFolder(target);
+    } else {
+      setIndexing(true);
+    }
     setNotice(null);
     try {
       const r = await fetch('/api/memory/index-folder', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ path: folderInput.trim() }),
+        body: JSON.stringify({ path: target }),
       });
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || '索引失败');
-      setNotice({ text: `已为「${d.folder}」的 ${d.indexedCount} 个文件建立索引。` });
-      setActiveTab('assets');
-      await onRefresh();
+      const ft = typeof d.fullTextIndexed === 'number' ? d.fullTextIndexed : d.indexedCount;
+      setNotice({
+        text: `「${d.folder}」已索引 ${ft} 篇文档。`,
+        warnings: [...(d.warnings || []), ...(d.fullTextWarnings || [])],
+      });
+      if (!overridePath) {
+        setFolderInput('');
+        setActiveTab('assets');
+      }
+      await Promise.all([onRefresh(), loadIndexedSummary(), loadFacts()]);
     } catch (e) {
       setNotice({ text: `索引失败：${e instanceof Error ? e.message : String(e)}`, isError: true });
     } finally {
       setIndexing(false);
+      setReindexingFolder(null);
     }
   };
 
@@ -370,7 +422,14 @@ export function MemoryStudio({
                 : 'bg-[var(--bg-surface)] border-[var(--accent-ring)]/40 text-[var(--text-main)]'
             }`}
           >
-            <span>{notice.text}</span>
+            <div role="status" className="min-w-0 break-words">
+              {notice.text}
+              {!!notice.warnings?.length && (
+                <ul className="mt-1 max-h-32 overflow-y-auto text-[var(--amber-text)]">
+                  {notice.warnings.map((warning, i) => <li key={i}>{warning}</li>)}
+                </ul>
+              )}
+            </div>
             <button
               type="button"
               onClick={() => setNotice(null)}
@@ -531,6 +590,91 @@ export function MemoryStudio({
                 </pre>
               ) : (
                 <div className="space-y-4">
+                  {activeTab === 'assets' && (
+                    <div className="p-4 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-soft)] space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-xs font-semibold text-[var(--text-main)] flex items-center gap-1.5">
+                          <FolderSearch className="w-4 h-4 text-[var(--sage-text)]" /> 本地文件夹全文知识库（纯本地 FTS5 · 零向量库）
+                        </div>
+                        {indexedSummary.totalIndexedDocs > 0 && (
+                          <span className="text-[11px] px-2 py-0.5 rounded-full bg-[var(--sage-soft)] text-[var(--sage-text)] font-medium">
+                            已全文索引 {indexedSummary.totalIndexedDocs} 篇文档
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        <input
+                          value={folderInput}
+                          onChange={(e) => setFolderInput(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                              e.preventDefault();
+                              void handleIndexFolder();
+                            }
+                          }}
+                          placeholder="输入或选择本地文件夹路径（如 ~/Documents），对话即可跨文件秒搜 Word/Excel/PPT/PDF"
+                          aria-label="知识库文件夹路径"
+                          className="flex-1 min-w-[220px] px-3 py-2 text-xs rounded-[10px] border border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-main)] placeholder:text-[var(--text-muted)] outline-none focus:border-[var(--accent-ring)] font-mono"
+                        />
+                        {window.timeheronDesktop?.selectFolder && (
+                          <button
+                            type="button"
+                            disabled={folderBusy}
+                            onClick={() => void handlePickFolder()}
+                            className="px-3 py-2 rounded-[10px] border border-[var(--border-soft)] bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)] text-xs font-medium text-[var(--text-main)] disabled:opacity-40 cursor-pointer shrink-0 apple-press"
+                          >
+                            选择文件夹
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void handleIndexFolder()}
+                          disabled={folderBusy || !folderInput.trim()}
+                          className="px-3.5 py-2 rounded-[10px] bg-[var(--accent)] text-white text-xs font-medium hover:bg-[var(--accent-hover)] disabled:opacity-40 cursor-pointer shrink-0 apple-press"
+                        >
+                          {indexing ? '索引中…' : '建立全文索引'}
+                        </button>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                        <span>快捷填入：</span>
+                        {['~/Desktop', '~/Documents', '~/Downloads'].map((preset) => (
+                          <button
+                            key={preset}
+                            type="button"
+                            onClick={() => setFolderInput(preset)}
+                            className="px-2 py-0.5 rounded-md bg-[var(--bg-surface)] border border-[var(--border-soft)] hover:border-[var(--accent-ring)] font-mono text-[var(--text-secondary)] cursor-pointer"
+                          >
+                            {preset}
+                          </button>
+                        ))}
+                      </div>
+                      {indexedSummary.folders.length > 0 && (
+                        <div className="space-y-1.5 pt-1">
+                          {indexedSummary.folders.map((item) => (
+                            <div
+                              key={item.folder}
+                              className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-soft)] text-[11px]"
+                            >
+                              <span className="truncate font-mono text-[var(--text-secondary)]" title={item.folder}>
+                                {item.folder}
+                              </span>
+                              <div className="flex items-center gap-2 shrink-0">
+                                <span className="text-[var(--text-muted)]">{item.docCount} 篇</span>
+                                <button
+                                  type="button"
+                                  disabled={folderBusy}
+                                  onClick={() => void handleIndexFolder(item.folder)}
+                                  className="text-[var(--accent-text)] hover:underline disabled:opacity-45 cursor-pointer"
+                                >
+                                  {reindexingFolder === item.folder ? '刷新中…' : '刷新索引'}
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
                   {loadingFacts && facts.length === 0 ? (
                     <div className="py-12 text-center text-xs text-[var(--text-muted)]">加载记忆中…</div>
                   ) : activeFacts.length === 0 ? (
@@ -831,15 +975,22 @@ export function MemoryStudio({
         {toolsOpen && (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-4 space-y-2.5 shadow-[var(--shadow-card)]">
-              <div className="text-xs font-semibold text-[var(--text-main)] flex items-center gap-1.5">
-                <FolderSearch className="w-4 h-4 text-[var(--sage-text)]" /> 索引文件夹
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-xs font-semibold text-[var(--text-main)] flex items-center gap-1.5">
+                  <FolderSearch className="w-4 h-4 text-[var(--sage-text)]" /> 索引文件夹（纯本地全文检索）
+                </div>
+                {indexedSummary.totalIndexedDocs > 0 && (
+                  <span className="text-[11px] text-[var(--text-muted)]">
+                    已索引 {indexedSummary.totalIndexedDocs} 篇
+                  </span>
+                )}
               </div>
               <div className="flex gap-2">
                 <input
                   value={folderInput}
                   onChange={(e) => setFolderInput(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                       e.preventDefault();
                       void handleIndexFolder();
                     }
@@ -848,15 +999,50 @@ export function MemoryStudio({
                   aria-label="文件夹路径"
                   className="flex-1 min-w-0 px-3 py-2 text-xs rounded-[10px] border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)] placeholder:text-[var(--text-muted)] outline-none focus:border-[var(--accent-ring)]"
                 />
+                {window.timeheronDesktop?.selectFolder && (
+                  <button
+                    type="button"
+                    disabled={folderBusy}
+                    onClick={() => void handlePickFolder()}
+                    className="px-3 py-2 rounded-[10px] border border-[var(--border-soft)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-subtle)] text-xs font-medium text-[var(--text-main)] disabled:opacity-40 cursor-pointer shrink-0 apple-press"
+                  >
+                    选目录
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => void handleIndexFolder()}
-                  disabled={indexing || !folderInput.trim()}
+                  disabled={folderBusy || !folderInput.trim()}
                   className="px-3.5 py-2 rounded-[10px] bg-[var(--text-main)] text-[var(--bg-surface)] text-xs font-medium hover:opacity-85 disabled:opacity-40 cursor-pointer shrink-0 apple-press"
                 >
                   {indexing ? '索引中…' : '索引'}
                 </button>
               </div>
+              {indexedSummary.folders.length > 0 && (
+                <div className="space-y-1.5 pt-1">
+                  {indexedSummary.folders.map((item) => (
+                    <div
+                      key={item.folder}
+                      className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-soft)] text-[11px]"
+                    >
+                      <span className="truncate font-mono text-[var(--text-secondary)]" title={item.folder}>
+                        {item.folder}
+                      </span>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="text-[var(--text-muted)]">{item.docCount} 篇</span>
+                        <button
+                          type="button"
+                          disabled={folderBusy}
+                          onClick={() => void handleIndexFolder(item.folder)}
+                          className="text-[var(--accent-text)] hover:underline disabled:opacity-45 cursor-pointer"
+                        >
+                          {reindexingFolder === item.folder ? '刷新中…' : '刷新'}
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
 
             <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-4 space-y-2.5 shadow-[var(--shadow-card)]">

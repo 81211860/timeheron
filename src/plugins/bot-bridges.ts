@@ -625,6 +625,7 @@ export class BotBridgesService extends Service {
    * - WeChat / QQ: sends segmented full report (never arbitrarily truncated to 300 chars) + artifact access note.
    */
   async pushTaskCompletion(task: TaskRecord): Promise<Record<string, string>> {
+    if (task.source !== 'remote') return {};
     const cfg = this.ctx.llm.getConfig().remote;
     if (!cfg.enabled) return {};
 
@@ -638,11 +639,13 @@ export class BotBridgesService extends Service {
     const rawSummary = (task.summary || task.error || task.currentAction || '已完成处理').trim();
     const boundedSummary = rawSummary.length > 10_000 ? `${rawSummary.slice(0, 10_000)}\n...(正文过长，完整内容请查看成品文件或网页端)` : rawSummary;
     const artifacts = (task.artifacts || []).filter((a) => Boolean(a));
-    const existingArtifacts = artifacts.filter((a) => a.filePath && fs.existsSync(a.filePath));
+    // Never broadcast partial/unverified artifacts on failed or cancelled tasks!
+    const safeArtifacts = task.status === 'completed' ? artifacts : [];
+    const existingArtifacts = safeArtifacts.filter((a) => a.filePath && fs.existsSync(a.filePath));
 
     const artListLines =
-      artifacts.length > 0
-        ? `\n\n📎 已产出 ${artifacts.length} 个成品文件：\n${artifacts.map((a) => `- 《${a.title}》 (${a.relativePath})`).join('\n')}`
+      safeArtifacts.length > 0
+        ? `\n\n📎 已产出 ${safeArtifacts.length} 个成品文件：\n${safeArtifacts.map((a) => `- 《${a.title}》 (${a.relativePath})`).join('\n')}`
         : '';
 
     const fullHeaderAndBody = `${statusLabel} · ${task.title}\n\n${boundedSummary}${artListLines}`;
@@ -717,13 +720,13 @@ export class BotBridgesService extends Service {
 
     // 3. WeChat: segmented full report + readable text artifact excerpt + clear access instructions
     if (cfg.wechat?.enabled) {
-      const wxReport = this.buildSegmentedReportWithArtifacts(statusLabel, task.title, boundedSummary, artifacts);
+      const wxReport = this.buildSegmentedReportWithArtifacts(statusLabel, task.title, boundedSummary, safeArtifacts);
       out.wechat = await this.sendWechatChannelText(wxReport);
     }
 
     // 4. QQ: segmented full report + artifact access instructions
     if (cfg.qq?.enabled) {
-      const qqReport = this.buildSegmentedReportWithArtifacts(statusLabel, task.title, boundedSummary, artifacts);
+      const qqReport = this.buildSegmentedReportWithArtifacts(statusLabel, task.title, boundedSummary, safeArtifacts);
       out.qq = await this.sendQqChannelText(qqReport);
     }
 
@@ -733,7 +736,7 @@ export class BotBridgesService extends Service {
         event: 'task_completed',
         taskId: task.id,
         status: task.status,
-        artifacts: artifacts.map((a) => ({ id: a.id, title: a.title, kind: a.kind, relativePath: a.relativePath })),
+        artifacts: safeArtifacts.map((a) => ({ id: a.id, title: a.title, kind: a.kind, relativePath: a.relativePath })),
       });
     }
 

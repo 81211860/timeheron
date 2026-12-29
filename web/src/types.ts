@@ -80,7 +80,7 @@ export interface VoiceConfig {
   sttBaseUrl?: string;
   sttApiKey?: string;
   sttModel?: string;
-  ttsMode?: 'off' | 'browser' | 'edge';
+  ttsMode?: 'off' | 'browser';
   ttsVoice?: string;
 }
 
@@ -340,8 +340,12 @@ export interface FileSnapshotRecord {
   id: string;
   taskId: string;
   targetPath: string;
+  movedToPath?: string;
   existedBefore: boolean;
   backupPath?: string;
+  afterHash?: string;
+  afterMtimeMs?: number;
+  skippedBackupReason?: string;
   createdAt: string;
   action: 'write' | 'edit' | 'move' | 'delete';
   diffPreview?: string;
@@ -435,6 +439,7 @@ export interface TimeHeronDesktopAPI {
   captureScreenDataUrl: () => Promise<string | null>;
   hideQuickBar: () => void;
   openMainWindow: (route?: string) => void;
+  selectFolder?: () => Promise<string | null>;
   openPathInExplorer: (targetPath: string) => Promise<string>;
   trashPath: (targetPath: string) => Promise<boolean>;
   getLoginItem: () => Promise<boolean>;

@@ -63,7 +63,7 @@ interface MarkdownFactMeta {
 }
 
 const DEFAULT_USER_SKETCH =
-  '实用主义的创造者，偏爱利落、自然、有分寸的沟通方式——不爱看啰嗦流程和系统黑话，重结果和真实体验。平时只跟大总管一人对话，交代过的细节希望自然记住、需要时能随时调出。';
+  '尚未形成个人画像——正常聊天后，这里会自动沉淀你的称呼偏好、工作习惯与长期关注点（100% 仅存本地）。';
 
 const SLEEP_IDLE_THRESHOLD_MS = 30 * 60 * 1000; // 30 minutes idle
 const SLEEP_CHECK_INTERVAL_MS = 5 * 60 * 1000; // check every 5 minutes
@@ -93,7 +93,6 @@ export class AociMemoryService extends Service {
   private consolidating = false;
   private lastActivityAt = Date.now();
   private lastConsolidationAt = 0;
-  private queryEmbeddingCache = new Map<string, { vec: number[]; ts: number }>();
   private listeners = new Set<(event: { type: string; data: unknown }) => void>();
 
   constructor(ctx: Context, public config: AociMemoryConfig) {
@@ -279,42 +278,11 @@ export class AociMemoryService extends Service {
 
   /**
    * Zero-LLM millisecond associative pre-recall injected ephemerally into each Boss turn.
-   * Uses FTS5 + CJK bigram IDF + 2-hop `linked_fact_ids` graph walk (+ cached vector if available).
+   * Uses FTS5 + CJK bigram IDF + 2-hop `linked_fact_ids` graph walk.
    */
   autoRecallForTurn(query: string, recentContext?: string, maxTokens = 1200): AutoRecallResult {
     this.lastActivityAt = Date.now();
-    const cached = this.queryEmbeddingCache.get(query.trim());
-    const queryEmbedding =
-      cached && Date.now() - cached.ts < 5 * 60 * 1000 ? cached.vec : undefined;
-    return this.store.autoRecall(query, { recentContext, maxTokens, queryEmbedding });
-  }
-
-  /**
-   * TECH-8: Async hybrid recall combining FTS5 + pure-JS Float32Array vector RRF + 2-hop graph walk.
-   * Seamlessly degrades to FTS5 + bigram + graph walk when no embedding endpoint is configured.
-   */
-  async autoRecallHybrid(
-    query: string,
-    recentContext?: string,
-    maxTokens = 1200
-  ): Promise<AutoRecallResult> {
-    this.lastActivityAt = Date.now();
-    const key = query.trim();
-    let queryEmbedding: number[] | null = null;
-    const cached = this.queryEmbeddingCache.get(key);
-    if (cached && Date.now() - cached.ts < 5 * 60 * 1000) {
-      queryEmbedding = cached.vec;
-    } else if (key) {
-      queryEmbedding = await this.ctx.llm.embedText(key).catch(() => null);
-      if (queryEmbedding) {
-        this.queryEmbeddingCache.set(key, { vec: queryEmbedding, ts: Date.now() });
-        if (this.queryEmbeddingCache.size > 128) {
-          const firstKey = this.queryEmbeddingCache.keys().next().value;
-          if (firstKey !== undefined) this.queryEmbeddingCache.delete(firstKey);
-        }
-      }
-    }
-    return this.store.autoRecall(query, { recentContext, maxTokens, queryEmbedding });
+    return this.store.autoRecall(query, { recentContext, maxTokens });
   }
 
   /**
@@ -337,27 +305,7 @@ export class AociMemoryService extends Service {
     const fact = this.store.upsertFact(input);
     this.exportVolumeMarkdown(input.volume);
     this.exportRootMarkdown();
-    if (!input.embedding && input.volume !== 'assets') {
-      void this.backfillEmbeddingsForFacts([fact]).catch(() => {});
-    }
     return fact;
-  }
-
-  private async backfillEmbeddingsForFacts(facts: StoredFact[]): Promise<number> {
-    if (this.disposed || facts.length === 0) return 0;
-    let embedded = 0;
-    for (const f of facts) {
-      if (this.disposed) break;
-      const text = [f.subject, f.aliases.join(' '), f.relation, f.factText, f.constraintText]
-        .filter(Boolean)
-        .join(' ');
-      const vec = await this.ctx.llm.embedText(text).catch(() => null);
-      if (!vec) break; // No embedding provider configured; stop early with zero wasted latency
-      if (this.disposed) break;
-      this.store.setFactEmbedding(f.id, vec);
-      embedded++;
-    }
-    return embedded;
   }
 
   /**
@@ -383,19 +331,6 @@ export class AociMemoryService extends Service {
     this.exportRootMarkdown();
     this.commitChanges(`memory: update fact #${id} (${updated.subject})`);
 
-    // Opportunistically refresh embedding in background
-    const text = [updated.subject, updated.relation || '', updated.fact, updated.constraintText || '']
-      .filter(Boolean)
-      .join(' ');
-    void this.ctx.llm
-      .embedText(text)
-      .then((vec) => {
-        if (vec && !this.disposed) {
-          this.store.setFactEmbedding(id, vec);
-        }
-      })
-      .catch(() => {});
-
     return updated;
   }
 
@@ -413,6 +348,15 @@ export class AociMemoryService extends Service {
     this.exportRootMarkdown();
     this.commitChanges(`memory: delete fact #${id}`);
     return true;
+  }
+
+  pruneUnauthorizedAssetFacts(allowedFolders: string[]): number {
+    const removed = this.store.pruneUnauthorizedAssetFacts(allowedFolders);
+    if (removed) {
+      this.exportVolumeMarkdown('assets');
+      this.exportRootMarkdown();
+    }
+    return removed;
   }
 
   /**
@@ -450,12 +394,6 @@ export class AociMemoryService extends Service {
     }
     this.consolidating = true;
     try {
-      // Opportunistically backfill a few missing embeddings before building links
-      const missingEmb = this.store.listActiveFactsMissingEmbeddings(16);
-      if (missingEmb.length > 0) {
-        await this.backfillEmbeddingsForFacts(missingEmb).catch(() => 0);
-      }
-
       if (this.disposed) return { deduped: 0, expired: 0, linked: 0 };
       const res = this.store.runSleepConsolidation();
       this.lastConsolidationAt = Date.now();
@@ -681,7 +619,6 @@ export class AociMemoryService extends Service {
             validFrom: meta.validFrom,
             validTo: meta.validTo,
             importance: meta.importance,
-            linkedFactIds: meta.linkedFactIds,
           });
         }
       }
@@ -697,9 +634,6 @@ export class AociMemoryService extends Service {
         ...(restoredSketch !== undefined ? { userSketch: restoredSketch } : {}),
         recapText: restoredRecap,
       });
-
-      // Clear in-memory caches so stale recall/embeddings never linger after rollback
-      this.queryEmbeddingCache.clear();
 
       const newHead = this.commitChanges(`rollback: restore AOCI memory tree to ${cleanHash}`);
       return { ok: true, newHead: newHead || cleanHash };
@@ -930,11 +864,6 @@ ${transcript}
       const commit = this.commitChanges(
         `librarian: indexed ${batchTurns.length} turns (+${validDeltas.length} memories)`
       );
-
-      // Opportunistically compute optional vector embeddings in background
-      if (insertedFacts.length > 0 && !this.disposed) {
-        void this.backfillEmbeddingsForFacts(insertedFacts).catch(() => {});
-      }
 
       if (allNewTurns.length > batchTurns.length && !this.disposed) {
         this.scheduleShadowLibrarian(1000);

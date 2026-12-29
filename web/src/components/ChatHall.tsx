@@ -175,7 +175,7 @@ export function ChatHall({
   totalTaskCount: number;
   permissionMode: PermissionMode;
   thinkingLevel: ThinkingLevel;
-  ttsMode?: 'off' | 'browser' | 'edge';
+  ttsMode?: 'off' | 'browser';
   ttsVoice?: string;
   onSelectSession: (id: string) => void;
   onCreateSession: () => Promise<void>;
@@ -502,6 +502,10 @@ export function ChatHall({
     const text = (explicitText ?? input).trim();
     const imgsToSend = isRecipe ? [] : pendingImages;
     if ((!text && imgsToSend.length === 0) || isGenerating) return;
+    if (needsApiKey) {
+      setComposerError('尚未配置可用的模型渠道，请先点击上方「去设置」启用一个 API 渠道。');
+      return;
+    }
 
     setComposerError('');
     setRecipesForceOpen(false);
@@ -1149,14 +1153,16 @@ export function ChatHall({
         <div className="max-w-[740px] mx-auto space-y-7">
           {needsApiKey && (
             <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-soft)] px-4 py-3 flex items-center justify-between gap-3 shadow-[var(--shadow-card)]">
-              <span className="text-[13px] text-[var(--text-secondary)]">尚未配置模型 API Key</span>
+              <span className="text-[13px] text-[var(--text-secondary)]">
+                首次使用：填入任意模型 API Key（或开启本地 Ollama）即可开聊
+              </span>
               {onOpenSettings && (
                 <button
                   type="button"
                   onClick={onOpenSettings}
                   className="px-3.5 py-1.5 rounded-[10px] bg-[var(--accent)] text-white text-xs font-medium hover:bg-[var(--accent-hover)] cursor-pointer shrink-0 apple-press"
                 >
-                  去设置
+                  去配置渠道
                 </button>
               )}
             </div>
@@ -1813,10 +1819,10 @@ export function ChatHall({
               ) : (
                 <button
                   type="submit"
-                  disabled={!input.trim() && pendingImages.length === 0}
+                  disabled={needsApiKey || (!input.trim() && pendingImages.length === 0)}
                   aria-label="发送消息"
                   className="w-8 h-8 rounded-[10px] bg-[var(--accent)] text-white flex items-center justify-center hover:bg-[var(--accent-hover)] disabled:opacity-35 cursor-pointer apple-press shrink-0"
-                  title="发送 (Enter)"
+                  title={needsApiKey ? '请先在设置中配置并启用模型渠道' : '发送 (Enter)'}
                 >
                   <Send className="w-3.5 h-3.5" />
                 </button>

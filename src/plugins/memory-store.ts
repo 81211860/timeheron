@@ -3,6 +3,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import type { MemoryFactItem, SessionTurn, VolumeName } from '../types.js';
 import { estimateTokens, shortId } from '../utils/tokens.js';
+import { isPathInsideDir } from './sentinel-gate.js';
 
 const require = createRequire(import.meta.url);
 
@@ -54,7 +55,6 @@ export interface UpsertFactInput {
   validTo?: string;
   importance?: number;
   linkedFactIds?: number[];
-  embedding?: Float32Array | number[] | null;
 }
 
 export interface MemoryCheckpoint {
@@ -160,40 +160,6 @@ export function extractTokens(text: string): Map<string, number> {
 }
 
 /**
- * Pure JS Float32Array <-> SQLite BLOB helpers (TECH-8: zero native sqlite-vec / ONNX).
- */
-export function encodeEmbedding(vec: number[] | Float32Array): Uint8Array {
-  const f32 = vec instanceof Float32Array ? vec : Float32Array.from(vec);
-  return new Uint8Array(f32.buffer, f32.byteOffset, f32.byteLength).slice();
-}
-
-export function decodeEmbedding(blob: unknown): Float32Array | null {
-  if (!blob) return null;
-  if (blob instanceof Uint8Array) {
-    if (blob.byteLength === 0 || blob.byteLength % 4 !== 0) return null;
-    const copy = blob.slice();
-    return new Float32Array(copy.buffer, copy.byteOffset, copy.byteLength / 4);
-  }
-  return null;
-}
-
-export function cosineSimilarity(a: Float32Array | number[], b: Float32Array | number[]): number {
-  if (a.length === 0 || a.length !== b.length) return 0;
-  let dot = 0;
-  let normA = 0;
-  let normB = 0;
-  for (let i = 0; i < a.length; i++) {
-    const av = a[i];
-    const bv = b[i];
-    dot += av * bv;
-    normA += av * av;
-    normB += bv * bv;
-  }
-  const denom = Math.sqrt(normA) * Math.sqrt(normB);
-  return denom > 1e-12 ? dot / denom : 0;
-}
-
-/**
  * TECH-7 Bi-temporal validity check: date-only YYYY-MM-DD stays valid through end of that day.
  */
 export function isFactCurrentlyValid(validTo?: string | null, nowIso?: string): boolean {
@@ -205,6 +171,10 @@ export function isFactCurrentlyValid(validTo?: string | null, nowIso?: string): 
   if (Number.isNaN(parsedEnd)) return true;
   const nowMs = nowIso ? Date.parse(nowIso) : Date.now();
   return parsedEnd >= nowMs;
+}
+
+function factTokenSet(f: StoredFact): Set<string> {
+  return new Set(extractTokens(`${f.subject} ${f.aliases.join(' ')} ${f.factText} ${f.constraintText}`).keys());
 }
 
 function parseNumberList(raw: unknown): number[] {
@@ -673,8 +643,6 @@ export class SqliteMemoryStore {
       const linkedFactIds = Array.from(
         new Set((input.linkedFactIds || []).filter((n) => Number.isInteger(n) && n > 0))
       );
-      const embeddingBlob =
-        input.embedding && input.embedding.length > 0 ? encodeEmbedding(input.embedding) : null;
 
       const candRows = this.db
         .prepare(
@@ -693,10 +661,6 @@ export class SqliteMemoryStore {
           (f.validTo || null) === validTo
       );
       if (exactDup) {
-        // Merge any newly supplied aliases or embedding onto existing exact duplicate
-        if (embeddingBlob) {
-          this.db.prepare('UPDATE facts SET embedding = ? WHERE id = ?').run(embeddingBlob, exactDup.id);
-        }
         return exactDup;
       }
 
@@ -731,10 +695,10 @@ export class SqliteMemoryStore {
         .prepare(
           `INSERT INTO facts (
              id, volume, subject, scope, aliases, relation, fact_text, constraint_text,
-             status, ref_coord, valid_from, valid_to, importance, linked_fact_ids, embedding,
+             status, ref_coord, valid_from, valid_to, importance, linked_fact_ids,
              created_at, updated_at
            )
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?)`
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           newId,
@@ -750,7 +714,6 @@ export class SqliteMemoryStore {
           validTo,
           importance,
           linkedFactIds.length > 0 ? JSON.stringify(linkedFactIds) : null,
-          embeddingBlob,
           now,
           now
         );
@@ -904,12 +867,6 @@ export class SqliteMemoryStore {
             )
           : cur.linkedFactIds;
 
-      const textChanged =
-        nextSubject !== cur.subject ||
-        nextRelation !== cur.relation ||
-        nextFactText !== cur.factText ||
-        nextConstraint !== cur.constraintText;
-
       this.db
         .prepare(
           `UPDATE facts
@@ -922,7 +879,6 @@ export class SqliteMemoryStore {
                valid_to = ?,
                importance = ?,
                linked_fact_ids = ?,
-               embedding = CASE WHEN ? THEN NULL ELSE embedding END,
                updated_at = ?
            WHERE rowid = ?`
         )
@@ -936,7 +892,6 @@ export class SqliteMemoryStore {
           nextValidTo,
           nextImportance,
           nextLinked.length > 0 ? JSON.stringify(nextLinked) : null,
-          textChanged ? 1 : 0,
           now,
           id
         );
@@ -992,34 +947,26 @@ export class SqliteMemoryStore {
     });
   }
 
-  /**
-   * TECH-8: Store optional Float32Array embedding BLOB for a fact.
-   */
-  setFactEmbedding(factIdOrRowId: string | number, vec: number[] | Float32Array): void {
-    if (this.closed || !vec || vec.length === 0) return;
-    const blob = encodeEmbedding(vec);
-    if (typeof factIdOrRowId === 'number') {
-      this.db.prepare('UPDATE facts SET embedding = ? WHERE rowid = ?').run(blob, factIdOrRowId);
-    } else {
-      this.db.prepare('UPDATE facts SET embedding = ? WHERE id = ?').run(blob, factIdOrRowId);
-    }
-  }
-
-  listActiveFactsMissingEmbeddings(limit = 20): StoredFact[] {
-    const rows = this.db
-      .prepare(
-        `SELECT rowid AS numeric_id, * FROM facts
-         WHERE status = 'active' AND embedding IS NULL AND volume != 'assets'
-         ORDER BY importance DESC, updated_at DESC
-         LIMIT ?`
-      )
-      .all(limit);
-    return rows.map((r) => this.rowToFact(r));
+  pruneUnauthorizedAssetFacts(allowedFolders: string[]): number {
+    const roots = allowedFolders.filter((folder) => folder.trim());
+    return this.withTransaction(() => {
+      // Include replaced previews: the Markdown export also contains superseded facts.
+      const rows = this.db.prepare(
+        "SELECT rowid AS numeric_id, ref_coord FROM facts WHERE volume = 'assets' AND ref_coord LIKE 'file:%'"
+      ).all();
+      let removed = 0;
+      for (const row of rows) {
+        const file = String(row.ref_coord).slice('file:'.length);
+        if (path.isAbsolute(file) && roots.some((root) => isPathInsideDir(root, file))) continue;
+        if (this.deleteFactItem(Number(row.numeric_id)).deleted) removed++;
+      }
+      return removed;
+    });
   }
 
   /**
    * P1-12: Clear and atomically re-import facts (+ optional checkpoint restore) in ONE single transaction!
-   * Used when Git Time Machine rolls back Markdown volumes.
+   * Used when Git Time Machine rolls back Markdown volumes; rebuilds `linked_fact_ids` cleanly from fresh rowids.
    */
   replaceAllActiveFacts(
     facts: UpsertFactInput[],
@@ -1028,7 +975,7 @@ export class SqliteMemoryStore {
     this.withTransaction(() => {
       this.db.exec('DELETE FROM fact_tokens; DELETE FROM facts_fts; DELETE FROM facts;');
       for (const f of facts) {
-        this.upsertFact(f);
+        this.upsertFact({ ...f, linkedFactIds: undefined });
       }
       if (checkpointRestore) {
         this.saveCheckpoint({
@@ -1041,7 +988,102 @@ export class SqliteMemoryStore {
             : {}),
         });
       }
+      this.rebuildActiveGraphLinksInTx();
     });
+  }
+
+  // Restored rowids are new. Link every valid fact without expiring or merging any imported record.
+  private rebuildActiveGraphLinksInTx(): void {
+    const now = new Date().toISOString();
+    const nodes = this.db.prepare(
+      "SELECT rowid AS numeric_id, * FROM facts WHERE status = 'active' AND volume != 'assets' ORDER BY updated_at DESC, rowid DESC"
+    ).all()
+      .map((row) => this.rowToFact(row))
+      .filter((fact) => isFactCurrentlyValid(fact.validTo, now))
+      .map((fact) => ({ fact, tokSet: factTokenSet(fact) }));
+    this.linkGraphNodesInTx(nodes);
+  }
+
+  private linkGraphNodesInTx(
+    graphNodes: Array<{ fact: StoredFact; tokSet: Set<string> }>,
+    touched?: Set<VolumeName>
+  ): number {
+    let linked = 0;
+    // Restores have no 350-record cap. Keep only the six best candidates per fact, even for dense graphs.
+    const candidateLinks = new Map<number, Array<{ targetId: number; score: number }>>();
+    const consider = (from: number, targetId: number, score: number) => {
+      const list = candidateLinks.get(from) ?? [];
+      if (list.length === 6 && list[5].score >= score) return;
+      list.push({ targetId, score });
+      list.sort((a, b) => b.score - a.score);
+      if (list.length > 6) list.pop();
+      candidateLinks.set(from, list);
+    };
+    for (let i = 0; i < graphNodes.length; i++) {
+      const a = graphNodes[i];
+      const aSubjLower = a.fact.subject.toLowerCase();
+      const aTextLower = `${a.fact.subject} ${a.fact.relation} ${a.fact.factText} ${a.fact.aliases.join(' ')}`.toLowerCase();
+
+      for (let j = i + 1; j < graphNodes.length; j++) {
+        const b = graphNodes[j];
+        const bSubjLower = b.fact.subject.toLowerCase();
+        const bTextLower = `${b.fact.subject} ${b.fact.relation} ${b.fact.factText} ${b.fact.aliases.join(' ')}`.toLowerCase();
+
+        let affinity = 0;
+
+        // Strong explicit mention of each other's subject or aliases
+        if (aSubjLower.length >= 2 && bTextLower.includes(aSubjLower)) affinity += 0.65;
+        if (bSubjLower.length >= 2 && aTextLower.includes(bSubjLower)) affinity += 0.65;
+        for (const al of a.fact.aliases) {
+          if (al.length >= 2 && bTextLower.includes(al.toLowerCase())) {
+            affinity += 0.5;
+            break;
+          }
+        }
+        for (const al of b.fact.aliases) {
+          if (al.length >= 2 && aTextLower.includes(al.toLowerCase())) {
+            affinity += 0.5;
+            break;
+          }
+        }
+
+        // Shared token Jaccard overlap
+        if (a.tokSet.size >= 2 && b.tokSet.size >= 2) {
+          let shared = 0;
+          for (const t of a.tokSet) {
+            if (b.tokSet.has(t)) shared++;
+          }
+          const jaccard = shared / (a.tokSet.size + b.tokSet.size - shared);
+          if (shared >= 2 && jaccard >= 0.2) {
+            affinity += Math.min(0.6, jaccard * 1.5);
+          }
+        }
+
+        if (affinity >= 0.5) {
+          consider(a.fact.numericId, b.fact.numericId, affinity);
+          consider(b.fact.numericId, a.fact.numericId, affinity);
+        }
+      }
+    }
+
+    const updLinkStmt = this.db.prepare('UPDATE facts SET linked_fact_ids = ? WHERE rowid = ?');
+    for (const n of graphNodes) {
+      const nid = n.fact.numericId;
+      const curSet = new Set(n.fact.linkedFactIds.filter((id) => id !== nid));
+      const beforeSize = curSet.size;
+      for (const c of candidateLinks.get(nid) || []) {
+        if (curSet.size >= 8) break;
+        curSet.add(c.targetId);
+      }
+      if (curSet.size > beforeSize) {
+        const added = curSet.size - beforeSize;
+        linked += added;
+        updLinkStmt.run(JSON.stringify(Array.from(curSet)), nid);
+        touched?.add(n.fact.volume);
+      }
+    }
+
+    return linked;
   }
 
   /**
@@ -1061,13 +1103,12 @@ export class SqliteMemoryStore {
       const touched = new Set<VolumeName>();
       let expired = 0;
       let deduped = 0;
-      let linked = 0;
 
       const allRows = this.db
         .prepare("SELECT rowid AS numeric_id, * FROM facts WHERE status = 'active' ORDER BY updated_at DESC, rowid DESC")
         .all();
 
-      const active: Array<{ fact: StoredFact; embedding: Float32Array | null }> = [];
+      const active: Array<{ fact: StoredFact }> = [];
 
       // Step 1: Mark expired temporary facts
       for (const r of allRows) {
@@ -1081,29 +1122,27 @@ export class SqliteMemoryStore {
           expired++;
           touched.add(f.volume);
         } else {
-          active.push({ fact: f, embedding: decodeEmbedding(r.embedding) });
+          active.push({ fact: f });
         }
       }
 
-      // Step 2: Deduplicate redundant facts in same volume + scope
-      const kept: Array<{ fact: StoredFact; embedding: Float32Array | null; tokSet: Set<string> }> = [];
-      const toTokenSet = (f: StoredFact) =>
-        new Set(extractTokens(`${f.subject} ${f.aliases.join(' ')} ${f.factText} ${f.constraintText}`).keys());
+      // Step 2: Deduplicate exact same-subject facts in same volume + scope (never merge distinct subjects!)
+      const kept: Array<{ fact: StoredFact; tokSet: Set<string> }> = [];
 
       for (const item of active) {
-        const tokSet = toTokenSet(item.fact);
+        const tokSet = factTokenSet(item.fact);
         const dupKeeper = kept.find((k) => {
           if (k.fact.volume !== item.fact.volume) return false;
           if (normalizeToken(k.fact.scope) !== normalizeToken(item.fact.scope)) return false;
           const sameSubject = normalizeToken(k.fact.subject) === normalizeToken(item.fact.subject);
+          if (!sameSubject) return false;
           const sameText = normalizeToken(k.fact.factText) === normalizeToken(item.fact.factText);
-          if (sameSubject && sameText) return true;
+          if (sameText) return true;
           if (tokSet.size >= 3 && k.tokSet.size >= 3) {
             let inter = 0;
             for (const t of tokSet) if (k.tokSet.has(t)) inter++;
             const jaccard = inter / (tokSet.size + k.tokSet.size - inter);
-            if (sameSubject && jaccard >= 0.78) return true;
-            if (jaccard >= 0.9) return true;
+            if (jaccard >= 0.85) return true;
           }
           return false;
         });
@@ -1152,94 +1191,7 @@ export class SqliteMemoryStore {
 
       // Step 3: Build A-MEM card links between related non-asset active facts (capped to 350 for ms latency)
       const graphNodes = kept.filter((k) => k.fact.volume !== 'assets').slice(0, 350);
-      const linkSets = new Map<number, Set<number>>();
-      const initialLinkCounts = new Map<number, number>();
-      for (const n of graphNodes) {
-        const s = new Set(n.fact.linkedFactIds.filter((id) => id !== n.fact.numericId));
-        linkSets.set(n.fact.numericId, s);
-        initialLinkCounts.set(n.fact.numericId, s.size);
-      }
-
-      const candidateLinks = new Map<number, Array<{ targetId: number; score: number }>>();
-      for (let i = 0; i < graphNodes.length; i++) {
-        const a = graphNodes[i];
-        const aSubjLower = a.fact.subject.toLowerCase();
-        const aTextLower = `${a.fact.subject} ${a.fact.relation} ${a.fact.factText} ${a.fact.aliases.join(' ')}`.toLowerCase();
-
-        for (let j = i + 1; j < graphNodes.length; j++) {
-          const b = graphNodes[j];
-          const bSubjLower = b.fact.subject.toLowerCase();
-          const bTextLower = `${b.fact.subject} ${b.fact.relation} ${b.fact.factText} ${b.fact.aliases.join(' ')}`.toLowerCase();
-
-          let affinity = 0;
-
-          // Strong explicit mention of each other's subject or aliases
-          if (aSubjLower.length >= 2 && bTextLower.includes(aSubjLower)) affinity += 0.65;
-          if (bSubjLower.length >= 2 && aTextLower.includes(bSubjLower)) affinity += 0.65;
-          for (const al of a.fact.aliases) {
-            if (al.length >= 2 && bTextLower.includes(al.toLowerCase())) {
-              affinity += 0.5;
-              break;
-            }
-          }
-          for (const al of b.fact.aliases) {
-            if (al.length >= 2 && aTextLower.includes(al.toLowerCase())) {
-              affinity += 0.5;
-              break;
-            }
-          }
-
-          // Shared token Jaccard overlap
-          if (a.tokSet.size >= 2 && b.tokSet.size >= 2) {
-            let shared = 0;
-            for (const t of a.tokSet) {
-              if (b.tokSet.has(t)) shared++;
-            }
-            const jaccard = shared / (a.tokSet.size + b.tokSet.size - shared);
-            if (shared >= 2 && jaccard >= 0.2) {
-              affinity += Math.min(0.6, jaccard * 1.5);
-            }
-          }
-
-          // Pure JS Float32Array vector similarity if both facts carry embeddings
-          if (a.embedding && b.embedding && a.embedding.length === b.embedding.length) {
-            const cos = cosineSimilarity(a.embedding, b.embedding);
-            if (cos >= 0.78) {
-              affinity += cos;
-            }
-          }
-
-          if (affinity >= 0.5) {
-            const listA = candidateLinks.get(a.fact.numericId) || [];
-            listA.push({ targetId: b.fact.numericId, score: affinity });
-            candidateLinks.set(a.fact.numericId, listA);
-
-            const listB = candidateLinks.get(b.fact.numericId) || [];
-            listB.push({ targetId: a.fact.numericId, score: affinity });
-            candidateLinks.set(b.fact.numericId, listB);
-          }
-        }
-      }
-
-      const updLinkStmt = this.db.prepare('UPDATE facts SET linked_fact_ids = ? WHERE rowid = ?');
-      for (const n of graphNodes) {
-        const nid = n.fact.numericId;
-        const cands = (candidateLinks.get(nid) || [])
-          .sort((x, y) => y.score - x.score)
-          .slice(0, 6);
-        const curSet = linkSets.get(nid)!;
-        const beforeSize = initialLinkCounts.get(nid) || 0;
-        for (const c of cands) {
-          if (curSet.size >= 8) break;
-          curSet.add(c.targetId);
-        }
-        if (curSet.size > beforeSize) {
-          const added = curSet.size - beforeSize;
-          linked += added;
-          updLinkStmt.run(JSON.stringify(Array.from(curSet)), nid);
-          touched.add(n.fact.volume);
-        }
-      }
+      const linked = this.linkGraphNodesInTx(graphNodes, touched);
 
       return {
         deduped,
@@ -1337,36 +1289,6 @@ export class SqliteMemoryStore {
     }
   }
 
-  /**
-   * TECH-8: Pure JS Float32Array vector scan over active facts with stored BLOB embeddings.
-   */
-  private searchFactsByVector(
-    queryVec: Float32Array | number[],
-    volume?: VolumeName,
-    limit = 30
-  ): Array<{ factId: string; sim: number }> {
-    if (!queryVec || queryVec.length === 0) return [];
-    const rows = this.db
-      .prepare(
-        `SELECT id, valid_to, embedding FROM facts
-         WHERE status = 'active' AND embedding IS NOT NULL ${volume ? 'AND volume = ?' : ''}`
-      )
-      .all(...(volume ? [volume] : []));
-
-    const hits: Array<{ factId: string; sim: number }> = [];
-    for (const r of rows) {
-      if (!isFactCurrentlyValid(r.valid_to ? String(r.valid_to) : null)) continue;
-      const vec = decodeEmbedding(r.embedding);
-      if (!vec || vec.length !== queryVec.length) continue;
-      const sim = cosineSimilarity(queryVec, vec);
-      if (sim >= 0.25) {
-        hits.push({ factId: String(r.id), sim });
-      }
-    }
-    hits.sort((a, b) => b.sim - a.sim);
-    return hits.slice(0, limit);
-  }
-
   private buildNeedleCenteredSnippet(content: string, queryTokens: string[], maxLen = 280): string {
     const clean = content.replace(/\s+/g, ' ').trim();
     if (clean.length <= maxLen) return clean;
@@ -1392,14 +1314,13 @@ export class SqliteMemoryStore {
   }
 
   /**
-   * TECH-7 + TECH-8 Single-File Local Hybrid Retrieval:
+   * Single-File 100% Local Structured Retrieval (zero vector API, zero external DB):
    * 1. Channel A: IDF-weighted `fact_tokens` inverted index (CJK bigrams + trigrams + exact aliases)
    * 2. Channel B: SQLite FTS5 BM25 over `facts_fts`
-   * 3. Channel C: Pure-JS `Float32Array` cosine similarity (when `queryEmbedding` is provided)
-   * 4. Reciprocal Rank Fusion (RRF) + exact subject/alias needle boost + importance weighting
-   * 5. Bi-temporal expiration filter (`valid_to`)
-   * 6. 2-Hop Light Graph Walk over `linked_fact_ids` + implicit alias/entity 2-hop expansion
-   * 7. L3 Raw turns FTS5 BM25 recall with needle-centered snippets
+   * 3. Reciprocal Rank Fusion (RRF) + exact subject/alias needle boost + importance weighting
+   * 4. Bi-temporal expiration filter (`valid_to`)
+   * 5. 2-Hop Light Graph Walk over `linked_fact_ids` + implicit alias/entity 2-hop expansion
+   * 6. L3 Raw turns FTS5 BM25 recall with needle-centered snippets
    */
   autoRecall(
     query: string,
@@ -1407,7 +1328,6 @@ export class SqliteMemoryStore {
       maxTokens?: number;
       volume?: VolumeName;
       recentContext?: string;
-      queryEmbedding?: number[] | Float32Array | null;
     }
   ): AutoRecallResult {
     const t0 = Date.now();
@@ -1495,16 +1415,8 @@ export class SqliteMemoryStore {
       30
     );
 
-    // Channel C: Optional Pure JS Float32Array vector cosine similarity
-    const vectorHits =
-      opts?.queryEmbedding && opts.queryEmbedding.length > 0
-        ? this.searchFactsByVector(opts.queryEmbedding, opts?.volume, 30)
-        : [];
-    const vectorRanked = vectorHits.map((v) => v.factId);
-    const vectorSimMap = new Map(vectorHits.map((v) => [v.factId, v.sim]));
-
     // Fetch all candidate facts (automatically filtering out expired facts via getFactsByIds!)
-    const allCandidateIds = Array.from(new Set([...lexicalRanked, ...ftsRanked, ...vectorRanked]));
+    const allCandidateIds = Array.from(new Set([...lexicalRanked, ...ftsRanked]));
     const factById = this.getFactsByIds(allCandidateIds);
 
     // Reciprocal Rank Fusion (RRF, K = 60)
@@ -1517,10 +1429,6 @@ export class SqliteMemoryStore {
 
     lexicalRanked.forEach((fid, idx) => addRrf(fid, 1.0 / (RRF_K + idx + 1)));
     ftsRanked.forEach((fid, idx) => addRrf(fid, 0.9 / (RRF_K + idx + 1)));
-    vectorRanked.forEach((fid, idx) => {
-      const sim = vectorSimMap.get(fid) || 0.3;
-      addRrf(fid, (1.15 * Math.min(1, sim + 0.15)) / (RRF_K + idx + 1));
-    });
 
     // Exact subject/alias needle boost + importance weighting
     const qLower = combinedQuery.toLowerCase();
@@ -1529,10 +1437,9 @@ export class SqliteMemoryStore {
       const lex = lexicalScores.get(fid) || 0;
       const exactSubj = f.subject.length >= 2 && qLower.includes(f.subject.toLowerCase());
       const exactAlias = f.aliases.some((al) => al.length >= 2 && qLower.includes(al.toLowerCase()));
-      const vecSim = vectorSimMap.get(fid) || 0;
 
-      // Filter weak lexical-only noise unless supported by FTS5/vector/exact match
-      if (lex < 2.8 && !exactSubj && !exactAlias && vecSim < 0.35 && !ftsRanked.includes(fid)) {
+      // Filter weak lexical-only noise unless supported by FTS5 or exact match
+      if (lex < 2.8 && !exactSubj && !exactAlias && !ftsRanked.includes(fid)) {
         fusedScores.delete(fid);
         continue;
       }

@@ -110,6 +110,8 @@ export function App() {
 
   const [wechatModalOpen, setWechatModalOpen] = useState(false);
   const [wechatConnected, setWechatConnected] = useState(false);
+  const prevWechatConnectedRef = useRef(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<'general' | 'providers' | 'extensions'>('general');
   const [wechatQrSvg, setWechatQrSvg] = useState('');
   const [wechatQrMsg, setWechatQrMsg] = useState('');
   const [wechatQrStatus, setWechatQrStatus] = useState('');
@@ -164,26 +166,6 @@ export function App() {
       // ignore storage errors
     }
   }, [theme, themeOverride]);
-
-  // Electron Desktop navigation bridge (onNavigate from tray / QuickBar / notifications)
-  useEffect(() => {
-    if (isQuickBarMode) return;
-    const applyRoute = (rawRoute: string) => {
-      const cleaned = rawRoute.replace(/^[#/]+/, '').trim().toLowerCase();
-      if (cleaned === 'approvals' || cleaned === 'tasks') setNav('tasks');
-      else if (cleaned === 'memory') setNav('memory');
-      else if (cleaned === 'patrol' || cleaned === 'remote' || cleaned === 'schedule' || cleaned === 'watchers') {
-        setNav('patrol');
-      } else if (cleaned === 'settings') setNav('settings');
-      else if (cleaned === 'chat') setNav('chat');
-    };
-
-    if (window.location.hash) {
-      applyRoute(window.location.hash);
-    }
-    const unsub = window.timeheronDesktop?.onNavigate?.(applyRoute);
-    return () => unsub?.();
-  }, [isQuickBarMode]);
 
   // Standard macOS keyboard shortcuts: ⌘, (Settings), ⌘\ (Sidebar), Esc (Dismiss topmost modal/drawer)
   useEffect(() => {
@@ -252,6 +234,38 @@ export function App() {
       // ignore
     }
   }, []);
+
+  // Electron Desktop navigation bridge (onNavigate from tray / QuickBar / notifications)
+  useEffect(() => {
+    if (isQuickBarMode) return;
+    const applyRoute = (rawRoute: string) => {
+      const trimmed = rawRoute.replace(/^[#/]+/, '').trim();
+      const [basePart, queryPart] = trimmed.split('?');
+      const cleaned = (basePart || '').toLowerCase();
+      if (cleaned === 'approvals' || cleaned === 'tasks') setNav('tasks');
+      else if (cleaned === 'memory') setNav('memory');
+      else if (cleaned === 'patrol' || cleaned === 'remote' || cleaned === 'schedule' || cleaned === 'watchers') {
+        setNav('patrol');
+      } else if (cleaned === 'settings') setNav('settings');
+      else if (cleaned === 'chat') {
+        setNav('chat');
+        if (queryPart) {
+          const sid = new URLSearchParams(queryPart).get('sessionId');
+          if (sid) {
+            setActiveSessionId(sid);
+            void refreshSessions();
+            void loadSessionHistory(sid);
+          }
+        }
+      }
+    };
+
+    if (window.location.hash) {
+      applyRoute(window.location.hash);
+    }
+    const unsub = window.timeheronDesktop?.onNavigate?.(applyRoute);
+    return () => unsub?.();
+  }, [isQuickBarMode, refreshSessions, loadSessionHistory]);
 
   const refreshAll = useCallback(async () => {
     const authResp = await fetch('/api/auth/status')
@@ -769,7 +783,18 @@ export function App() {
         const d = await r.json();
         const wx = d.status?.wechatClawbot;
         if (wx) {
-          setWechatConnected(Boolean(wx.running || wx.connected));
+          const nowConnected = Boolean(wx.running || wx.connected);
+          setWechatConnected(nowConnected);
+          // P1: When QR login transitions to connected, re-fetch full config so PatrolRemote never submits stale WeChat state!
+          if (nowConnected && !prevWechatConnectedRef.current) {
+            fetch('/api/config')
+              .then((cr) => (cr.ok ? cr.json() : null))
+              .then((cd) => {
+                if (cd?.config) setConfig(cd.config);
+              })
+              .catch(() => {});
+          }
+          prevWechatConnectedRef.current = nowConnected;
           if (wx.qrSession) {
             setWechatQrSvg(wx.qrSession.qrcodeSvg || '');
             setWechatQrMsg(wx.qrSession.message || '');
@@ -863,7 +888,13 @@ export function App() {
 
   const needsApiKey = Boolean(
     config &&
-      !config.providers.some((p) => (p.enabled && Boolean(p.apiKey)) || (p.enabled && p.kind === 'ollama'))
+      !config.providers.some(
+        (p) =>
+          p.enabled &&
+          (Boolean(p.apiKey) ||
+            p.kind === 'ollama' ||
+            /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?/i.test(p.baseUrl || ''))
+      )
   );
 
   if (pinLocked) {
@@ -1106,7 +1137,10 @@ export function App() {
               onToggleDrawer={() => setDrawerOpen((v) => !v)}
               onOpenMemory={() => setNav('memory')}
               needsApiKey={needsApiKey}
-              onOpenSettings={() => setNav('settings')}
+              onOpenSettings={() => {
+                setSettingsInitialTab('providers');
+                setNav('settings');
+              }}
               wechatConnected={wechatConnected}
               onOpenWechatQr={() => void handleOpenWechatModal()}
               onOpenBrowser={() => setBrowserModalOpen(true)}
@@ -1332,7 +1366,12 @@ export function App() {
 
         {nav === 'settings' && (
           <Suspense fallback={<LazyFallback />}>
-            <SettingsCenter config={config} metrics={metrics} onSaveConfig={handleSaveConfig} />
+            <SettingsCenter
+              config={config}
+              metrics={metrics}
+              initialTab={settingsInitialTab}
+              onSaveConfig={handleSaveConfig}
+            />
           </Suspense>
         )}
       </div>

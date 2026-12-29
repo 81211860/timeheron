@@ -535,9 +535,16 @@ export function BrowserControlModal({ onClose }: { onClose: () => void }) {
               )}
             </>
           ) : (
-            <div className="text-center p-8 space-y-2 text-xs text-[var(--text-muted)]">
+            <div className="text-center p-8 space-y-2 text-xs text-[var(--text-muted)] max-w-md mx-auto">
               <Globe className="w-7 h-7 mx-auto opacity-30" />
-              <div>{status?.available ? '浏览器未启动' : '未检测到 Chrome / Edge'}</div>
+              <div className="font-medium text-[var(--text-secondary)]">
+                {status?.available ? '浏览器未启动' : '未检测到 Chrome / Edge 浏览器'}
+              </div>
+              {!status?.available && (
+                <div className="text-[11px] leading-relaxed">
+                  请安装 Google Chrome 或 Microsoft Edge，或通过环境变量 <code className="px-1 py-0.5 rounded bg-[var(--bg-subtle)] font-mono">TIMEHERON_CHROME_PATH</code> 指定可执行文件路径后重试。
+                </div>
+              )}
             </div>
           )}
         </div>

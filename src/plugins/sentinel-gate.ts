@@ -39,6 +39,7 @@ const TOOL_TIERS: Record<string, SafetyTier> = {
   fs_index_folder: 'green',
   doc_inspect: 'green',
   doc_search_linked: 'green',
+  doc_search_knowledge: 'green',
   doc_deep_read: 'green',
   read: 'green',
   grep: 'green',
@@ -849,44 +850,67 @@ export class SentinelGateService extends Service {
     return computeUnifiedDiffPreview(resolved, oldText, opts.newContent, existed);
   }
 
+  private hashFileIfSmall(filePath: string): string | undefined {
+    try {
+      if (!fs.existsSync(filePath)) return undefined;
+      const st = fs.lstatSync(filePath);
+      if (!st.isFile() || st.size > MAX_SINGLE_SNAPSHOT_BYTES) return undefined;
+      return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+    } catch {
+      return undefined;
+    }
+  }
+
   snapshotFileBeforeChange(opts: {
     taskId: string;
     targetPath: string;
     action: 'write' | 'edit' | 'move' | 'delete';
     newContent?: string;
-  }): { snapshot: FileSnapshotRecord; diffPreview?: string } {
+    movedToPath?: string;
+  }): { snapshot: FileSnapshotRecord; diffPreview?: string; backedUp: boolean } {
     const taskId = opts.taskId || 'boss';
     const resolved = path.resolve(expandToolPath(opts.targetPath));
+    const movedToPath = opts.action === 'move' && opts.movedToPath
+      ? path.resolve(expandToolPath(opts.movedToPath))
+      : undefined;
     const taskDir = this.getTaskSnapshotDir(taskId);
     const snapId = shortId('snap');
     const existedBefore = fs.existsSync(resolved);
     const diffPreview = this.buildDiffPreview({
       targetPath: resolved,
       action: opts.action,
-      newContent: opts.newContent,
+      newContent: movedToPath ?? opts.newContent,
     });
 
     let backupPath: string | undefined;
+    let skippedBackupReason: string | undefined;
     if (existedBefore) {
       try {
         const stat = fs.lstatSync(resolved);
-        if (stat.isFile() && stat.size <= MAX_SINGLE_SNAPSHOT_BYTES) {
-          backupPath = path.join(taskDir, `${snapId}.bak`);
-          fs.copyFileSync(resolved, backupPath);
-          try {
-            fs.chmodSync(backupPath, 0o600);
-          } catch {
-            // ignore on non-posix
+        if (stat.isFile()) {
+          if (stat.size <= MAX_SINGLE_SNAPSHOT_BYTES) {
+            backupPath = path.join(taskDir, `${snapId}.bak`);
+            fs.copyFileSync(resolved, backupPath);
+            try {
+              fs.chmodSync(backupPath, 0o600);
+            } catch {
+              // ignore on non-posix
+            }
+          } else {
+            skippedBackupReason = `文件体积 ${(stat.size / (1024 * 1024)).toFixed(1)} MB 超过 25 MB 备份上限`;
           }
         } else if (stat.isDirectory()) {
           const dirSize = getDirSizeBytes(resolved);
           if (dirSize <= MAX_SINGLE_SNAPSHOT_BYTES) {
             backupPath = path.join(taskDir, `${snapId}_dir`);
             fs.cpSync(resolved, backupPath, { recursive: true, force: true });
+          } else {
+            skippedBackupReason = `目录体积超过 25 MB 备份上限`;
           }
         }
-      } catch {
+      } catch (err) {
         backupPath = undefined;
+        skippedBackupReason = `备份失败: ${err instanceof Error ? err.message : String(err)}`;
       }
     }
 
@@ -894,8 +918,10 @@ export class SentinelGateService extends Service {
       id: snapId,
       taskId,
       targetPath: resolved,
+      ...(movedToPath ? { movedToPath } : {}),
       existedBefore,
       ...(backupPath ? { backupPath } : {}),
+      ...(skippedBackupReason ? { skippedBackupReason } : {}),
       createdAt: new Date().toISOString(),
       action: opts.action,
       ...(diffPreview ? { diffPreview } : {}),
@@ -907,7 +933,32 @@ export class SentinelGateService extends Service {
 
     this.enforceSnapshotQuota(taskId);
     this.emit('snapshot:created', snapshot);
-    return { snapshot, diffPreview };
+    return { snapshot, diffPreview, backedUp: !existedBefore || Boolean(backupPath) };
+  }
+
+  recordSnapshotAfterChange(taskId: string, snapId: string): void {
+    const existingList = this.listTaskSnapshots(taskId);
+    const snap = existingList.find((s) => s.id === snapId);
+    if (!snap) return;
+    const currentPath = snap.movedToPath ?? snap.targetPath;
+    const stat = fs.lstatSync(currentPath, { throwIfNoEntry: false });
+    if (!stat) return;
+    snap.afterHash = this.hashFileIfSmall(currentPath);
+    snap.afterMtimeMs = stat.mtimeMs;
+    writeJsonAtomic(this.getTaskManifestPath(taskId), existingList);
+  }
+
+  discardSnapshots(taskId: string, snapshots: FileSnapshotRecord[]): void {
+    if (!snapshots.length) return;
+    const ids = new Set(snapshots.map((s) => s.id));
+    const remaining = this.listTaskSnapshots(taskId).filter((s) => !ids.has(s.id));
+    writeJsonAtomic(this.getTaskManifestPath(taskId), remaining);
+    const taskDir = this.getTaskSnapshotDir(taskId);
+    for (const snap of snapshots) {
+      if (snap.backupPath && path.dirname(snap.backupPath) === taskDir) {
+        fs.rmSync(snap.backupPath, { recursive: true, force: true });
+      }
+    }
   }
 
   listTaskSnapshots(taskId: string): FileSnapshotRecord[] {
@@ -922,7 +973,10 @@ export class SentinelGateService extends Service {
     }
   }
 
-  rollbackTaskSnapshots(taskId: string): { ok: boolean; restored: number; errors: string[] } {
+  rollbackTaskSnapshots(
+    taskId: string,
+    opts?: { force?: boolean }
+  ): { ok: boolean; restored: number; errors: string[] } {
     const snapshots = this.listTaskSnapshots(taskId);
     if (snapshots.length === 0) {
       return { ok: true, restored: 0, errors: [] };
@@ -930,15 +984,59 @@ export class SentinelGateService extends Service {
 
     let restored = 0;
     const errors: string[] = [];
+    const blocked = new Set<string>();
 
     // Reverse chronological order so multi-edits to the same file roll back cleanly to pre-task state
     for (let i = snapshots.length - 1; i >= 0; i--) {
       const snap = snapshots[i];
+      const movedTo = snap.action === 'move' ? snap.movedToPath : undefined;
+      const currentPath = movedTo ?? snap.targetPath;
+      // Older manifests recorded a move followed by an independent write at its destination.
+      const prev = snapshots[i - 1];
+      const legacyMove = snap.action === 'write' && prev?.action === 'move' && !prev.movedToPath ? prev : undefined;
+      const originalPath = legacyMove?.targetPath ?? snap.targetPath;
+      // A failed step must also protect both ends of earlier moves and their destination backups.
+      if (blocked.has(currentPath) || blocked.has(originalPath)) {
+        blocked.add(currentPath);
+        blocked.add(originalPath);
+        continue;
+      }
       try {
+        if (legacyMove && (!legacyMove.backupPath || !fs.existsSync(legacyMove.backupPath))) {
+          throw new Error('旧版移动快照缺少源备份，已保留目标文件');
+        }
+        if (!opts?.force && (snap.action === 'move' || legacyMove) && fs.lstatSync(originalPath, { throwIfNoEntry: false })) {
+          throw new Error('移动后原路径已被占用，已跳过覆盖');
+        }
+
+        const current = fs.lstatSync(currentPath, { throwIfNoEntry: false });
+        if (!opts?.force && current) {
+          if (snap.action === 'delete') {
+            throw new Error('删除后已重新创建同名文件或目录，已跳过覆盖');
+          }
+          const changed = snap.afterHash
+            ? this.hashFileIfSmall(currentPath) !== snap.afterHash
+            : snap.afterMtimeMs !== undefined && Math.abs(current.mtimeMs - snap.afterMtimeMs) > 50;
+          if (changed) {
+            throw new Error(`文件在任务结束后已被手动修改，已跳过覆盖以防数据丢失：${currentPath}`);
+          }
+        }
+
+        if (movedTo) {
+          if (!current) throw new Error(`移动目标不存在，无法搬回：${movedTo}`);
+          if (!opts?.force && !snap.afterHash && snap.afterMtimeMs === undefined) {
+            throw new Error(`无法确认移动目标未被修改，已保留：${movedTo}`);
+          }
+          fs.mkdirSync(path.dirname(snap.targetPath), { recursive: true });
+          fs.renameSync(movedTo, snap.targetPath);
+          restored++;
+          continue;
+        }
+
         if (snap.existedBefore) {
           if (!snap.backupPath || !fs.existsSync(snap.backupPath)) {
-            errors.push(`备份缺失，无法恢复：${snap.targetPath}`);
-            continue;
+            const detail = snap.skippedBackupReason ? `（${snap.skippedBackupReason}）` : '';
+            throw new Error(`备份缺失，无法恢复${detail}`);
           }
           fs.mkdirSync(path.dirname(snap.targetPath), { recursive: true });
           const bStat = fs.lstatSync(snap.backupPath);
@@ -948,13 +1046,13 @@ export class SentinelGateService extends Service {
             fs.copyFileSync(snap.backupPath, snap.targetPath);
           }
           restored++;
-        } else {
-          if (fs.existsSync(snap.targetPath)) {
-            fs.rmSync(snap.targetPath, { recursive: true, force: true });
-            restored++;
-          }
+        } else if (current) {
+          fs.rmSync(snap.targetPath, { recursive: true, force: true });
+          restored++;
         }
       } catch (err) {
+        blocked.add(currentPath);
+        blocked.add(originalPath);
         errors.push(`恢复失败 (${snap.targetPath}): ${err instanceof Error ? err.message : String(err)}`);
       }
     }

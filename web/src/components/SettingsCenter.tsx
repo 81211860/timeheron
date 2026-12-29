@@ -56,13 +56,20 @@ interface ProviderDraft {
 export function SettingsCenter({
   config,
   metrics,
+  initialTab,
   onSaveConfig,
 }: {
   config: AppConfig | null;
   metrics: UsageMetrics | null;
+  initialTab?: 'general' | 'providers' | 'extensions';
   onSaveConfig: (patch: Partial<AppConfig>) => Promise<void>;
 }) {
-  const [settingsTab, setSettingsTab] = useState<'general' | 'providers' | 'extensions'>('general');
+  const [settingsTab, setSettingsTab] = useState<'general' | 'providers' | 'extensions'>(initialTab || 'general');
+  const [showMcpToken, setShowMcpToken] = useState(false);
+
+  useEffect(() => {
+    if (initialTab) setSettingsTab(initialTab);
+  }, [initialTab]);
   const [testResults, setTestResults] = useState<Record<string, { ok: boolean; msg: string; loading?: boolean }>>({});
   const [savedTip, setSavedTip] = useState<string>('');
 
@@ -75,7 +82,7 @@ export function SettingsCenter({
     sttBaseUrl: '',
     sttApiKey: '',
     sttModel: '',
-    ttsMode: 'browser' as 'off' | 'browser' | 'edge',
+    ttsMode: 'browser' as 'off' | 'browser',
     ttsVoice: '',
   });
   const voiceFocusedRef = useRef(false);
@@ -149,7 +156,7 @@ export function SettingsCenter({
         sttBaseUrl: config.voice?.sttBaseUrl || '',
         sttApiKey: isMaskedSecretValue(config.voice?.sttApiKey) ? '' : config.voice?.sttApiKey || '',
         sttModel: config.voice?.sttModel || '',
-        ttsMode: config.voice?.ttsMode || 'browser',
+        ttsMode: config.voice?.ttsMode === 'off' ? 'off' : 'browser',
         ttsVoice: config.voice?.ttsVoice || '',
       });
     }
@@ -272,7 +279,7 @@ export function SettingsCenter({
     flashSaved();
   };
 
-  const saveVoiceDraft = async (overrideTtsMode?: 'off' | 'browser' | 'edge') => {
+  const saveVoiceDraft = async (overrideTtsMode?: 'off' | 'browser') => {
     voiceFocusedRef.current = false;
     const nextVoice = {
       ...config.voice,
@@ -410,49 +417,109 @@ export function SettingsCenter({
     await scanExternalAgents();
   };
 
-  const updateProvider = async (id: string, patch: Partial<ProviderConfig>) => {
-    const next = config.providers.map((p) => (p.id === id ? { ...p, ...patch } : p));
-    await onSaveConfig({ providers: next });
+  const isProviderConfigured = (prov: ProviderConfig): boolean =>
+    prov.enabled &&
+    (Boolean(prov.apiKey) ||
+      prov.kind === 'ollama' ||
+      /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?/i.test(prov.baseUrl || ''));
+
+  const buildAutoReboundRoles = (
+    nextProviders: ProviderConfig[],
+    target: ProviderConfig
+  ): AppConfig['roles'] | undefined => {
+    if (!isProviderConfigured(target) || !target.models?.length) return undefined;
+    const defaultModel = target.models[0];
+    let changed = false;
+    const nextRoles = { ...config.roles };
+    (['boss', 'worker', 'librarian'] as const).forEach((rk) => {
+      const curRoute = nextRoles[rk];
+      const curProv = nextProviders.find((x) => x.id === curRoute.providerId);
+      if (!curProv || !isProviderConfigured(curProv)) {
+        nextRoles[rk] = { ...curRoute, providerId: target.id, model: defaultModel };
+        changed = true;
+      }
+    });
+    return changed ? nextRoles : undefined;
   };
 
-  const commitProviderDraft = async (p: ProviderConfig) => {
+  const updateProvider = async (id: string, patch: Partial<ProviderConfig>) => {
+    const next = config.providers.map((p) => (p.id === id ? { ...p, ...patch } : p));
+    const target = next.find((p) => p.id === id);
+    const nextRoles = target && patch.enabled ? buildAutoReboundRoles(next, target) : undefined;
+    await onSaveConfig({ providers: next, ...(nextRoles ? { roles: nextRoles } : {}) });
+  };
+
+  const commitProviderDraft = async (
+    p: ProviderConfig,
+    extraPatch?: Partial<ProviderConfig>
+  ): Promise<ProviderConfig> => {
     const draft = providerDrafts[p.id];
-    if (!draft || !draft.dirty) return;
-    const parsedModels = draft.modelsText
-      .split(/[,，]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const patch: Partial<ProviderConfig> = {
-      baseUrl: draft.baseUrl.trim(),
-      models: parsedModels.length > 0 ? parsedModels : p.models,
+    const parsedModels = draft
+      ? draft.modelsText.split(/[,，]+/).map((s) => s.trim()).filter(Boolean)
+      : p.models;
+    const nextBaseUrl = (extraPatch?.baseUrl ?? (draft ? draft.baseUrl.trim() : p.baseUrl)).trim();
+    const enteredKey = draft?.apiKey.trim() || '';
+    const nextApiKey = extraPatch?.apiKey ?? (enteredKey || p.apiKey);
+    const nextModels =
+      extraPatch?.models && extraPatch.models.length > 0
+        ? extraPatch.models
+        : parsedModels.length > 0
+          ? parsedModels
+          : p.models;
+
+    const hasAnyEnabled = config.providers.some((x) => isProviderConfigured(x));
+    const isLocalKeyless =
+      p.kind === 'ollama' || /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?/i.test(nextBaseUrl);
+    const shouldAutoEnable =
+      extraPatch?.enabled !== undefined
+        ? extraPatch.enabled
+        : p.enabled || (!hasAnyEnabled && (Boolean(enteredKey) || isLocalKeyless));
+
+    const updatedProvider: ProviderConfig = {
+      ...p,
+      ...extraPatch,
+      baseUrl: nextBaseUrl,
+      apiKey: nextApiKey,
+      models: nextModels,
+      enabled: shouldAutoEnable,
     };
-    if (draft.apiKey.trim()) {
-      patch.apiKey = draft.apiKey.trim();
+
+    if (!draft?.dirty && !extraPatch) {
+      return updatedProvider;
     }
-    await updateProvider(p.id, patch);
+
+    const nextProviders = config.providers.map((item) => (item.id === p.id ? updatedProvider : item));
+    const nextRoles = buildAutoReboundRoles(nextProviders, updatedProvider);
+    await onSaveConfig({
+      providers: nextProviders,
+      ...(nextRoles ? { roles: nextRoles } : {}),
+    });
+
     setProviderDrafts((prev) => ({
       ...prev,
       [p.id]: {
-        baseUrl: draft.baseUrl.trim(),
+        baseUrl: updatedProvider.baseUrl,
         apiKey: '',
-        modelsText: (patch.models || []).join(', '),
+        modelsText: updatedProvider.models.join(', '),
         dirty: false,
       },
     }));
-    flashSaved(`${p.name} 已保存`);
+    flashSaved(
+      shouldAutoEnable && !p.enabled
+        ? `${p.name} 已保存并自动启用`
+        : `${p.name} 已保存`
+    );
+    return updatedProvider;
   };
 
   const handleTest = async (p: ProviderConfig) => {
     const draft = providerDrafts[p.id];
-    if (draft?.dirty) {
-      await commitProviderDraft(p);
-    }
-    const baseUrl = draft ? draft.baseUrl.trim() : p.baseUrl;
-    const apiKey = draft?.apiKey.trim() ? draft.apiKey.trim() : p.apiKey;
-    const parsedModels = draft
-      ? draft.modelsText.split(/[,，]+/).map((s) => s.trim()).filter(Boolean)
-      : p.models;
-    const firstModel = parsedModels[0] || p.models[0];
+    const enteredKey = draft?.apiKey.trim() || '';
+    // Commit unsaved draft first and keep the fresh provider object (never read stale `config.providers`!)
+    const latest = draft?.dirty ? await commitProviderDraft(p) : p;
+    const baseUrl = latest.baseUrl.trim();
+    const apiKey = enteredKey || latest.apiKey;
+    const firstModel = latest.models[0] || p.models[0];
 
     setTestResults((prev) => ({ ...prev, [p.id]: { ok: true, msg: '测速连通中…', loading: true } }));
     try {
@@ -463,12 +530,31 @@ export function SettingsCenter({
       });
       const d = await r.json();
       if (d.ok) {
-        if (Array.isArray(d.models) && d.models.length > 0) {
-          await updateProvider(p.id, { models: d.models, enabled: true });
-        }
+        const discoveredModels = Array.isArray(d.models) && d.models.length > 0 ? d.models : latest.models;
+        const enabledProvider: ProviderConfig = {
+          ...latest,
+          apiKey,
+          models: discoveredModels,
+          enabled: true,
+        };
+        const nextProviders = config.providers.map((item) => (item.id === p.id ? enabledProvider : item));
+        const nextRoles = buildAutoReboundRoles(nextProviders, enabledProvider);
+        await onSaveConfig({
+          providers: nextProviders,
+          ...(nextRoles ? { roles: nextRoles } : {}),
+        });
+        setProviderDrafts((prev) => ({
+          ...prev,
+          [p.id]: {
+            baseUrl: enabledProvider.baseUrl,
+            apiKey: '',
+            modelsText: discoveredModels.join(', '),
+            dirty: false,
+          },
+        }));
         setTestResults((prev) => ({
           ...prev,
-          [p.id]: { ok: true, msg: `连通 (${d.latencyMs}ms) · 发现 ${d.models?.length || 1} 个模型 · 回复: ${d.reply}` },
+          [p.id]: { ok: true, msg: `已连通并启用 (${d.latencyMs}ms) · 发现 ${discoveredModels.length || 1} 个模型 · 回复: ${d.reply}` },
         }));
       } else {
         setTestResults((prev) => ({
@@ -618,27 +704,29 @@ export function SettingsCenter({
             <option value="high">思考：高</option>
           </select>
 
-          {/* TECH-6: Optional Fast & Fallback Strong Model Cascade */}
-          <select
-            value={r.fastModel || ''}
-            aria-label={`${title}快模型`}
-            onChange={(e) =>
-              void onSaveConfig({
-                roles: {
-                  ...config.roles,
-                  [role]: { ...r, fastModel: e.target.value || undefined },
-                },
-              })
-            }
-            className="w-full h-8 px-2.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-secondary)] truncate"
-          >
-            <option value="">快模型：未指定</option>
-            {modelOptions.map((m) => (
-              <option key={`fast_${m}`} value={m}>
-                快模型：{m}
-              </option>
-            ))}
-          </select>
+          {/* TECH-6: Optional Fast Model (boss casual fast-path only) & Fallback Strong Model Cascade */}
+          {role === 'boss' && (
+            <select
+              value={r.fastModel || ''}
+              aria-label={`${title}快模型`}
+              onChange={(e) =>
+                void onSaveConfig({
+                  roles: {
+                    ...config.roles,
+                    [role]: { ...r, fastModel: e.target.value || undefined },
+                  },
+                })
+              }
+              className="w-full h-8 px-2.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-secondary)] truncate"
+            >
+              <option value="">闲聊快模型：未指定</option>
+              {modelOptions.map((m) => (
+                <option key={`fast_${m}`} value={m}>
+                  快模型：{m}
+                </option>
+              ))}
+            </select>
+          )}
 
           <select
             value={r.fallbackStrongModel || ''}
@@ -974,7 +1062,7 @@ export function SettingsCenter({
                     }}
                     onChange={(e) => setVoiceDraft((p) => ({ ...p, sttBaseUrl: e.target.value }))}
                     onBlur={() => void saveVoiceDraft()}
-                    placeholder="默认复用模型渠道"
+                    placeholder="如 https://api.openai.com/v1（显式填写才启用）"
                     className="w-full h-9 px-2.5 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
                   />
                 </div>
@@ -1010,14 +1098,13 @@ export function SettingsCenter({
                   <select
                     value={voiceDraft.ttsMode}
                     onChange={(e) => {
-                      const nextMode = e.target.value as 'off' | 'browser' | 'edge';
+                      const nextMode = e.target.value as 'off' | 'browser';
                       setVoiceDraft((p) => ({ ...p, ttsMode: nextMode }));
                       void saveVoiceDraft(nextMode);
                     }}
                     className="w-full h-9 px-2.5 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
                   >
                     <option value="browser">系统朗读</option>
-                    <option value="edge">Edge 语音</option>
                     <option value="off">关闭</option>
                   </select>
                 </div>
@@ -1357,6 +1444,13 @@ export function SettingsCenter({
                       </button>
                       <button
                         type="button"
+                        onClick={() => setShowMcpToken((v) => !v)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-[10px] border border-[var(--border-soft)] bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)] cursor-pointer apple-press"
+                      >
+                        {showMcpToken ? '隐藏 Token' : '显示 Token'}
+                      </button>
+                      <button
+                        type="button"
                         disabled={rotatingToken}
                         onClick={() => setConfirmState({ kind: 'rotate_mcp_token' })}
                         className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-[10px] border border-[var(--border-soft)] bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)] cursor-pointer apple-press"
@@ -1366,7 +1460,13 @@ export function SettingsCenter({
                     </div>
                   </div>
                   <pre className="p-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-soft)] font-mono text-[11px] text-[var(--text-secondary)] overflow-x-auto muse-scroll">
-                    {localMcpConfig.mcpJson}
+                    {showMcpToken
+                      ? localMcpConfig.mcpJson
+                      : localMcpConfig.mcpJson.replace(
+                          /("Authorization"\s*:\s*"Bearer\s+)([^"]+)(")/g,
+                          (_m, p1: string, tok: string, p3: string) =>
+                            `${p1}${tok.slice(0, 6)}••••••••••••${p3}`
+                        )}
                   </pre>
                 </div>
               )}

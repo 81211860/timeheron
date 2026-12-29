@@ -17,14 +17,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os_label: macOS Apple Silicon (arm64)
-            artifact_id: mac-arm64
+          - os_label: macOS (Apple Silicon arm64 + Intel x64)
+            artifact_id: mac-universal
             runner: macos-latest
-            pack_cmd: npm run build && npx electron-builder --mac dmg --arm64 --publish never
-          - os_label: macOS Intel (x64)
-            artifact_id: mac-x64
-            runner: macos-latest
-            pack_cmd: npm run build && npx electron-builder --mac dmg --x64 --publish never
+            pack_cmd: npm run build && npx electron-builder --mac dmg --arm64 --x64 --publish never
           - os_label: Windows (x64 Setup.exe)
             artifact_id: win-x64
             runner: windows-latest
@@ -66,17 +62,49 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: build
-    if: always() && startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
+      - name: Check out release version
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: package.json
+          sparse-checkout-cone-mode: false
+
       - name: Download all built installers
         uses: actions/download-artifact@v4
         with:
           path: dist-release
           merge-multiple: true
 
-      - name: List release files
-        run: ls -lh dist-release
+      - name: Verify release tag and all 4 platform installers
+        shell: bash
+        run: |
+          version=$(node -p "require('./package.json').version")
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Release tag must match package.json (v$version)"
+            exit 1
+          fi
+
+          cd dist-release
+          shopt -s nullglob
+          installers=(*.dmg *.exe *.AppImage)
+          if [[ ${#installers[@]} -ne 4 ]]; then
+            echo "::error::Expected exactly 4 installers, found ${#installers[@]}"
+            exit 1
+          fi
+          expected=(
+            "TimeHeron-${version}-arm64.dmg"
+            "TimeHeron-${version}-x64.dmg"
+            "TimeHeron-Setup-${version}-x64.exe"
+            "TimeHeron-${version}-x86_64.AppImage"
+          )
+          for installer in "${expected[@]}"; do
+            if [[ ! -f "$installer" || ! -s "$installer" ]]; then
+              echo "::error::Missing or empty installer: $installer"
+              exit 1
+            fi
+          done
 
       - name: Publish to GitHub Release
         uses: softprops/action-gh-release@v2

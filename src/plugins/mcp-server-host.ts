@@ -5,6 +5,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Context, Service } from '@deepseek-ai/cordis';
 import type { VolumeName } from '../types.js';
 import { VOLUME_NAMES } from './aoci-memory.js';
+import { isPathInsideDir, resolvePhysicalPath } from './sentinel-gate.js';
 import { expandUserHomePath } from '../utils/platform.js';
 import {
   computeFeishuWebhookSign,
@@ -221,7 +222,7 @@ const HOST_MCP_TOOLS = [
   {
     name: 'doc_search_linked',
     description:
-      '只读检索本地文档：可指定单个本地文件路径做毫秒级狙击+跨章关联追踪，或省略 path 在 TimeHeron 已托管的本地知识文件夹与资产索引中跨文档检索。',
+      '只读检索已授权知识文件夹。指定 path 时可检索授权目录或 TimeHeron 成品目录中的单个文档。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -646,13 +647,7 @@ export class McpServerHostService extends Service {
       };
     }
 
-    const memAny = this.ctx.memory as unknown as {
-      autoRecallHybrid?: (q: string, recentContext?: string, maxTokens?: number) => Promise<{ markdown: string }>;
-    };
-    const recalled =
-      typeof memAny.autoRecallHybrid === 'function'
-        ? await memAny.autoRecallHybrid(query, undefined, maxTokens)
-        : this.ctx.memory.autoRecallForTurn(query, undefined, maxTokens);
+    const recalled = this.ctx.memory.autoRecallForTurn(query, undefined, maxTokens);
     const l2Hits = this.ctx.memory
       .searchVolumes(query)
       .filter((h) => h.layer === 'L2')
@@ -797,9 +792,15 @@ export class McpServerHostService extends Service {
     };
   }
 
-  private collectManagedDocumentCandidates(query: string): string[] {
+  private authorizedDocumentFolders(): string[] {
+    return (this.ctx.llm.getConfig().proactive?.authorizedFolders || [])
+      .filter((folder) => folder.trim())
+      .map(expandUserHomePath);
+  }
+
+  private collectManagedDocumentCandidates(query: string, folders: string[]): string[] {
     const candidates = new Set<string>();
-    const cfg = this.ctx.llm.getConfig();
+    const authorized = (file: string) => folders.some((root) => isPathInsideDir(root, file));
 
     // 1. Files previously indexed in AOCI assets volume matching query
     const assetMatches = this.ctx.memory.queryFactsPaginated({
@@ -809,7 +810,9 @@ export class McpServerHostService extends Service {
     });
     for (const m of assetMatches.text.matchAll(/ref:\s*file:([^\]]+)/g)) {
       const fp = m[1]?.trim();
-      if (fp && fs.existsSync(fp)) candidates.add(fp);
+      if (!fp) continue;
+      const file = expandUserHomePath(fp);
+      if (authorized(file) && fs.existsSync(file)) candidates.add(file);
     }
 
     // 2. Scan authorizedFolders (bounded, skip inaccessible dirs & build folders)
@@ -835,7 +838,7 @@ export class McpServerHostService extends Service {
           walk(full, depth + 1);
         } else if (ent.isFile()) {
           const ext = path.extname(ent.name).toLowerCase();
-          if (!SUPPORTED_DOC_EXTS.has(ext)) continue;
+          if (!SUPPORTED_DOC_EXTS.has(ext) || !authorized(full)) continue;
           try {
             const st = fs.statSync(full);
             if (st.size === 0 || st.size > 20 * 1024 * 1024) continue;
@@ -852,11 +855,8 @@ export class McpServerHostService extends Service {
       }
     };
 
-    for (const folder of cfg.proactive.authorizedFolders || []) {
-      const expanded = expandUserHomePath(folder);
-      if (fs.existsSync(expanded)) {
-        walk(expanded, 0);
-      }
+    for (const folder of folders) {
+      walk(folder, 0);
     }
 
     walked.sort((a, b) => b.score - a.score);
@@ -875,9 +875,14 @@ export class McpServerHostService extends Service {
     const maxTokens = Math.max(1500, Math.min(16000, Number(args.maxTokens) || 6500));
     const maxHits = Math.max(2, Math.min(8, Number(args.maxHits) || 5));
     const rawPath = typeof args.path === 'string' ? args.path.trim() : '';
+    const authorizedFolders = this.authorizedDocumentFolders();
 
     if (rawPath) {
-      const resolved = expandUserHomePath(rawPath);
+      const resolved = resolvePhysicalPath(expandUserHomePath(rawPath));
+      const artifacts = path.join(this.ctx.docs.config.dataDir, 'artifacts');
+      if (![...authorizedFolders, artifacts].some((root) => isPathInsideDir(root, resolved))) {
+        return { isError: true, content: [{ type: 'text' as const, text: '文件不在已授权的知识文件夹或成品目录内。' }] };
+      }
       if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
         return { isError: true, content: [{ type: 'text' as const, text: `文件不存在或不可读：${resolved}` }] };
       }
@@ -885,27 +890,23 @@ export class McpServerHostService extends Service {
       return { content: [{ type: 'text' as const, text: res.markdown }] };
     }
 
-    // Cross-document search across managed / indexed documents (prefer DocEngine's live FTS5 knowledge base)
-    const docsAny = this.ctx.docs as unknown as {
-      searchKnowledgeBase?: (
-        q: string,
-        opts?: { folderPrefix?: string; maxHits?: number; maxTokens?: number }
-      ) => { totalHits?: number; markdown?: string };
-    };
-    if (typeof docsAny.searchKnowledgeBase === 'function') {
-      const kbRes = docsAny.searchKnowledgeBase(query, { maxTokens, maxHits });
-      if (kbRes && (kbRes.totalHits ?? 0) > 0 && kbRes.markdown) {
-        return { content: [{ type: 'text' as const, text: kbRes.markdown }] };
-      }
+    // Cross-document search across currently authorized local folders only
+    const kbRes = this.ctx.docs.searchKnowledgeBase(query, {
+      allowedFolders: authorizedFolders,
+      maxTokens,
+      maxHits,
+    });
+    if (kbRes && kbRes.totalHits > 0 && kbRes.markdown) {
+      return { content: [{ type: 'text' as const, text: kbRes.markdown }] };
     }
 
-    const candidates = this.collectManagedDocumentCandidates(query);
+    const candidates = this.collectManagedDocumentCandidates(query, authorizedFolders);
     if (candidates.length === 0) {
       return {
         content: [
           {
             type: 'text' as const,
-            text: '当前尚未配置已托管的本地知识文件夹，且未传入具体 path。请传入本地文件 path，或在 TimeHeron 中授权索引本地目录后再检索。',
+            text: '已授权的知识文件夹中没有可检索的文档。',
           },
         ],
       };
@@ -915,7 +916,9 @@ export class McpServerHostService extends Service {
     const sections: string[] = [];
     for (const filePath of candidates.slice(0, 6)) {
       try {
-        const res = await this.ctx.docs.searchLinked(filePath, query, {
+        const resolved = resolvePhysicalPath(filePath);
+        if (!this.authorizedDocumentFolders().some((root) => isPathInsideDir(root, resolved))) continue;
+        const res = await this.ctx.docs.searchLinked(resolved, query, {
           maxTokens: perFileBudget,
           maxHits: Math.min(4, maxHits),
         });

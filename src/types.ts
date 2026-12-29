@@ -136,7 +136,7 @@ export interface VoiceConfig {
   sttBaseUrl?: string;
   sttApiKey?: string;
   sttModel?: string;
-  ttsMode?: 'off' | 'browser' | 'edge';
+  ttsMode?: 'off' | 'browser';
   ttsVoice?: string;
 }
 
@@ -360,8 +360,12 @@ export interface FileSnapshotRecord {
   id: string;
   taskId: string;
   targetPath: string;
+  movedToPath?: string;
   existedBefore: boolean;
   backupPath?: string;
+  afterHash?: string;
+  afterMtimeMs?: number;
+  skippedBackupReason?: string;
   createdAt: string;
   action: 'write' | 'edit' | 'move' | 'delete';
   diffPreview?: string;

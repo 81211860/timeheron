@@ -387,7 +387,6 @@ export class ConfigLlmService extends Service {
   private configCache: AppConfig;
   private metricsCache: UsageMetrics;
   private configListeners = new Set<(cfg: AppConfig) => void>();
-  private embedFailureCooldown = new Map<string, number>();
   public readonly budgetGate = new ContextBudgetGate();
 
   constructor(ctx: Context, public pluginConfig: LlmPluginConfig) {
@@ -433,6 +432,11 @@ export class ConfigLlmService extends Service {
         mergedRemote.inboundToken = generateRemoteToken();
         migrated = true;
       }
+      const normalizedVoice = { ...(def.voice || {}), ...(raw.voice || {}) };
+      if ((normalizedVoice.ttsMode as string) === 'edge') {
+        normalizedVoice.ttsMode = 'browser';
+        migrated = true;
+      }
       const merged: AppConfig = {
         ...def,
         ...raw,
@@ -440,7 +444,7 @@ export class ConfigLlmService extends Service {
         budgets: { ...def.budgets, ...(raw.budgets || {}) },
         proactive: { ...def.proactive, ...(raw.proactive || {}) },
         remote: mergedRemote,
-        voice: { ...(def.voice || {}), ...(raw.voice || {}) },
+        voice: normalizedVoice,
         desktop: { ...(def.desktop || {}), ...(raw.desktop || {}) },
         mcpServer: { ...(def.mcpServer || {}), ...(raw.mcpServer || {}) },
         watchers: Array.isArray(raw.watchers) ? raw.watchers : (def.watchers || []),
@@ -536,6 +540,7 @@ export class ConfigLlmService extends Service {
       ? {
           ...(current.voice || {}),
           ...patch.voice,
+          ttsMode: (patch.voice.ttsMode as string) === 'edge' ? 'browser' : patch.voice.ttsMode ?? current.voice?.ttsMode,
           sttApiKey: preserveSecretIfMasked(patch.voice.sttApiKey, current.voice?.sttApiKey),
         }
       : current.voice;
@@ -620,9 +625,6 @@ export class ConfigLlmService extends Service {
       mcpServer: nextMcpServer,
       watchers: patch.watchers !== undefined ? patch.watchers : current.watchers,
     };
-
-    // Reset embedding cooldowns when config updates
-    this.embedFailureCooldown.clear();
 
     this.writeSecureFile(this.configPath, JSON.stringify(this.configCache, null, 2));
     const snapshot = this.getConfig();
@@ -725,16 +727,13 @@ export class ConfigLlmService extends Service {
     let fellBackChannel = false;
 
     if (!provider) {
-      // P1-11: Allow enabled ollama (no API key needed) OR any enabled provider with API key
-      provider =
-        this.configCache.providers.find((p) => isProviderUsable(p)) ||
-        this.configCache.providers.find((p) => p.enabled) ||
-        this.configCache.providers[0];
+      // Strictly require a genuinely usable enabled provider (never silently route to disabled defaults!)
+      provider = this.configCache.providers.find((p) => isProviderUsable(p));
       fellBackChannel = Boolean(provider && provider.id !== route.providerId);
     }
 
     if (!provider) {
-      throw new Error('没有找到可用的模型渠道，请先在「模型设置」中配置并启用 API Key。');
+      throw new Error('尚未启用可用的模型渠道，请先在「设置 → API 渠道」配置并开启一个模型渠道。');
     }
 
     // P1-11: When falling back to a different provider channel, MUST pick target channel's own model!
@@ -781,7 +780,9 @@ export class ConfigLlmService extends Service {
     if (!baseUrl) {
       return { ok: false, latencyMs: Date.now() - start, models: [], error: 'Base URL 不能为空' };
     }
-    if (kind !== 'ollama' && !apiKey) {
+    const isLocalKeyless =
+      kind === 'ollama' || /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?/i.test(baseUrl);
+    if (!isLocalKeyless && !apiKey) {
       return { ok: false, latencyMs: Date.now() - start, models: [], error: 'API Key 不能为空' };
     }
 
@@ -887,26 +888,15 @@ export class ConfigLlmService extends Service {
     }
 
     const voice = this.configCache.voice || {};
-    let sttBaseUrl = (voice.sttBaseUrl || '').trim();
-    let sttApiKey = (voice.sttApiKey || '').trim();
+    const sttBaseUrl = (voice.sttBaseUrl || '').trim();
+    const sttApiKey = (voice.sttApiKey || '').trim();
     const sttModel = (voice.sttModel || '').trim() || 'whisper-1';
 
     if (!sttBaseUrl) {
-      const openaiProviders = this.configCache.providers.filter(
-        (p) => p.enabled && p.kind === 'openai' && (p.apiKey || /^https?:\/\/(127\.0\.0\.1|localhost)/i.test(p.baseUrl))
-      );
-      const preferred =
-        openaiProviders.find((p) => p.id === 'openai_official') ||
-        openaiProviders.find((p) => p.id === 'openai_compat') ||
-        openaiProviders[0];
-      if (!preferred) {
-        return {
-          ok: false,
-          error: '未配置语音转文字（STT）地址，且没有已启用的 OpenAI 兼容渠道可供复用',
-        };
-      }
-      sttBaseUrl = preferred.baseUrl;
-      if (!sttApiKey) sttApiKey = preferred.apiKey;
+      return {
+        ok: false,
+        error: '尚未配置语音转文字（STT）接口地址。为避免私自上传音频，请先在「设置 → 通用与模型 → 语音交互」中填写 STT 地址。',
+      };
     }
 
     const normalizedBase = sttBaseUrl.replace(/\/+$/, '');
@@ -961,95 +951,6 @@ export class ConfigLlmService extends Service {
         error: err instanceof Error ? err.message : String(err),
       };
     }
-  }
-
-  /**
-   * FEAT-5 / TECH-8: Optional lightweight text embedding (local Ollama `/api/embeddings` or OpenAI `/embeddings`).
-   * Strict 3~5s timeout; silently returns `null` when no embedding endpoint is available.
-   */
-  async embedText(text: string): Promise<number[] | null> {
-    const cleanInput = text.trim().slice(0, 6000);
-    if (!cleanInput) return null;
-
-    const now = Date.now();
-    const isInCooldown = (key: string) => (this.embedFailureCooldown.get(key) || 0) > now;
-    const markFailed = (key: string) => this.embedFailureCooldown.set(key, now + 30_000);
-
-    // 1. Prefer enabled local Ollama provider
-    const ollama = this.configCache.providers.find((p) => p.enabled && p.kind === 'ollama' && p.baseUrl);
-    if (ollama) {
-      const embedModel =
-        ollama.models.find((m) => /embed|bge|mxbai|nomic|snowflake|gte/i.test(m)) ||
-        ollama.models[0] ||
-        'nomic-embed-text';
-      const base = ollama.baseUrl.replace(/\/+$/, '');
-      const key = `ollama|${base}|${embedModel}`;
-      if (!isInCooldown(key)) {
-        try {
-          const resp = await fetch(`${base}/api/embeddings`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ model: embedModel, prompt: cleanInput }),
-            signal: AbortSignal.timeout(4000),
-          });
-          if (resp.ok) {
-            const data = (await resp.json()) as { embedding?: unknown };
-            if (
-              Array.isArray(data.embedding) &&
-              data.embedding.length > 0 &&
-              typeof data.embedding[0] === 'number'
-            ) {
-              return data.embedding as number[];
-            }
-          }
-          markFailed(key);
-        } catch {
-          markFailed(key);
-        }
-      }
-    }
-
-    // 2. Fallback to enabled OpenAI-compatible provider
-    const openaiCandidates = this.configCache.providers.filter(
-      (p) => p.enabled && p.kind === 'openai' && p.baseUrl && p.apiKey
-    );
-    const openai =
-      openaiCandidates.find((p) => p.id === 'openai_official') ||
-      openaiCandidates.find((p) => p.id === 'openai_compat') ||
-      openaiCandidates[0];
-
-    if (openai) {
-      const embedModel =
-        openai.models.find((m) => /embed/i.test(m)) || 'text-embedding-3-small';
-      const base = openai.baseUrl.replace(/\/+$/, '');
-      const url = base.endsWith('/embeddings') ? base : `${base}/embeddings`;
-      const key = `openai|${url}|${embedModel}`;
-      if (!isInCooldown(key)) {
-        try {
-          const resp = await fetch(url, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${openai.apiKey}`,
-            },
-            body: JSON.stringify({ model: embedModel, input: cleanInput }),
-            signal: AbortSignal.timeout(4500),
-          });
-          if (resp.ok) {
-            const data = (await resp.json()) as { data?: Array<{ embedding?: unknown }> };
-            const vec = data.data?.[0]?.embedding;
-            if (Array.isArray(vec) && vec.length > 0 && typeof vec[0] === 'number') {
-              return vec as number[];
-            }
-          }
-          markFailed(key);
-        } catch {
-          markFailed(key);
-        }
-      }
-    }
-
-    return null;
   }
 
   private sanitizeHttpError(status: number, raw: string): string {

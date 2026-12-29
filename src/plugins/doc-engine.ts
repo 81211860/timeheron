@@ -7,6 +7,7 @@ import JSZip from 'jszip';
 import { Context, Service } from '@deepseek-ai/cordis';
 import type { ChatMessage, DocReadStrategy } from '../types.js';
 import { estimateTokens, extractJson } from '../utils/tokens.js';
+import { isPathInsideDir } from './sentinel-gate.js';
 
 const require = createRequire(import.meta.url);
 
@@ -24,6 +25,7 @@ interface SqliteStatement {
 
 interface SqliteDatabase {
   exec: (sql: string) => void;
+  function: (name: string, fn: (folder: string, file: string) => number) => void;
   prepare: (sql: string) => SqliteStatement;
   close: () => void;
 }
@@ -250,6 +252,10 @@ function expandHomePath(p: string): string {
 
 function escapeSqlLike(input: string): string {
   return input.replace(/[\\%_]/g, '\\$&');
+}
+
+function knowledgeRoots(folders: string[]): string[] {
+  return [...new Set(folders.filter((f) => f?.trim()).map((f) => path.resolve(expandHomePath(f))))];
 }
 
 function normalizeTok(s: string): string {
@@ -708,24 +714,19 @@ function isPathIgnoredOrUnindexable(filePath: string): boolean {
 }
 
 /**
- * Adaptive Large-Document Cognition Engine + Managed Knowledge Folder Indexer (`node:sqlite`, WAL mode).
+ * Adaptive Large-Document Cognition Engine + Manual Local Knowledge Folder Indexer (`node:sqlite`, WAL mode).
  * Supports:
  * - Pure JS Office parsing (`.docx`, `.xlsx`, `.pptx`) via `jszip` + `.pdf` + Markdown/text/code
  * - Zero-LLM SQLite FTS5 Sniper + Auto Cross-Reference Expansion
  * - Adaptive Direct Full Read with calibrated Stage 4 overflow protection (auto-downgrades instead of silently truncating)
  * - Dynamic Rolling Ledger sized to the real context window
- * - Debounced incremental folder watchers (`authorizedFolders`) with 20MB guardrail & prefix-scoped knowledge search
+ * - Explicit manual folder full-text indexing (`indexFolder`) with 20MB guardrail & authorized-folder scoped search
  */
 export class DocEngineService extends Service {
   static inject = ['llm'];
 
   private db: SqliteDatabase;
   private closed = false;
-  private watchers = new Map<string, fs.FSWatcher>();
-  private pendingChanges = new Set<string>();
-  private watcherDebounceTimer: NodeJS.Timeout | null = null;
-  private flushQueue: Promise<void> = Promise.resolve();
-  private unsubConfig: (() => void) | null = null;
 
   constructor(ctx: Context, public config: DocEngineConfig) {
     super(ctx, 'docs');
@@ -733,33 +734,12 @@ export class DocEngineService extends Service {
     const dbPath = path.join(config.dataDir, 'doc_index.db');
     const sqliteMod = require('node:sqlite') as { DatabaseSync: new (p: string) => SqliteDatabase };
     this.db = new sqliteMod.DatabaseSync(dbPath);
+    // Resolve links at query time: a path can point elsewhere after it was indexed.
+    this.db.function('in_folder', (folder, file) => Number(isPathInsideDir(folder, file)));
     this.initSchema();
 
-    // FEAT-4: Auto-sync authorized folder watchers on startup and config changes; clean up on disposal
-    ctx.effect(() => {
-      try {
-        this.syncAuthorizedFolderWatchers();
-      } catch (err) {
-        console.warn('[DocEngine] initial watcher sync warning:', err instanceof Error ? err.message : err);
-      }
-
-      if (typeof this.ctx.llm.onConfigUpdated === 'function') {
-        this.unsubConfig = this.ctx.llm.onConfigUpdated((cfg) => {
-          try {
-            this.syncAuthorizedFolderWatchers(cfg.proactive?.authorizedFolders || []);
-          } catch (err) {
-            console.warn('[DocEngine] watcher resync failed:', err instanceof Error ? err.message : err);
-          }
-        });
-      }
-
-      return () => {
-        if (this.unsubConfig) {
-          this.unsubConfig();
-          this.unsubConfig = null;
-        }
-        this.stopAllWatchers();
-      };
+    ctx.effect(() => () => {
+      this.close();
     });
   }
 
@@ -803,30 +783,9 @@ export class DocEngineService extends Service {
     `);
   }
 
-  stopAllWatchers(): void {
-    if (this.watcherDebounceTimer) {
-      clearTimeout(this.watcherDebounceTimer);
-      this.watcherDebounceTimer = null;
-    }
-    this.pendingChanges.clear();
-    for (const [, watcher] of this.watchers.entries()) {
-      try {
-        watcher.close();
-      } catch {
-        // ignore
-      }
-    }
-    this.watchers.clear();
-  }
-
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    if (this.unsubConfig) {
-      this.unsubConfig();
-      this.unsubConfig = null;
-    }
-    this.stopAllWatchers();
     try {
       this.db.close();
     } catch {
@@ -1191,10 +1150,17 @@ export class DocEngineService extends Service {
     };
 
     walk(resolved);
+    if (discoveredFiles.length >= maxFiles) {
+      warnings.push(`已达到本次全文索引上限（${maxFiles} 篇），其余文档可能尚未索引。`);
+    }
 
     for (const file of discoveredFiles) {
       if (this.closed) break;
       try {
+        if (!isPathInsideDir(resolved, file)) {
+          skipped++;
+          continue;
+        }
         await this.inspectDocument(file);
         indexed++;
       } catch (err) {
@@ -1218,129 +1184,6 @@ export class DocEngineService extends Service {
     }
 
     return { folder: resolved, indexed, skipped, failed, removed, warnings };
-  }
-
-  /**
-   * FEAT-4: Synchronize debounced incremental fs.watch listeners across `authorizedFolders`.
-   */
-  syncAuthorizedFolderWatchers(folders?: string[]): { watchedFolders: string[]; warnings: string[] } {
-    if (this.closed) return { watchedFolders: [], warnings: [] };
-    const rawList = folders ?? this.ctx.llm.getConfig().proactive?.authorizedFolders ?? [];
-    const desired = new Set<string>();
-    const warnings: string[] = [];
-
-    for (const f of rawList) {
-      if (!f || !f.trim()) continue;
-      desired.add(path.resolve(expandHomePath(f)));
-    }
-
-    // Close watchers for folders no longer authorized
-    for (const [dir, w] of this.watchers.entries()) {
-      if (!desired.has(dir)) {
-        try {
-          w.close();
-        } catch {
-          // ignore
-        }
-        this.watchers.delete(dir);
-      }
-    }
-
-    // Attach watchers for newly authorized folders
-    for (const dir of desired) {
-      if (this.watchers.has(dir)) continue;
-      let st: fs.Stats;
-      try {
-        st = fs.statSync(dir);
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException)?.code || 'ERR';
-        warnings.push(`无法监听目录 (${code}): ${dir}`);
-        continue;
-      }
-      if (!st.isDirectory()) continue;
-
-      const onFsEvent = (_eventType: string, filename: string | Buffer | null) => {
-        if (this.closed || !filename) return;
-        const rel = filename.toString();
-        const full = path.resolve(dir, rel);
-        if (isPathIgnoredOrUnindexable(full)) return;
-        this.enqueueIncrementalPath(full);
-      };
-
-      try {
-        let watcher: fs.FSWatcher;
-        try {
-          watcher = fs.watch(dir, { recursive: true }, onFsEvent);
-        } catch {
-          watcher = fs.watch(dir, onFsEvent);
-        }
-        watcher.on('error', (err) => {
-          console.warn(`[DocEngine] watcher error on ${dir}:`, err instanceof Error ? err.message : err);
-        });
-        this.watchers.set(dir, watcher);
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException)?.code || 'ERR';
-        warnings.push(`目录监听启动失败 (${code}): ${dir}`);
-      }
-    }
-
-    return {
-      watchedFolders: Array.from(this.watchers.keys()),
-      warnings,
-    };
-  }
-
-  private enqueueIncrementalPath(fullPath: string, debounceMs = 800): void {
-    if (this.closed) return;
-    this.pendingChanges.add(fullPath);
-    if (this.watcherDebounceTimer) clearTimeout(this.watcherDebounceTimer);
-    this.watcherDebounceTimer = setTimeout(() => {
-      this.watcherDebounceTimer = null;
-      const batch = Array.from(this.pendingChanges);
-      this.pendingChanges.clear();
-      this.flushQueue = this.flushQueue
-        .catch(() => {})
-        .then(() => this.processIncrementalBatch(batch));
-    }, debounceMs);
-    this.watcherDebounceTimer.unref();
-  }
-
-  private async processIncrementalBatch(paths: string[]): Promise<void> {
-    for (const fullPath of paths) {
-      if (this.closed) return;
-      if (isPathIgnoredOrUnindexable(fullPath)) continue;
-      try {
-        if (!fs.existsSync(fullPath)) {
-          this.removeDocumentFromIndex(fullPath);
-          continue;
-        }
-        const st = fs.statSync(fullPath);
-        if (!st.isFile() || st.size > MAX_INDEXABLE_FILE_BYTES) {
-          this.removeDocumentFromIndex(fullPath);
-          continue;
-        }
-        await this.inspectDocument(fullPath);
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException)?.code;
-        if (code === 'ENOENT') {
-          this.removeDocumentFromIndex(fullPath);
-        } else if (code !== 'EACCES' && code !== 'EPERM') {
-          console.warn(
-            `[DocEngine] incremental index skipped for ${fullPath}:`,
-            err instanceof Error ? err.message : err
-          );
-        }
-      }
-    }
-  }
-
-  getWatcherStatus(): { watchedFolders: string[]; indexedDocCount: number; pendingChanges: number } {
-    const row = this.db.prepare('SELECT COUNT(*) as c FROM docs').get();
-    return {
-      watchedFolders: Array.from(this.watchers.keys()),
-      indexedDocCount: Number(row?.c || 0),
-      pendingChanges: this.pendingChanges.size,
-    };
   }
 
   /**
@@ -1402,19 +1245,87 @@ export class DocEngineService extends Service {
   }
 
   /**
-   * FEAT-4: Search across the indexed knowledge base (`doc_index.db`) with optional exact directory-prefix filtering.
+   * FEAT-4: Remove indexed documents outside currently authorized folders.
+   */
+  pruneOutsideFolders(allowedFolders: string[]): number {
+    if (this.closed) return 0;
+    const roots = knowledgeRoots(allowedFolders);
+    const rows = this.db.prepare('SELECT file_path FROM docs').all();
+    let removed = 0;
+    for (const r of rows) {
+      const fp = String(r.file_path || '');
+      const allowed = roots.some((root) => isPathInsideDir(root, fp));
+      if (!allowed && this.removeDocumentFromIndex(fp)) {
+        removed++;
+      }
+    }
+    return removed;
+  }
+
+  /**
+   * FEAT-4: Summarize manually indexed folders and full-text document counts scoped to authorized folders.
+   */
+  getKnowledgeBaseSummary(allowedFolders: string[]): {
+    totalIndexedDocs: number;
+    folders: Array<{ folder: string; docCount: number; lastIndexedAt: string | null }>;
+  } {
+    const uniqueRoots = knowledgeRoots(allowedFolders);
+    // EXISTS counts a document only once even when its parent and subfolder are both authorized.
+    const summary = this.db.prepare(`
+      SELECT COUNT(*) AS doc_count, MAX(indexed_at) AS last_indexed_at
+      FROM docs WHERE EXISTS (SELECT 1 FROM json_each(?) AS roots WHERE in_folder(roots.value, file_path))
+    `);
+    const folders = uniqueRoots.map((root) => {
+      const row = summary.get(JSON.stringify([root]));
+      return {
+        folder: root,
+        docCount: Number(row?.doc_count ?? 0),
+        lastIndexedAt: row?.last_indexed_at ? String(row.last_indexed_at) : null,
+      };
+    });
+    const totalIndexedDocs = folders.length > 1
+      ? Number(summary.get(JSON.stringify(uniqueRoots))?.doc_count ?? 0)
+      : folders[0]?.docCount ?? 0;
+    return { totalIndexedDocs, folders };
+  }
+
+  /**
+   * FEAT-4: Search across the indexed knowledge base (`doc_index.db`) with strict authorized-folder scoping.
    */
   searchKnowledgeBase(
     query: string,
-    opts?: { folderPrefix?: string; maxHits?: number; maxTokens?: number }
+    opts?: { folderPrefix?: string; allowedFolders?: string[]; maxHits?: number; maxTokens?: number }
   ): KnowledgeSearchResult {
     const t0 = Date.now();
-    const maxHits = Math.max(1, Math.min(20, opts?.maxHits ?? 8));
+    const maxHits = Math.max(1, Math.min(20, Math.trunc(opts?.maxHits || 8)));
     const maxTokens = Math.max(800, Math.min(16000, opts?.maxTokens ?? 4500));
     const resolvedPrefix =
       opts?.folderPrefix && opts.folderPrefix.trim()
         ? path.resolve(expandHomePath(opts.folderPrefix))
         : undefined;
+    const allowedRoots = knowledgeRoots(opts?.allowedFolders ?? this.ctx.llm.getConfig().proactive?.authorizedFolders ?? []);
+
+    if (allowedRoots.length === 0) {
+      return {
+        query,
+        folderPrefix: resolvedPrefix,
+        totalHits: 0,
+        elapsedMs: Date.now() - t0,
+        hits: [],
+        markdown: '当前尚未授权并索引任何本地知识库文件夹。请先在「记忆中心 → 索引文件夹」添加并建立索引。',
+      };
+    }
+
+    if (resolvedPrefix && !allowedRoots.some((r) => isPathInsideDir(r, resolvedPrefix))) {
+      return {
+        query,
+        folderPrefix: resolvedPrefix,
+        totalHits: 0,
+        elapsedMs: Date.now() - t0,
+        hits: [],
+        markdown: `目录 ${resolvedPrefix} 不在已授权的知识库文件夹范围内。`,
+      };
+    }
 
     const toks = buildFtsTokens(query, 28).slice(0, 24);
     if (toks.length === 0) {
@@ -1429,45 +1340,25 @@ export class DocEngineService extends Service {
     }
 
     const ftsExpr = toks.map((t) => `"${t.replace(/"/g, '')}"`).join(' OR ');
-    let rows: Array<Record<string, unknown>> = [];
-    try {
-      if (resolvedPrefix) {
-        const likePattern = `${escapeSqlLike(resolvedPrefix + path.sep)}%`;
-        rows = this.db
-          .prepare(
-            `SELECT d.doc_id, d.file_path, c.chunk_idx, c.heading, c.start_line, c.end_line, c.content, c.est_tokens,
-                    bm25(doc_chunks_fts) AS rank
-             FROM doc_chunks_fts fts
-             JOIN docs d ON d.doc_id = fts.doc_id
-             JOIN doc_chunks c ON c.doc_id = fts.doc_id AND c.chunk_idx = fts.chunk_idx
-             WHERE doc_chunks_fts MATCH ?
-               AND (d.file_path = ? OR d.file_path LIKE ? ESCAPE '\\')
-             ORDER BY rank ASC
-             LIMIT ?`
-          )
-          .all(ftsExpr, resolvedPrefix, likePattern, maxHits * 2);
-      } else {
-        rows = this.db
-          .prepare(
-            `SELECT d.doc_id, d.file_path, c.chunk_idx, c.heading, c.start_line, c.end_line, c.content, c.est_tokens,
-                    bm25(doc_chunks_fts) AS rank
-             FROM doc_chunks_fts fts
-             JOIN docs d ON d.doc_id = fts.doc_id
-             JOIN doc_chunks c ON c.doc_id = fts.doc_id AND c.chunk_idx = fts.chunk_idx
-             WHERE doc_chunks_fts MATCH ?
-             ORDER BY rank ASC
-             LIMIT ?`
-          )
-          .all(ftsExpr, maxHits * 2);
-      }
-    } catch {
-      rows = [];
-    }
+    const rows = this.db
+      .prepare(
+        `SELECT d.doc_id, d.file_path, c.chunk_idx, c.heading, c.start_line, c.end_line, c.content,
+                bm25(doc_chunks_fts) AS rank
+         FROM doc_chunks_fts fts
+         JOIN docs d ON d.doc_id = fts.doc_id
+         JOIN doc_chunks c ON c.doc_id = fts.doc_id AND c.chunk_idx = fts.chunk_idx
+         WHERE doc_chunks_fts MATCH ?
+           AND EXISTS (SELECT 1 FROM json_each(?) AS roots WHERE in_folder(roots.value, d.file_path))
+           AND (? IS NULL OR in_folder(?, d.file_path))
+         ORDER BY rank ASC
+         LIMIT ?`
+      )
+      .all(ftsExpr, JSON.stringify(allowedRoots), resolvedPrefix ?? null, resolvedPrefix ?? null, maxHits);
 
     const hits: KnowledgeSearchHit[] = [];
     let usedTokens = 0;
     for (const r of rows) {
-      if (hits.length >= maxHits) break;
+      const fp = String(r.file_path || '');
       const fullContent = String(r.content || '');
       const snippet = fullContent.length > 900 ? `${fullContent.slice(0, 900)}…` : fullContent;
       const t = estimateTokens(snippet);
@@ -1475,7 +1366,7 @@ export class DocEngineService extends Service {
       usedTokens += t;
       hits.push({
         docId: String(r.doc_id),
-        filePath: String(r.file_path),
+        filePath: fp,
         chunkIdx: Number(r.chunk_idx),
         heading: String(r.heading || ''),
         startLine: Number(r.start_line || 1),

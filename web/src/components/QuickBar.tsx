@@ -32,6 +32,7 @@ export function QuickBar() {
 
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const isComposingRef = useRef(false);
+  const sessionIdRef = useRef<string | null>(null);
   const activeRunIdRef = useRef<string | null>(null);
   const isGeneratingRef = useRef(false);
 
@@ -66,25 +67,39 @@ export function QuickBar() {
   useEffect(() => {
     const es = new EventSource('/api/events');
     es.addEventListener('boss:token', (e) => {
-      if (!isGeneratingRef.current) return;
+      if (!isGeneratingRef.current || !sessionIdRef.current) return;
       try {
         const data = JSON.parse((e as MessageEvent).data) as { delta?: string; runId?: string; sessionId?: string };
-        if (data.sessionId && data.sessionId !== 'boss') return;
-        if (data.runId && activeRunIdRef.current && data.runId !== activeRunIdRef.current) return;
+        if (data.sessionId !== sessionIdRef.current) return;
+        if (data.runId) {
+          if (!activeRunIdRef.current) {
+            activeRunIdRef.current = data.runId;
+          } else if (data.runId !== activeRunIdRef.current) {
+            return;
+          }
+        }
         if (data.delta) setStreaming((prev) => prev + data.delta);
       } catch {
         // ignore
       }
     });
-    es.addEventListener('boss:stream_reset', () => {
-      if (!isGeneratingRef.current) return;
+    es.addEventListener('boss:stream_reset', (e) => {
+      if (!isGeneratingRef.current || !sessionIdRef.current) return;
+      try {
+        const data = JSON.parse((e as MessageEvent).data) as { sessionId?: string; runId?: string };
+        if (data.sessionId && data.sessionId !== sessionIdRef.current) return;
+        if (data.runId && activeRunIdRef.current && data.runId !== activeRunIdRef.current) return;
+      } catch {
+        // ignore
+      }
       setStreaming('');
     });
     es.addEventListener('boss:done', (e) => {
-      if (!isGeneratingRef.current) return;
+      if (!isGeneratingRef.current || !sessionIdRef.current) return;
       try {
-        const turn = JSON.parse((e as MessageEvent).data) as { content?: string; sessionId?: string };
-        if (turn.sessionId && turn.sessionId !== 'boss') return;
+        const turn = JSON.parse((e as MessageEvent).data) as { content?: string; sessionId?: string; runId?: string };
+        if (turn.sessionId !== sessionIdRef.current) return;
+        if (turn.runId && activeRunIdRef.current && turn.runId !== activeRunIdRef.current) return;
         if (turn.content) setReply(turn.content);
         setStreaming('');
         setIsGenerating(false);
@@ -157,12 +172,29 @@ export function QuickBar() {
     }
   };
 
+  const ensureQuickBarSession = async (): Promise<string> => {
+    if (sessionIdRef.current) return sessionIdRef.current;
+    const r = await fetch('/api/sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: '快捷浮窗' }),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (r.ok && d?.session?.id) {
+      sessionIdRef.current = String(d.session.id);
+      return sessionIdRef.current;
+    }
+    sessionIdRef.current = 'boss';
+    return 'boss';
+  };
+
   const handleSend = async () => {
     const text = input.trim();
     if ((!text && pendingImages.length === 0) || isGenerating) return;
     setError('');
     setReply('');
     setStreaming('');
+    activeRunIdRef.current = null;
     isGeneratingRef.current = true;
     setIsGenerating(true);
     const savedInput = input;
@@ -170,12 +202,13 @@ export function QuickBar() {
     setInput('');
     setPendingImages([]);
     try {
+      const sid = await ensureQuickBarSession();
       const resp = await fetch('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           message: text,
-          sessionId: 'boss',
+          sessionId: sid,
           ...(savedImgs.length > 0 ? { images: savedImgs } : {}),
         }),
       });
@@ -192,6 +225,8 @@ export function QuickBar() {
       setPendingImages(savedImgs);
       setError(err instanceof Error ? err.message : '发送失败');
     } finally {
+      isGeneratingRef.current = false;
+      activeRunIdRef.current = null;
       setIsGenerating(false);
     }
   };
@@ -200,13 +235,18 @@ export function QuickBar() {
     void fetch('/api/chat/stop', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sessionId: 'boss' }),
+      body: JSON.stringify({ sessionId: sessionIdRef.current || 'boss' }),
     });
+    isGeneratingRef.current = false;
+    activeRunIdRef.current = null;
     setIsGenerating(false);
   };
 
   const openMain = () => {
-    window.timeheronDesktop?.openMainWindow('chat');
+    const route = sessionIdRef.current
+      ? `chat?sessionId=${encodeURIComponent(sessionIdRef.current)}`
+      : 'chat';
+    window.timeheronDesktop?.openMainWindow(route);
     window.timeheronDesktop?.hideQuickBar();
   };
 

@@ -28,27 +28,6 @@ export interface BrowserScrollMetrics {
   scrollable: boolean;
 }
 
-export interface SetOfMarkItem {
-  ref: string;
-  index: number;
-  x: number;
-  y: number;
-  xPct: number;
-  yPct: number;
-  width: number;
-  height: number;
-  tag: string;
-  label: string;
-}
-
-export interface SetOfMarkResult {
-  marks: SetOfMarkItem[];
-  isCanvasGrid: boolean;
-  screenshotPath: string;
-  screenshotUpdatedAt: string;
-  summary: string;
-}
-
 export interface BrowserStatusSnapshot {
   available: boolean;
   browserName: string;
@@ -62,15 +41,13 @@ export interface BrowserStatusSnapshot {
   screenshotUpdatedAt: string | null;
   profileDir: string;
   scroll?: BrowserScrollMetrics;
-  snapshotMode?: 'aria' | 'dom_shadow' | 'som';
-  somMarkCount?: number;
+  snapshotMode?: 'aria' | 'dom_shadow';
 }
 
 export interface BrowserActionInput {
   action:
     | 'open'
     | 'snapshot'
-    | 'som_snapshot'
     | 'click'
     | 'click_point'
     | 'type'
@@ -103,14 +80,11 @@ export interface BrowserActionInput {
   tabIndex?: number;
   headed?: boolean;
   ms?: number;
-  visualFallback?: boolean;
-  setOfMark?: boolean;
 }
 
 export interface BrowserActionDetailedResult {
   output: string;
   status: BrowserStatusSnapshot;
-  somMarks?: SetOfMarkItem[];
 }
 
 interface AriaRefHint {
@@ -119,7 +93,6 @@ interface AriaRefHint {
   states: string[];
 }
 
-const SOM_OVERLAY_ID = '__th_som_overlay_root';
 const INTERACTIVE_ARIA_ROLES = new Set([
   'button',
   'link',
@@ -253,12 +226,10 @@ export class BrowserControllerService extends Service {
   private screenshotUpdatedAt: string | null = null;
   private detected = detectSystemBrowser();
 
-  private lastSnapshotMode: 'aria' | 'dom_shadow' | 'som' = 'aria';
+  private lastSnapshotMode: 'aria' | 'dom_shadow' = 'aria';
   private ariaRefs = new Set<string>();
   private ariaRefHints = new Map<string, AriaRefHint>();
   private domFallbackCoords = new Map<string, { x: number; y: number }>();
-  private somMarks = new Map<string, SetOfMarkItem>();
-  private consecutiveLocateFailures = 0;
 
   constructor(ctx: Context, public pluginConfig: BrowserControllerConfig) {
     super(ctx, 'browser');
@@ -280,10 +251,6 @@ export class BrowserControllerService extends Service {
 
   getLatestScreenshotPath(): string {
     return this.latestScreenshotPath;
-  }
-
-  getSomMarks(): SetOfMarkItem[] {
-    return Array.from(this.somMarks.values());
   }
 
   private getOpenPages(): Page[] {
@@ -312,8 +279,6 @@ export class BrowserControllerService extends Service {
     this.ariaRefs.clear();
     this.ariaRefHints.clear();
     this.domFallbackCoords.clear();
-    this.somMarks.clear();
-    this.consecutiveLocateFailures = 0;
   }
 
   async launch(opts?: { headless?: boolean; url?: string }): Promise<BrowserStatusSnapshot> {
@@ -360,7 +325,6 @@ export class BrowserControllerService extends Service {
         : `https://${opts.url.trim()}`;
       await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 });
       await page.waitForTimeout(700);
-      this.consecutiveLocateFailures = 0;
       await this.captureLiveScreenshot(page).catch(() => undefined);
     } else if (page.url() !== 'about:blank') {
       await this.captureLiveScreenshot(page).catch(() => undefined);
@@ -445,7 +409,6 @@ export class BrowserControllerService extends Service {
       profileDir: this.profileDir,
       scroll,
       snapshotMode: this.lastSnapshotMode,
-      somMarkCount: this.somMarks.size,
     };
   }
 
@@ -482,51 +445,6 @@ export class BrowserControllerService extends Service {
     await page.screenshot({ path: this.latestScreenshotPath, fullPage: false });
     this.screenshotUpdatedAt = new Date().toISOString();
     return this.latestScreenshotPath;
-  }
-
-  private async clearSetOfMarkOverlay(page: Page): Promise<void> {
-    await page
-      .evaluate((overlayId) => {
-        const el = document.getElementById(overlayId);
-        if (el) el.remove();
-      }, SOM_OVERLAY_ID)
-      .catch(() => undefined);
-  }
-
-  /**
-   * Detect whether the page is Canvas/WebGL-heavy or visually rich despite having near-zero ARIA semantics.
-   */
-  private async detectNeedsVisualFallback(page: Page, semanticInteractiveCount: number): Promise<boolean> {
-    if (this.consecutiveLocateFailures >= 2) return true;
-    if (semanticInteractiveCount > 2) return false;
-    try {
-      return await page.evaluate(() => {
-        const vpArea = Math.max(1, window.innerWidth * window.innerHeight);
-        const canvases = Array.from(document.querySelectorAll('canvas, svg'));
-        for (const c of canvases) {
-          const r = c.getBoundingClientRect();
-          if (r.width >= 200 && r.height >= 150 && (r.width * r.height) / vpArea >= 0.15) {
-            return true;
-          }
-        }
-        // Check if there are visible clickable non-semantic elements (cursor: pointer)
-        const divs = document.querySelectorAll<HTMLElement>('div, span, img');
-        let pointerHits = 0;
-        const cap = Math.min(divs.length, 300);
-        for (let i = 0; i < cap; i++) {
-          const el = divs[i];
-          const r = el.getBoundingClientRect();
-          if (r.width < 12 || r.height < 12 || r.bottom < 0 || r.top > window.innerHeight) continue;
-          if (window.getComputedStyle(el).cursor === 'pointer') {
-            pointerHits++;
-            if (pointerHits >= 2) return true;
-          }
-        }
-        return false;
-      });
-    } catch {
-      return false;
-    }
   }
 
   /**
@@ -694,222 +612,11 @@ export class BrowserControllerService extends Service {
   }
 
   /**
-   * On-demand Set-of-Mark visual fallback:
-   * Injects temporary numbered red bounding boxes (`m1`, `m2`, ...) onto visible clickable elements
-   * (or a grid across `<canvas>` / WebGL viewports), captures a screenshot with the marks visible,
-   * stores exact viewport coordinates for subsequent `click(ref: "m1")` or `click_point`, and ALWAYS
-   * removes the overlay from the DOM in `finally`.
-   */
-  async captureSetOfMark(opts?: { saveScreenshot?: boolean }): Promise<SetOfMarkResult> {
-    const page = await this.ensurePage();
-    await this.clearSetOfMarkOverlay(page);
-
-    let marks: SetOfMarkItem[] = [];
-    let isCanvasGrid = false;
-
-    try {
-      const injected = await page.evaluate((overlayId) => {
-        const existing = document.getElementById(overlayId);
-        if (existing) existing.remove();
-
-        const vpW = Math.max(1, window.innerWidth || 1280);
-        const vpH = Math.max(1, window.innerHeight || 820);
-
-        interface RawBox {
-          x: number;
-          y: number;
-          left: number;
-          top: number;
-          width: number;
-          height: number;
-          tag: string;
-          label: string;
-        }
-
-        const boxes: RawBox[] = [];
-        const seenCenters = new Set<string>();
-        const rootQueue: Array<{ root: Document | ShadowRoot; depth: number }> = [{ root: document, depth: 0 }];
-
-        while (rootQueue.length > 0 && boxes.length < 48) {
-          const cur = rootQueue.shift()!;
-          if (cur.depth > 8) continue;
-          const all = cur.root.querySelectorAll<HTMLElement>(
-            'a[href], button, input:not([type="hidden"]), textarea, select, [role="button"], [role="link"], [role="tab"], [role="menuitem"], [role="checkbox"], [role="switch"], [role="combobox"], [tabindex]:not([tabindex="-1"]), [onclick], canvas, img, svg, div, span'
-          );
-          const cap = Math.min(all.length, 450);
-          for (let i = 0; i < cap && boxes.length < 48; i++) {
-            const el = all[i];
-            if (el.shadowRoot) rootQueue.push({ root: el.shadowRoot, depth: cur.depth + 1 });
-            const tag = el.tagName.toLowerCase();
-            const r = el.getBoundingClientRect();
-            if (r.width < 10 || r.height < 10) continue;
-            if (r.right < 0 || r.left > vpW || r.bottom < 0 || r.top > vpH) continue;
-            const st = window.getComputedStyle(el);
-            if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) continue;
-
-            const isSemantic =
-              tag === 'a' ||
-              tag === 'button' ||
-              tag === 'input' ||
-              tag === 'textarea' ||
-              tag === 'select' ||
-              el.hasAttribute('role') ||
-              el.hasAttribute('onclick') ||
-              (el.hasAttribute('tabindex') && el.getAttribute('tabindex') !== '-1');
-            const isPointer = st.cursor === 'pointer' && r.width < vpW * 0.85 && r.height < vpH * 0.6;
-            const isVisualWidget = (tag === 'img' || tag === 'svg') && isPointer;
-            if (!isSemantic && !isPointer && !isVisualWidget) continue;
-
-            const cx = Math.round(Math.min(vpW - 2, Math.max(2, r.left + r.width / 2)));
-            const cy = Math.round(Math.min(vpH - 2, Math.max(2, r.top + r.height / 2)));
-            const bucket = `${Math.round(cx / 18)}_${Math.round(cy / 18)}`;
-            if (seenCenters.has(bucket)) continue;
-            seenCenters.add(bucket);
-
-            const label = (
-              el.getAttribute('aria-label') ||
-              el.innerText ||
-              el.textContent ||
-              el.getAttribute('placeholder') ||
-              el.getAttribute('alt') ||
-              el.getAttribute('title') ||
-              ''
-            )
-              .replace(/\s+/g, ' ')
-              .trim()
-              .slice(0, 48);
-
-            boxes.push({
-              x: cx,
-              y: cy,
-              left: Math.max(0, Math.round(r.left)),
-              top: Math.max(0, Math.round(r.top)),
-              width: Math.round(Math.min(r.width, vpW - Math.max(0, r.left))),
-              height: Math.round(Math.min(r.height, vpH - Math.max(0, r.top))),
-              tag,
-              label,
-            });
-          }
-        }
-
-        let canvasGrid = false;
-        // If Canvas/WebGL or non-semantic page yielded <= 2 interactive boxes, overlay a 4x3 visual coordinate grid!
-        if (boxes.length <= 2) {
-          canvasGrid = true;
-          const canvas = document.querySelector('canvas');
-          const cr = canvas ? canvas.getBoundingClientRect() : null;
-          const gx = cr && cr.width >= 200 ? Math.max(0, cr.left) : 0;
-          const gy = cr && cr.height >= 150 ? Math.max(0, cr.top) : 0;
-          const gw = cr && cr.width >= 200 ? Math.min(cr.width, vpW - gx) : vpW;
-          const gh = cr && cr.height >= 150 ? Math.min(cr.height, vpH - gy) : vpH;
-
-          const cols = 4;
-          const rows = 3;
-          const cellW = gw / cols;
-          const cellH = gh / rows;
-          for (let row = 0; row < rows; row++) {
-            for (let col = 0; col < cols; col++) {
-              const left = Math.round(gx + col * cellW);
-              const top = Math.round(gy + row * cellH);
-              const width = Math.round(cellW);
-              const height = Math.round(cellH);
-              boxes.push({
-                x: Math.round(left + width / 2),
-                y: Math.round(top + height / 2),
-                left,
-                top,
-                width,
-                height,
-                tag: canvas ? 'canvas-cell' : 'viewport-cell',
-                label: `区域 R${row + 1}C${col + 1}`,
-              });
-            }
-          }
-        }
-
-        // Inject temporary red Set-of-Mark overlay
-        const overlay = document.createElement('div');
-        overlay.id = overlayId;
-        overlay.setAttribute('data-th-som-overlay', 'true');
-        overlay.style.cssText =
-          'position:fixed;inset:0;pointer-events:none;z-index:2147483647;overflow:hidden;';
-
-        const results = boxes.map((b, idx) => {
-          const num = idx + 1;
-          const ref = `m${num}`;
-
-          const boxEl = document.createElement('div');
-          boxEl.style.cssText = `position:fixed;left:${b.left}px;top:${b.top}px;width:${Math.max(12, b.width)}px;height:${Math.max(12, b.height)}px;border:2px solid #ef4444;background:rgba(239,68,68,0.06);box-sizing:border-box;pointer-events:none;`;
-
-          const badge = document.createElement('span');
-          badge.textContent = ref;
-          badge.style.cssText =
-            'position:absolute;left:-2px;top:-2px;background:#ef4444;color:#ffffff;font:700 11px/1 monospace;padding:2px 4px;border-radius:2px;box-shadow:0 1px 2px rgba(0,0,0,0.4);pointer-events:none;';
-          boxEl.appendChild(badge);
-          overlay.appendChild(boxEl);
-
-          return {
-            ref,
-            index: num,
-            x: b.x,
-            y: b.y,
-            xPct: Number((b.x / vpW).toFixed(4)),
-            yPct: Number((b.y / vpH).toFixed(4)),
-            width: b.width,
-            height: b.height,
-            tag: b.tag,
-            label: b.label,
-          };
-        });
-
-        (document.documentElement || document.body).appendChild(overlay);
-        return { results, canvasGrid };
-      }, SOM_OVERLAY_ID);
-
-      marks = injected.results;
-      isCanvasGrid = injected.canvasGrid;
-
-      this.somMarks.clear();
-      for (const m of marks) {
-        this.somMarks.set(m.ref, m);
-      }
-
-      if (opts?.saveScreenshot !== false) {
-        await this.captureLiveScreenshot(page);
-      } else if (!this.screenshotUpdatedAt) {
-        this.screenshotUpdatedAt = new Date().toISOString();
-      }
-    } finally {
-      // ALWAYS strip temporary red overlay from DOM after capture
-      await this.clearSetOfMarkOverlay(page);
-    }
-
-    const lines = marks.map(
-      (m) => `[${m.ref}] (${m.x},${m.y} | xPct=${m.xPct}, yPct=${m.yPct}) ${m.tag}${m.label ? ` "${m.label}"` : ''}`
-    );
-    const summary = [
-      `Set-of-Mark 视觉红框兜底已激活（共标注 ${marks.length} 个目标${isCanvasGrid ? '，含 Canvas/视觉网格' : ''}，临时红框截屏后已自动清理）：`,
-      `可直接用 browser_action(action="click", ref="m1") 或 click_point(xPct, yPct) 精确点击：`,
-      ...lines,
-    ].join('\n');
-
-    return {
-      marks,
-      isCanvasGrid,
-      screenshotPath: this.latestScreenshotPath,
-      screenshotUpdatedAt: this.screenshotUpdatedAt || new Date().toISOString(),
-      summary,
-    };
-  }
-
-  /**
    * Capture compact semantic ARIA accessibility tree snapshot (`[e1]`/`[e2]`...) with live states
-   * (expanded/checked/selected/disabled), falling back to enhanced DOM+Shadow DOM scanning or
-   * on-demand Set-of-Mark visual boxes on Canvas/non-semantic pages or consecutive locate failures.
+   * (expanded/checked/selected/disabled), falling back to enhanced DOM+Shadow DOM scanning.
    */
-  async snapshotPage(opts?: { saveScreenshot?: boolean; setOfMark?: boolean }): Promise<string> {
+  async snapshotPage(opts?: { saveScreenshot?: boolean }): Promise<string> {
     const page = await this.ensurePage();
-    await this.clearSetOfMarkOverlay(page);
     const title = await page.title().catch(() => '');
     const url = page.url();
 
@@ -918,7 +625,6 @@ export class BrowserControllerService extends Service {
     this.domFallbackCoords.clear();
 
     let treeSection = '';
-    let interactiveCount = 0;
     let bodyTextExcerpt = '';
 
     // 1. Primary: Playwright native ARIA Accessibility Tree (`locator('body').ariaSnapshot({ mode: 'ai' })`)
@@ -937,7 +643,6 @@ export class BrowserControllerService extends Service {
         if (parsed.refs.size > 0) {
           this.ariaRefs = parsed.refs;
           this.ariaRefHints = parsed.hints;
-          interactiveCount = parsed.interactiveCount;
           treeSection = parsed.compactTree;
           this.lastSnapshotMode = 'aria';
           ariaSucceeded = true;
@@ -947,7 +652,6 @@ export class BrowserControllerService extends Service {
           for (const c of domRes.coords) {
             this.domFallbackCoords.set(c.ref, { x: c.x, y: c.y });
           }
-          interactiveCount = domRes.lines.length;
           treeSection =
             domRes.lines.length > 0
               ? domRes.lines.join('\n')
@@ -971,7 +675,6 @@ export class BrowserControllerService extends Service {
       for (const c of domRes.coords) {
         this.domFallbackCoords.set(c.ref, { x: c.x, y: c.y });
       }
-      interactiveCount = domRes.lines.length;
       treeSection = domRes.lines.join('\n');
       bodyTextExcerpt = domRes.bodyText;
       this.lastSnapshotMode = 'dom_shadow';
@@ -983,14 +686,7 @@ export class BrowserControllerService extends Service {
         .catch(() => '');
     }
 
-    // 3. On-demand Set-of-Mark visual fallback for Canvas / non-semantic pages / repeated locate failures
-    const wantSom = Boolean(opts?.setOfMark) || (await this.detectNeedsVisualFallback(page, interactiveCount));
-    let somSummary = '';
-    if (wantSom) {
-      const som = await this.captureSetOfMark({ saveScreenshot: opts?.saveScreenshot !== false });
-      this.lastSnapshotMode = 'som';
-      somSummary = som.summary;
-    } else if (opts?.saveScreenshot !== false) {
+    if (opts?.saveScreenshot !== false) {
       await this.captureLiveScreenshot(page).catch(() => undefined);
     }
 
@@ -1008,16 +704,13 @@ export class BrowserControllerService extends Service {
       `浏览器模式: ${this.isHeadless ? '后台无头模式' : '可见桌面窗口模式'} | 快照引擎: ${
         this.lastSnapshotMode === 'aria'
           ? 'Playwright 原生 ARIA 无障碍树'
-          : this.lastSnapshotMode === 'som'
-            ? 'Set-of-Mark 视觉红框兜底'
-            : '增强 DOM + Shadow DOM 遍历'
+          : '增强 DOM + Shadow DOM 遍历'
       }`,
       scrollNote,
       this.screenshotUpdatedAt ? `截图时间: ${this.screenshotUpdatedAt}` : '',
       treeSection
         ? `语义无障碍树与可交互元素（可直接传入 ref 如 "e1" 执行 click/type/fill/press/hover）：\n${treeSection}`
         : '语义无障碍树：未检测到语义交互节点',
-      somSummary ? `\n${somSummary}` : '',
       bodyTextExcerpt ? `--- 页面可见文本节选 ---\n${bodyTextExcerpt}` : '',
     ].filter(Boolean);
 
@@ -1034,17 +727,12 @@ export class BrowserControllerService extends Service {
 
   private resolveLocator(page: Page, ref?: string, selector?: string): {
     locator?: Locator;
-    somMark?: SetOfMarkItem;
     fallbackCoord?: { x: number; y: number };
     hint?: AriaRefHint;
     cleanRef?: string;
   } {
     const clean = this.cleanRef(ref);
     if (clean) {
-      const som = this.somMarks.get(clean);
-      if (som) {
-        return { somMark: som, cleanRef: clean };
-      }
       if (this.ariaRefs.has(clean) && typeof (page as unknown as { getByRef?: (r: string) => Locator }).getByRef === 'function') {
         return {
           locator: (page as unknown as { getByRef: (r: string) => Locator }).getByRef(clean),
@@ -1063,7 +751,7 @@ export class BrowserControllerService extends Service {
     if (selector && selector.trim()) {
       return { locator: page.locator(selector.trim()).first() };
     }
-    throw new Error('需要提供元素编号 ref（如 "e1" / "m1"）或 CSS selector');
+    throw new Error('需要提供元素编号 ref（如 "e1"）或 CSS selector');
   }
 
   private async runWithLocateFallback(
@@ -1072,17 +760,10 @@ export class BrowserControllerService extends Service {
     primaryFn: (loc: Locator) => Promise<void>,
     coordFallbackFn?: (x: number, y: number) => Promise<void>
   ): Promise<void> {
-    if (target.somMark && coordFallbackFn) {
-      await coordFallbackFn(target.somMark.x, target.somMark.y);
-      this.consecutiveLocateFailures = 0;
-      return;
-    }
-
     let lastErr: unknown;
     if (target.locator) {
       try {
         await primaryFn(target.locator);
-        this.consecutiveLocateFailures = 0;
         return;
       } catch (err) {
         lastErr = err;
@@ -1094,7 +775,6 @@ export class BrowserControllerService extends Service {
       try {
         const byRole = page.getByRole(target.hint.role as any, { name: target.hint.name }).first();
         await primaryFn(byRole);
-        this.consecutiveLocateFailures = 0;
         return;
       } catch (err) {
         lastErr = err;
@@ -1107,7 +787,6 @@ export class BrowserControllerService extends Service {
         const domLoc = page.locator(`[data-th-ref="${target.cleanRef}"]`).first();
         if ((await domLoc.count()) > 0) {
           await primaryFn(domLoc);
-          this.consecutiveLocateFailures = 0;
           return;
         }
       } catch (err) {
@@ -1119,27 +798,18 @@ export class BrowserControllerService extends Service {
     if (target.fallbackCoord && coordFallbackFn) {
       try {
         await coordFallbackFn(target.fallbackCoord.x, target.fallbackCoord.y);
-        this.consecutiveLocateFailures = 0;
         return;
       } catch (err) {
         lastErr = err;
       }
     }
 
-    this.consecutiveLocateFailures += 1;
-    if (this.consecutiveLocateFailures >= 2) {
-      const som = await this.captureSetOfMark({ saveScreenshot: true }).catch(() => null);
-      const errMsg = lastErr instanceof Error ? lastErr.message : String(lastErr || '定位目标元素失败');
-      if (som) {
-        throw new Error(`${errMsg}\n\n[已自动触发 Set-of-Mark 视觉兜底]\n${som.summary}`);
-      }
-    }
     throw lastErr instanceof Error ? lastErr : new Error(String(lastErr || '定位目标元素失败'));
   }
 
   /**
    * Perform a browser action and return BOTH the formatted text output AND accurate structured status
-   * (`url`, `title`, `tabs`, `scroll`, `screenshotUpdatedAt`, plus `somMarks` when visual fallback ran).
+   * (`url`, `title`, `tabs`, `scroll`, `screenshotUpdatedAt`).
    */
   async performActionDetailed(input: BrowserActionInput): Promise<BrowserActionDetailedResult> {
     const output = await this.performAction(input);
@@ -1147,7 +817,6 @@ export class BrowserControllerService extends Service {
     return {
       output,
       status,
-      ...(this.somMarks.size > 0 ? { somMarks: this.getSomMarks() } : {}),
     };
   }
 
@@ -1168,14 +837,13 @@ export class BrowserControllerService extends Service {
       } else {
         await this.launch({ headless: this.isHeadless, url: input.url });
       }
-      return this.snapshotPage({ saveScreenshot: true, setOfMark: Boolean(input.setOfMark || input.visualFallback) });
+      return this.snapshotPage({ saveScreenshot: true });
     }
 
     if (act === 'new_tab') {
       if (!this.context) await this.launch({ headless: this.isHeadless });
       const newPage = await this.context!.newPage();
       this.activePage = newPage;
-      this.consecutiveLocateFailures = 0;
       if (input.url && input.url.trim()) {
         const targetUrl = /^(?:https?|file|data|about):/i.test(input.url.trim())
           ? input.url.trim()
@@ -1193,7 +861,6 @@ export class BrowserControllerService extends Service {
         return `标签页 #${idx} 不存在（当前共有 ${pages.length} 个标签页）。`;
       }
       this.activePage = pages[idx];
-      this.consecutiveLocateFailures = 0;
       await this.activePage.bringToFront().catch(() => undefined);
       return this.snapshotPage({ saveScreenshot: true });
     }
@@ -1225,7 +892,6 @@ export class BrowserControllerService extends Service {
       if (closingActive || !this.activePage || this.activePage.isClosed() || !left.includes(this.activePage)) {
         this.activePage = left[Math.min(targetIdx, left.length - 1)];
       }
-      this.consecutiveLocateFailures = 0;
       await this.activePage.bringToFront().catch(() => undefined);
       await this.captureLiveScreenshot(this.activePage).catch(() => undefined);
       const activeTitle = await this.activePage.title().catch(() => '');
@@ -1233,17 +899,9 @@ export class BrowserControllerService extends Service {
     }
 
     const page = await this.ensurePage();
-    await this.clearSetOfMarkOverlay(page);
-
-    if (act === 'som_snapshot') {
-      return this.snapshotPage({ saveScreenshot: true, setOfMark: true });
-    }
 
     if (act === 'snapshot') {
-      return this.snapshotPage({
-        saveScreenshot: true,
-        setOfMark: Boolean(input.setOfMark || input.visualFallback),
-      });
+      return this.snapshotPage({ saveScreenshot: true });
     }
 
     if (act === 'screenshot') {
@@ -1254,21 +912,18 @@ export class BrowserControllerService extends Service {
     if (act === 'back') {
       await page.goBack({ waitUntil: 'domcontentloaded', timeout: 15_000 }).catch(() => undefined);
       await page.waitForTimeout(500);
-      this.consecutiveLocateFailures = 0;
       return this.snapshotPage({ saveScreenshot: true });
     }
 
     if (act === 'forward') {
       await page.goForward({ waitUntil: 'domcontentloaded', timeout: 15_000 }).catch(() => undefined);
       await page.waitForTimeout(500);
-      this.consecutiveLocateFailures = 0;
       return this.snapshotPage({ saveScreenshot: true });
     }
 
     if (act === 'reload') {
       await page.reload({ waitUntil: 'domcontentloaded', timeout: 20_000 }).catch(() => undefined);
       await page.waitForTimeout(600);
-      this.consecutiveLocateFailures = 0;
       return this.snapshotPage({ saveScreenshot: true });
     }
 
@@ -1365,7 +1020,6 @@ export class BrowserControllerService extends Service {
           ? Math.round(Math.min(vp.h - 1, Math.max(1, Number(input.y))))
           : Math.round(vp.h * normalizePercentCoord(input.yPct, 0.5));
       await page.mouse.click(cx, cy);
-      this.consecutiveLocateFailures = 0;
       await page.waitForTimeout(700);
       return this.snapshotPage({ saveScreenshot: true });
     }
@@ -1416,7 +1070,6 @@ export class BrowserControllerService extends Service {
       if (!hasTarget) {
         // Direct typing into currently focused element
         await page.keyboard.insertText(value);
-        this.consecutiveLocateFailures = 0;
       } else {
         const target = this.resolveLocator(page, input.ref, input.selector);
         await this.runWithLocateFallback(
@@ -1489,7 +1142,6 @@ export class BrowserControllerService extends Service {
         );
       } else {
         await page.keyboard.press(key);
-        this.consecutiveLocateFailures = 0;
       }
       await page.waitForTimeout(500);
       return this.snapshotPage({ saveScreenshot: true });
