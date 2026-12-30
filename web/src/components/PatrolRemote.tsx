@@ -216,6 +216,7 @@ export function PatrolRemote({
   ideas,
   schedules: externalSchedules,
   watchers: externalWatchers,
+  advancedMode = false,
   onSaveConfig,
   onPatrolNow,
   onRefreshAll,
@@ -224,11 +225,18 @@ export function PatrolRemote({
   ideas: IdeaCard[];
   schedules?: ScheduleJob[];
   watchers?: WatcherRule[];
+  advancedMode?: boolean;
   onSaveConfig: (patch: Partial<AppConfig>) => Promise<void>;
   onPatrolNow: () => Promise<void>;
   onRefreshAll: () => Promise<void>;
 }) {
   const [remoteTab, setRemoteTab] = useState<'channels' | 'schedule' | 'web' | 'watchers'>('channels');
+
+  useEffect(() => {
+    if (!advancedMode && remoteTab === 'web') {
+      setRemoteTab('channels');
+    }
+  }, [advancedMode, remoteTab]);
   const [simOpen, setSimOpen] = useState(false);
   const [newTopic, setNewTopic] = useState('');
   const [simChannel, setSimChannel] = useState<'generic' | 'qq' | 'wechat' | 'feishu' | 'telegram'>('generic');
@@ -744,10 +752,10 @@ export function PatrolRemote({
           <div role="tablist" aria-label="远程与定时分组" className="apple-segmented flex-wrap">
             {(
               [
-                ['channels', '消息通道'],
-                ['schedule', '定时任务'],
-                ['web', '网页与巡检'],
-                ['watchers', '哨兵监控'],
+                ['channels', advancedMode ? '消息通道' : '微信遥控'],
+                ['schedule', '定时提醒'],
+                ...(advancedMode ? ([['web', '网页与巡检']] as const) : []),
+                ['watchers', '盯盘哨兵'],
               ] as const
             ).map(([id, label]) => (
               <button
@@ -801,12 +809,38 @@ export function PatrolRemote({
                             <option value="once">一次性</option>
                           </select>
                           {editSchDraft.kind === 'cron' ? (
-                            <input
-                              value={editSchDraft.cron}
-                              onChange={(e) => setEditSchDraft((p) => ({ ...p, cron: e.target.value }))}
-                              placeholder="30 8 * * *"
-                              className="px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-main)] font-mono"
-                            />
+                            advancedMode ? (
+                              <input
+                                value={editSchDraft.cron}
+                                onChange={(e) => setEditSchDraft((p) => ({ ...p, cron: e.target.value }))}
+                                placeholder="30 8 * * *"
+                                className="px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-main)] font-mono"
+                              />
+                            ) : (
+                              <select
+                                value={
+                                  CRON_PRESETS.some((pr) => pr.expr === editSchDraft.cron.trim())
+                                    ? editSchDraft.cron.trim()
+                                    : '__custom__'
+                                }
+                                aria-label="编辑触发周期"
+                                onChange={(e) => {
+                                  if (e.target.value !== '__custom__') {
+                                    setEditSchDraft((p) => ({ ...p, cron: e.target.value }));
+                                  }
+                                }}
+                                className="px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-main)]"
+                              >
+                                {CRON_PRESETS.map((pr) => (
+                                  <option key={pr.expr} value={pr.expr}>
+                                    {pr.label}
+                                  </option>
+                                ))}
+                                {!CRON_PRESETS.some((pr) => pr.expr === editSchDraft.cron.trim()) && (
+                                  <option value="__custom__">{describeCronZh(editSchDraft.cron).text}</option>
+                                )}
+                              </select>
+                            )
                           ) : (
                             <input
                               value={editSchDraft.runAt}
@@ -978,12 +1012,29 @@ export function PatrolRemote({
                   <option value="once">一次性</option>
                 </select>
                 {schKind === 'cron' ? (
-                  <input
-                    value={schCron}
-                    onChange={(e) => setSchCron(e.target.value)}
-                    placeholder="30 8 * * *"
-                    className="px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)] font-mono"
-                  />
+                  advancedMode ? (
+                    <input
+                      value={schCron}
+                      onChange={(e) => setSchCron(e.target.value)}
+                      placeholder="30 8 * * *"
+                      className="px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)] font-mono"
+                    />
+                  ) : (
+                    <select
+                      value={
+                        CRON_PRESETS.some((pr) => pr.expr === schCron.trim()) ? schCron.trim() : CRON_PRESETS[0].expr
+                      }
+                      aria-label="选择提醒频率"
+                      onChange={(e) => setSchCron(e.target.value)}
+                      className="px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
+                    >
+                      {CRON_PRESETS.map((pr) => (
+                        <option key={pr.expr} value={pr.expr}>
+                          {pr.label}
+                        </option>
+                      ))}
+                    </select>
+                  )
                 ) : (
                   <div className="flex items-center gap-1.5">
                     <input
@@ -1092,26 +1143,28 @@ export function PatrolRemote({
                     微信接入
                   </label>
                   <div className="flex items-center gap-1.5">
-                    <select
-                      value={config.remote.wechat.mode}
-                      onChange={(e) =>
-                        void onSaveConfig({
-                          remote: {
-                            ...config.remote,
-                            wechat: {
-                              ...config.remote.wechat,
-                              mode: e.target.value as 'clawbot' | 'wecom_app' | 'wecom_webhook' | 'bridge',
+                    {(advancedMode || config.remote.wechat.mode !== 'clawbot') && (
+                      <select
+                        value={config.remote.wechat.mode}
+                        onChange={(e) =>
+                          void onSaveConfig({
+                            remote: {
+                              ...config.remote,
+                              wechat: {
+                                ...config.remote.wechat,
+                                mode: e.target.value as 'clawbot' | 'wecom_app' | 'wecom_webhook' | 'bridge',
+                              },
                             },
-                          },
-                        })
-                      }
-                      className="text-[11px] px-2 py-0.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-main)]"
-                    >
-                      <option value="clawbot">个人微信</option>
-                      <option value="wecom_app">企业微信应用</option>
-                      <option value="wecom_webhook">企微群机器人</option>
-                      <option value="bridge">第三方桥接</option>
-                    </select>
+                          })
+                        }
+                        className="text-[11px] px-2 py-0.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-main)]"
+                      >
+                        <option value="clawbot">个人微信</option>
+                        <option value="wecom_app">企业微信应用</option>
+                        <option value="wecom_webhook">企微群机器人</option>
+                        <option value="bridge">第三方桥接</option>
+                      </select>
+                    )}
                     <button
                       type="button"
                       onClick={() => void testPush('wechat')}
@@ -1286,6 +1339,8 @@ export function PatrolRemote({
               </div>
 
               {/* 2. QQ Bot (Official + OneBot with accessToken / targetType / allowedUserIds) */}
+              {(advancedMode || config.remote.qq.enabled || config.remote.feishu.enabled || config.remote.telegram.enabled || config.remote.openclaw.enabled) && (
+                <>
               <div className="p-4 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <label className="inline-flex items-center gap-2 font-semibold text-[var(--text-main)] cursor-pointer">
@@ -1673,8 +1728,24 @@ export function PatrolRemote({
                   </div>
                 </div>
               </div>
+                </>
+              )}
             </div>
 
+            {!advancedMode && (
+              <div className="pt-2 border-t border-[var(--border-soft)] flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-muted)]">
+                <span>需要接入 Telegram、飞书、QQ 机器人或公网网页访问？</span>
+                <button
+                  type="button"
+                  onClick={() => void onSaveConfig({ advancedMode: true })}
+                  className="text-[var(--accent-text)] font-medium hover:underline cursor-pointer"
+                >
+                  开启高级模式 →
+                </button>
+              </div>
+            )}
+
+            {advancedMode && (
             <div className="pt-3 border-t border-[var(--border-soft)] space-y-2.5">
               <button
                 type="button"
@@ -1719,6 +1790,7 @@ export function PatrolRemote({
                 </div>
               )}
             </div>
+            )}
           </div>
         )}
 

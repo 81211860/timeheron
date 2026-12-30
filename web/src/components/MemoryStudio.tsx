@@ -21,7 +21,7 @@ import {
 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import type { MemoryFactItem, MemorySnapshot, VolumeName } from '../types';
+import type { AppConfig, MemoryFactItem, MemorySnapshot, VolumeName } from '../types';
 import { ConfirmDialog } from './ConfirmDialog';
 
 const VOLUME_LABELS: Array<{ key: VolumeName; label: string }> = [
@@ -55,12 +55,26 @@ function formatScope(scope?: string): string | null {
 
 export function MemoryStudio({
   memory,
+  advancedMode = false,
+  onSaveConfig,
   onRefresh,
 }: {
   memory: MemorySnapshot | null;
+  advancedMode?: boolean;
+  onSaveConfig?: (patch: Partial<AppConfig>) => Promise<void>;
   onRefresh: () => Promise<void>;
 }) {
   const [activeTab, setActiveTab] = useState<VolumeName | 'recap' | 'details' | 'git'>('preferences');
+
+  useEffect(() => {
+    if (!advancedMode && (activeTab === 'recap' || activeTab === 'details' || activeTab === 'git')) {
+      setActiveTab('preferences');
+    }
+    if (!advancedMode) {
+      setRawMode(false);
+      setToolsOpen(false);
+    }
+  }, [advancedMode, activeTab]);
   const [rawMode, setRawMode] = useState(false);
   const [showSuperseded, setShowSuperseded] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -390,18 +404,20 @@ export function MemoryStudio({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h1 className="font-editorial text-[22px] font-semibold text-[var(--text-main)]">记忆</h1>
           <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setToolsOpen((v) => !v)}
-              aria-expanded={toolsOpen}
-              className={`px-3 py-1.5 rounded-[10px] border text-xs font-medium cursor-pointer transition-colors apple-press ${
-                toolsOpen
-                  ? 'border-[var(--border-strong)] bg-[var(--bg-subtle)] text-[var(--text-main)]'
-                  : 'border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-main)]'
-              }`}
-            >
-              工具
-            </button>
+            {advancedMode && (
+              <button
+                type="button"
+                onClick={() => setToolsOpen((v) => !v)}
+                aria-expanded={toolsOpen}
+                className={`px-3 py-1.5 rounded-[10px] border text-xs font-medium cursor-pointer transition-colors apple-press ${
+                  toolsOpen
+                    ? 'border-[var(--border-strong)] bg-[var(--bg-subtle)] text-[var(--text-main)]'
+                    : 'border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-main)]'
+                }`}
+              >
+                工具
+              </button>
+            )}
             <button
               type="button"
               onClick={() => void handleFlush()}
@@ -495,45 +511,49 @@ export function MemoryStudio({
                   {v.label}
                 </button>
               ))}
-              <button
-                type="button"
-                role="tab"
-                aria-selected={activeTab === 'recap'}
-                onClick={() => setActiveTab('recap')}
-                className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-colors cursor-pointer ${
-                  activeTab === 'recap'
-                    ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
-                    : 'text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-main)]'
-                }`}
-              >
-                对话回顾
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={activeTab === 'details'}
-                onClick={() => setActiveTab('details')}
-                className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-colors cursor-pointer tabular-nums ${
-                  activeTab === 'details'
-                    ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
-                    : 'text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-main)]'
-                }`}
-              >
-                任务详单 ({memory?.details.length || 0})
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={activeTab === 'git'}
-                onClick={() => setActiveTab('git')}
-                className={`px-3 py-1.5 text-xs font-medium rounded-lg inline-flex items-center gap-1 transition-colors cursor-pointer ${
-                  activeTab === 'git'
-                    ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
-                    : 'text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-main)]'
-                }`}
-              >
-                <GitBranch className="w-3.5 h-3.5" /> 时光机
-              </button>
+              {advancedMode && (
+                <>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeTab === 'recap'}
+                    onClick={() => setActiveTab('recap')}
+                    className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-colors cursor-pointer ${
+                      activeTab === 'recap'
+                        ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
+                        : 'text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-main)]'
+                    }`}
+                  >
+                    对话回顾
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeTab === 'details'}
+                    onClick={() => setActiveTab('details')}
+                    className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-colors cursor-pointer tabular-nums ${
+                      activeTab === 'details'
+                        ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
+                        : 'text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-main)]'
+                    }`}
+                  >
+                    任务详单 ({memory?.details.length || 0})
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeTab === 'git'}
+                    onClick={() => setActiveTab('git')}
+                    className={`px-3 py-1.5 text-xs font-medium rounded-lg inline-flex items-center gap-1 transition-colors cursor-pointer ${
+                      activeTab === 'git'
+                        ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
+                        : 'text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-main)]'
+                    }`}
+                  >
+                    <GitBranch className="w-3.5 h-3.5" /> 时光机
+                  </button>
+                </>
+              )}
             </div>
 
             <div className="flex items-center gap-2 flex-wrap">
@@ -560,7 +580,7 @@ export function MemoryStudio({
                 </div>
               )}
 
-              {(isVolumeTab || activeTab === 'recap') && (
+              {advancedMode && (isVolumeTab || activeTab === 'recap') && (
                 <button
                   type="button"
                   onClick={() => setRawMode((v) => !v)}
@@ -594,7 +614,8 @@ export function MemoryStudio({
                     <div className="p-4 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-soft)] space-y-2.5">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="text-xs font-semibold text-[var(--text-main)] flex items-center gap-1.5">
-                          <FolderSearch className="w-4 h-4 text-[var(--sage-text)]" /> 本地文件夹全文知识库（纯本地 FTS5 · 零向量库）
+                          <FolderSearch className="w-4 h-4 text-[var(--sage-text)]" />
+                          {advancedMode ? '本地文件夹全文知识库（纯本地 FTS5 · 零向量库）' : '本地文件夹知识库（纯本地检索，不上传云端）'}
                         </div>
                         {indexedSummary.totalIndexedDocs > 0 && (
                           <span className="text-[11px] px-2 py-0.5 rounded-full bg-[var(--sage-soft)] text-[var(--sage-text)] font-medium">
@@ -972,7 +993,20 @@ export function MemoryStudio({
           </div>
         </div>
 
-        {toolsOpen && (
+        {!advancedMode && onSaveConfig && (
+          <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-[var(--text-muted)]">
+            <span>需要记忆时光机回滚、对话回顾或 JSON 导入导出？</span>
+            <button
+              type="button"
+              onClick={() => void onSaveConfig({ advancedMode: true })}
+              className="text-[var(--accent-text)] font-medium hover:underline cursor-pointer"
+            >
+              开启高级模式 →
+            </button>
+          </div>
+        )}
+
+        {toolsOpen && advancedMode && (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-4 space-y-2.5 shadow-[var(--shadow-card)]">
               <div className="flex items-center justify-between gap-2">

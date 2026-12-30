@@ -134,6 +134,19 @@ contextBridge.exposeInMainWorld('timeheronDesktop', {
   },
 
   /**
+   * Open an OS-native file selection dialog (e.g., to pick a custom browser binary or .app bundle).
+   * @returns {Promise<string | null>}
+   */
+  selectFile: async () => {
+    try {
+      const picked = await ipcRenderer.invoke('timeheron:select-file');
+      return typeof picked === 'string' && picked.trim() ? picked : null;
+    } catch {
+      return null;
+    }
+  },
+
+  /**
    * Query the current Global Quick Bar accelerator string.
    * @returns {Promise<string>}
    */

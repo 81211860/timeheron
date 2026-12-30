@@ -26,12 +26,17 @@ import {
   FolderOpen,
   Share2,
   Save,
+  Globe,
+  ExternalLink,
+  ChevronDown,
+  ChevronRight,
 } from 'lucide-react';
 import type {
   AppConfig,
   DiscoveredExternalAgent,
   ExternalAgentConfig,
   LocalPluginInfo,
+  LocalRuntimeProbeResult,
   McpServerClientConfig,
   McpServerRuntimeStatus,
   PermissionMode,
@@ -45,6 +50,18 @@ import type {
 } from '../types';
 import { isMaskedSecretValue } from '../utils';
 import { ConfirmDialog } from './ConfirmDialog';
+import { BrowserKernelPicker } from './BrowserKernelPicker';
+import { PROVIDER_KEY_LINKS } from './OnboardingCard';
+
+const PRIMARY_PROVIDER_IDS = new Set([
+  'deepseek_official',
+  'siliconflow',
+  'dashscope',
+  'zhipu',
+  'moonshot',
+  'ollama_local',
+  'lmstudio_local',
+]);
 
 interface ProviderDraft {
   baseUrl: string;
@@ -66,10 +83,38 @@ export function SettingsCenter({
 }) {
   const [settingsTab, setSettingsTab] = useState<'general' | 'providers' | 'extensions'>(initialTab || 'general');
   const [showMcpToken, setShowMcpToken] = useState(false);
+  const [showExtraProviders, setShowExtraProviders] = useState(false);
+  const [localRuntimes, setLocalRuntimes] = useState<LocalRuntimeProbeResult[]>([]);
+  const [enablingLocalId, setEnablingLocalId] = useState<string | null>(null);
+  const advancedMode = Boolean(config?.advancedMode);
 
   useEffect(() => {
-    if (initialTab) setSettingsTab(initialTab);
-  }, [initialTab]);
+    if (initialTab) {
+      if (initialTab === 'extensions' && !advancedMode) setSettingsTab('general');
+      else setSettingsTab(initialTab);
+    }
+  }, [initialTab, advancedMode]);
+
+  useEffect(() => {
+    if (!advancedMode && settingsTab === 'extensions') {
+      setSettingsTab('general');
+    }
+  }, [advancedMode, settingsTab]);
+
+  useEffect(() => {
+    if (settingsTab !== 'providers') return;
+    let active = true;
+    fetch('/api/providers/detect-local')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (!active || !d?.ok || !Array.isArray(d.runtimes)) return;
+        setLocalRuntimes((d.runtimes as LocalRuntimeProbeResult[]).filter((rt) => rt.running && rt.models.length > 0));
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [settingsTab]);
   const [testResults, setTestResults] = useState<Record<string, { ok: boolean; msg: string; loading?: boolean }>>({});
   const [savedTip, setSavedTip] = useState<string>('');
 
@@ -774,8 +819,8 @@ export function SettingsCenter({
             {(
               [
                 ['general', '通用与模型'],
-                ['providers', 'API 渠道'],
-                ['extensions', '扩展与插件'],
+                ['providers', '模型渠道'],
+                ...(advancedMode ? ([['extensions', '扩展与插件']] as const) : []),
               ] as const
             ).map(([id, label]) => (
               <button
@@ -940,175 +985,286 @@ export function SettingsCenter({
               </div>
             </div>
 
-            {/* Role Routing & Budgets (TECH-6 fastModel & fallbackStrongModel) */}
+            {/* Model Selection (Simplified single picker for beginners; full 3-role + budgets in advancedMode) */}
             <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-5 space-y-5 shadow-[var(--shadow-card)]">
-              <div className="text-sm font-semibold text-[var(--text-main)]">模型分配</div>
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                {renderRoleCard('boss', '主对话')}
-                {renderRoleCard('worker', '后台任务')}
-                {renderRoleCard('librarian', '记忆整理')}
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-sm font-semibold text-[var(--text-main)]">
+                  {advancedMode ? '模型分配与上下文预算' : '当前模型'}
+                </div>
+                {!advancedMode && (
+                  <button
+                    type="button"
+                    onClick={() => setSettingsTab('providers')}
+                    className="text-xs text-[var(--accent-text)] hover:underline cursor-pointer"
+                  >
+                    管理渠道与 Key →
+                  </button>
+                )}
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 pt-4 border-t border-[var(--border-soft)] text-xs">
-                <div className="space-y-1.5">
-                  <div className="flex justify-between">
-                    <span className="text-[var(--text-secondary)]">主对话压缩阈值</span>
-                    <span className="font-semibold text-[var(--accent-text)] tabular-nums">
-                      {(config.budgets.bossEoCCMaxTokens / 1000).toFixed(0)}K
-                    </span>
+              {advancedMode ? (
+                <>
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                    {renderRoleCard('boss', '主对话')}
+                    {renderRoleCard('worker', '后台任务')}
+                    {renderRoleCard('librarian', '记忆整理')}
                   </div>
-                  <input
-                    type="range"
-                    min={12000}
-                    max={100000}
-                    step={4000}
-                    value={config.budgets.bossEoCCMaxTokens}
-                    onChange={(e) =>
-                      void onSaveConfig({ budgets: { ...config.budgets, bossEoCCMaxTokens: Number(e.target.value) } })
-                    }
-                    className="w-full accent-[var(--accent)]"
-                  />
-                </div>
 
-                <div className="space-y-1.5">
-                  <div className="flex justify-between">
-                    <span className="text-[var(--text-secondary)]">后台任务压缩阈值</span>
-                    <span className="font-semibold text-[var(--sage-text)] tabular-nums">
-                      {(config.budgets.workerMaxTokens / 1000).toFixed(0)}K
-                    </span>
-                  </div>
-                  <input
-                    type="range"
-                    min={12000}
-                    max={80000}
-                    step={4000}
-                    value={config.budgets.workerMaxTokens}
-                    onChange={(e) =>
-                      void onSaveConfig({ budgets: { ...config.budgets, workerMaxTokens: Number(e.target.value) } })
-                    }
-                    className="w-full accent-[var(--sage)]"
-                  />
-                </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 pt-4 border-t border-[var(--border-soft)] text-xs">
+                    <div className="space-y-1.5">
+                      <div className="flex justify-between">
+                        <span className="text-[var(--text-secondary)]">主对话压缩阈值</span>
+                        <span className="font-semibold text-[var(--accent-text)] tabular-nums">
+                          {(config.budgets.bossEoCCMaxTokens / 1000).toFixed(0)}K
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={12000}
+                        max={100000}
+                        step={4000}
+                        value={config.budgets.bossEoCCMaxTokens}
+                        onChange={(e) =>
+                          void onSaveConfig({ budgets: { ...config.budgets, bossEoCCMaxTokens: Number(e.target.value) } })
+                        }
+                        className="w-full accent-[var(--accent)]"
+                      />
+                    </div>
 
-                <div className="space-y-1.5">
-                  <div className="flex justify-between">
-                    <span className="text-[var(--text-secondary)]">模型最大上下文</span>
-                    <span className="font-semibold text-[var(--text-main)] tabular-nums">
-                      {((config.budgets.hardCeilingTokens || 200000) / 1000).toFixed(0)}K
-                    </span>
-                  </div>
-                  <select
-                    value={config.budgets.hardCeilingTokens || 200000}
-                    onChange={(e) =>
-                      void onSaveConfig({ budgets: { ...config.budgets, hardCeilingTokens: Number(e.target.value) } })
-                    }
-                    className="w-full h-8 px-2.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
-                  >
-                    <option value={32000}>32K</option>
-                    <option value={64000}>64K</option>
-                    <option value={128000}>128K</option>
-                    <option value={200000}>200K</option>
-                    <option value={500000}>500K</option>
-                    <option value={1000000}>1M</option>
-                  </select>
-                </div>
+                    <div className="space-y-1.5">
+                      <div className="flex justify-between">
+                        <span className="text-[var(--text-secondary)]">后台任务压缩阈值</span>
+                        <span className="font-semibold text-[var(--sage-text)] tabular-nums">
+                          {(config.budgets.workerMaxTokens / 1000).toFixed(0)}K
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={12000}
+                        max={80000}
+                        step={4000}
+                        value={config.budgets.workerMaxTokens}
+                        onChange={(e) =>
+                          void onSaveConfig({ budgets: { ...config.budgets, workerMaxTokens: Number(e.target.value) } })
+                        }
+                        className="w-full accent-[var(--sage)]"
+                      />
+                    </div>
 
-                <div className="space-y-1.5">
-                  <div className="flex justify-between">
-                    <span className="text-[var(--text-secondary)]">长文档读取</span>
-                    <span className="font-semibold text-[var(--accent-text)] tabular-nums">≤{sweetSpotK}K 全文</span>
+                    <div className="space-y-1.5">
+                      <div className="flex justify-between">
+                        <span className="text-[var(--text-secondary)]">模型最大上下文</span>
+                        <span className="font-semibold text-[var(--text-main)] tabular-nums">
+                          {((config.budgets.hardCeilingTokens || 200000) / 1000).toFixed(0)}K
+                        </span>
+                      </div>
+                      <select
+                        value={config.budgets.hardCeilingTokens || 200000}
+                        onChange={(e) =>
+                          void onSaveConfig({ budgets: { ...config.budgets, hardCeilingTokens: Number(e.target.value) } })
+                        }
+                        className="w-full h-8 px-2.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
+                      >
+                        <option value={32000}>32K</option>
+                        <option value={64000}>64K</option>
+                        <option value={128000}>128K</option>
+                        <option value={200000}>200K</option>
+                        <option value={500000}>500K</option>
+                        <option value={1000000}>1M</option>
+                      </select>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="flex justify-between">
+                        <span className="text-[var(--text-secondary)]">长文档读取</span>
+                        <span className="font-semibold text-[var(--accent-text)] tabular-nums">≤{sweetSpotK}K 全文</span>
+                      </div>
+                      <select
+                        value={strat}
+                        onChange={(e) =>
+                          void onSaveConfig({
+                            budgets: {
+                              ...config.budgets,
+                              docReadStrategy: e.target.value as 'auto' | 'economical' | 'full_first',
+                            },
+                          })
+                        }
+                        className="w-full h-8 px-2.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
+                      >
+                        <option value="auto">自动</option>
+                        <option value="economical">省钱</option>
+                        <option value="full_first">尽量读全文</option>
+                      </select>
+                    </div>
                   </div>
-                  <select
-                    value={strat}
-                    onChange={(e) =>
-                      void onSaveConfig({
-                        budgets: {
-                          ...config.budgets,
-                          docReadStrategy: e.target.value as 'auto' | 'economical' | 'full_first',
-                        },
-                      })
-                    }
-                    className="w-full h-8 px-2.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
-                  >
-                    <option value="auto">自动</option>
-                    <option value="economical">省钱</option>
-                    <option value="full_first">尽量读全文</option>
-                  </select>
-                </div>
+                </>
+              ) : (
+                (() => {
+                  const bossRole = config.roles.boss;
+                  const activeProv =
+                    config.providers.find((p) => p.id === bossRole.providerId) ||
+                    enabledProviders[0] ||
+                    config.providers[0];
+                  const models = Array.from(new Set([...(activeProv?.models || []), bossRole.model].filter(Boolean)));
+                  return (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                      <div className="space-y-1">
+                        <label className="text-[var(--text-secondary)]">模型渠道</label>
+                        <select
+                          value={bossRole.providerId}
+                          aria-label="当前模型渠道"
+                          onChange={(e) => {
+                            const p = config.providers.find((x) => x.id === e.target.value);
+                            const nextModel = p?.models[0] || bossRole.model;
+                            void onSaveConfig({
+                              roles: {
+                                boss: { ...config.roles.boss, providerId: e.target.value, model: nextModel },
+                                worker: { ...config.roles.worker, providerId: e.target.value, model: nextModel },
+                                librarian: { ...config.roles.librarian, providerId: e.target.value, model: nextModel },
+                              },
+                            });
+                            flashSaved();
+                          }}
+                          className="w-full h-9 px-2.5 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
+                        >
+                          {(enabledProviders.length > 0 ? enabledProviders : config.providers).map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[var(--text-secondary)]">模型型号</label>
+                        <select
+                          value={bossRole.model}
+                          aria-label="当前模型型号"
+                          onChange={(e) => {
+                            const m = e.target.value;
+                            void onSaveConfig({
+                              roles: {
+                                boss: { ...config.roles.boss, model: m },
+                                worker: { ...config.roles.worker, model: m },
+                                librarian: { ...config.roles.librarian, model: m },
+                              },
+                            });
+                            flashSaved();
+                          }}
+                          className="w-full h-9 px-2.5 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
+                        >
+                          {models.map((m) => (
+                            <option key={m} value={m}>
+                              {m}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+                  );
+                })()
+              )}
+            </div>
+
+            {/* Built-in Browser Kernel Picker (user-selectable Chrome / Edge / CloakBrowser / Custom) */}
+            <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-5 space-y-3.5 shadow-[var(--shadow-card)]">
+              <div className="text-sm font-semibold text-[var(--text-main)] inline-flex items-center gap-1.5">
+                <Globe className="w-4 h-4 text-[var(--accent-text)]" /> 内置浏览器内核
               </div>
+              <BrowserKernelPicker />
             </div>
 
             {/* FEAT-5: Voice STT & TTS Compact Config */}
             <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-5 space-y-3.5 shadow-[var(--shadow-card)]">
               <div className="flex items-center justify-between gap-2">
                 <div className="text-sm font-semibold text-[var(--text-main)] inline-flex items-center gap-1.5">
-                  <Mic className="w-4 h-4 text-[var(--accent-text)]" /> 语音转写与朗读
+                  <Mic className="w-4 h-4 text-[var(--accent-text)]" /> {advancedMode ? '语音转写与朗读' : '回复朗读'}
                 </div>
-                <button
-                  type="button"
-                  onClick={() => void saveVoiceDraft()}
-                  className="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-subtle)] text-xs text-[var(--text-main)] cursor-pointer apple-press"
-                >
-                  <Save className="w-3 h-3" /> 保存
-                </button>
+                {advancedMode && (
+                  <button
+                    type="button"
+                    onClick={() => void saveVoiceDraft()}
+                    className="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-subtle)] text-xs text-[var(--text-main)] cursor-pointer apple-press"
+                  >
+                    <Save className="w-3 h-3" /> 保存
+                  </button>
+                )}
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs">
-                <div className="space-y-1">
-                  <label className="text-[var(--text-secondary)]">STT 接口地址</label>
-                  <input
-                    value={voiceDraft.sttBaseUrl}
-                    onFocus={() => {
-                      voiceFocusedRef.current = true;
-                    }}
-                    onChange={(e) => setVoiceDraft((p) => ({ ...p, sttBaseUrl: e.target.value }))}
-                    onBlur={() => void saveVoiceDraft()}
-                    placeholder="如 https://api.openai.com/v1（显式填写才启用）"
-                    className="w-full h-9 px-2.5 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
-                  />
+              {advancedMode ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs">
+                  <div className="space-y-1">
+                    <label className="text-[var(--text-secondary)]">STT 接口地址</label>
+                    <input
+                      value={voiceDraft.sttBaseUrl}
+                      onFocus={() => {
+                        voiceFocusedRef.current = true;
+                      }}
+                      onChange={(e) => setVoiceDraft((p) => ({ ...p, sttBaseUrl: e.target.value }))}
+                      onBlur={() => void saveVoiceDraft()}
+                      placeholder="如 https://api.openai.com/v1（显式填写才启用）"
+                      className="w-full h-9 px-2.5 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[var(--text-secondary)]">STT API Key</label>
+                    <input
+                      type="password"
+                      value={voiceDraft.sttApiKey}
+                      onFocus={() => {
+                        voiceFocusedRef.current = true;
+                      }}
+                      onChange={(e) => setVoiceDraft((p) => ({ ...p, sttApiKey: e.target.value }))}
+                      onBlur={() => void saveVoiceDraft()}
+                      placeholder={isMaskedSecretValue(config.voice?.sttApiKey) ? '已配置（留空保持不变）' : '选填'}
+                      className="w-full h-9 px-2.5 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[var(--text-secondary)]">STT 模型</label>
+                    <input
+                      value={voiceDraft.sttModel}
+                      onFocus={() => {
+                        voiceFocusedRef.current = true;
+                      }}
+                      onChange={(e) => setVoiceDraft((p) => ({ ...p, sttModel: e.target.value }))}
+                      onBlur={() => void saveVoiceDraft()}
+                      placeholder="whisper-1"
+                      className="w-full h-9 px-2.5 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[var(--text-secondary)]">回复朗读</label>
+                    <select
+                      value={voiceDraft.ttsMode}
+                      onChange={(e) => {
+                        const nextMode = e.target.value as 'off' | 'browser';
+                        setVoiceDraft((p) => ({ ...p, ttsMode: nextMode }));
+                        void saveVoiceDraft(nextMode);
+                      }}
+                      className="w-full h-9 px-2.5 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
+                    >
+                      <option value="browser">系统朗读</option>
+                      <option value="off">关闭</option>
+                    </select>
+                  </div>
                 </div>
-                <div className="space-y-1">
-                  <label className="text-[var(--text-secondary)]">STT API Key</label>
-                  <input
-                    type="password"
-                    value={voiceDraft.sttApiKey}
-                    onFocus={() => {
-                      voiceFocusedRef.current = true;
-                    }}
-                    onChange={(e) => setVoiceDraft((p) => ({ ...p, sttApiKey: e.target.value }))}
-                    onBlur={() => void saveVoiceDraft()}
-                    placeholder={isMaskedSecretValue(config.voice?.sttApiKey) ? '已配置（留空保持不变）' : '选填'}
-                    className="w-full h-9 px-2.5 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-[var(--text-secondary)]">STT 模型</label>
-                  <input
-                    value={voiceDraft.sttModel}
-                    onFocus={() => {
-                      voiceFocusedRef.current = true;
-                    }}
-                    onChange={(e) => setVoiceDraft((p) => ({ ...p, sttModel: e.target.value }))}
-                    onBlur={() => void saveVoiceDraft()}
-                    placeholder="whisper-1"
-                    className="w-full h-9 px-2.5 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-[var(--text-secondary)]">回复朗读</label>
+              ) : (
+                <div className="flex items-center justify-between gap-3 text-xs">
+                  <span className="text-[var(--text-secondary)]">对话气泡右侧显示朗读按钮</span>
                   <select
                     value={voiceDraft.ttsMode}
+                    aria-label="回复朗读模式"
                     onChange={(e) => {
                       const nextMode = e.target.value as 'off' | 'browser';
                       setVoiceDraft((p) => ({ ...p, ttsMode: nextMode }));
                       void saveVoiceDraft(nextMode);
                     }}
-                    className="w-full h-9 px-2.5 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
+                    className="h-9 px-3 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
                   >
                     <option value="browser">系统朗读</option>
                     <option value="off">关闭</option>
                   </select>
                 </div>
-              </div>
+              )}
             </div>
 
             {/* UX-4: Desktop App Settings (Electron only) */}
@@ -1200,14 +1356,107 @@ export function SettingsCenter({
                 </div>
               </div>
             )}
+
+            {/* Global Advanced / Developer Mode Switch */}
+            <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-5 shadow-[var(--shadow-card)]">
+              <label className="flex items-center justify-between gap-4 cursor-pointer">
+                <div className="space-y-1">
+                  <div className="text-sm font-semibold text-[var(--text-main)] inline-flex items-center gap-1.5">
+                    <Code2 className="w-4 h-4 text-[var(--accent-text)]" /> 高级 / 开发者模式
+                  </div>
+                  <div className="text-xs text-[var(--text-muted)]">
+                    开启后显示扩展生态（MCP / ACP / 插件）、多渠道远程、底层压缩参数与记忆时光机
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={advancedMode}
+                  aria-label="切换高级 / 开发者模式"
+                  onChange={(e) => {
+                    void onSaveConfig({ advancedMode: e.target.checked });
+                    flashSaved(e.target.checked ? '已开启高级模式' : '已切回精简模式');
+                  }}
+                  className="accent-[var(--accent)] w-4 h-4 shrink-0 cursor-pointer"
+                />
+              </label>
+            </div>
           </div>
         )}
 
         {settingsTab === 'providers' && (
           <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-5 space-y-4 shadow-[var(--shadow-card)]">
-            <div className="text-sm font-semibold text-[var(--text-main)]">模型渠道</div>
-            <div className="space-y-3">
-              {config.providers.map((p) => {
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-sm font-semibold text-[var(--text-main)]">常用国产与本地模型</div>
+              <span className="text-xs text-[var(--text-muted)]">填完 Key 点「测试」即可自动启用</span>
+            </div>
+
+            {localRuntimes.length > 0 && (
+              <div className="space-y-2">
+                {localRuntimes.map((rt) => (
+                  <div
+                    key={rt.id}
+                    className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-[var(--sage-soft)] border border-[var(--sage)]/30 text-xs"
+                  >
+                    <div className="flex items-center gap-2 text-[var(--sage-text)] font-medium">
+                      <Cpu className="w-4 h-4 shrink-0" />
+                      <span>
+                        检测到本机已运行 {rt.name}（{rt.models.slice(0, 2).join('、')}
+                        {rt.models.length > 2 ? ` 等 ${rt.models.length} 个` : ''}）
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={enablingLocalId === rt.id}
+                      onClick={async () => {
+                        setEnablingLocalId(rt.id);
+                        try {
+                          const pid = rt.id === 'ollama' ? 'ollama_local' : 'lmstudio_local';
+                          const exists = config.providers.some((x) => x.id === pid);
+                          const nextProviders = exists
+                            ? config.providers.map((x) =>
+                                x.id === pid ? { ...x, baseUrl: rt.baseUrl, models: rt.models, enabled: true } : x
+                              )
+                            : [
+                                {
+                                  id: pid,
+                                  name: rt.id === 'ollama' ? 'Ollama 本地免费模型' : 'LM Studio 本地免费模型',
+                                  kind: rt.kind,
+                                  baseUrl: rt.baseUrl,
+                                  apiKey: '',
+                                  models: rt.models,
+                                  enabled: true,
+                                },
+                                ...config.providers,
+                              ];
+                          await onSaveConfig({
+                            providers: nextProviders,
+                            roles: {
+                              boss: { ...config.roles.boss, providerId: pid, model: rt.models[0] },
+                              worker: { ...config.roles.worker, providerId: pid, model: rt.models[0] },
+                              librarian: { ...config.roles.librarian, providerId: pid, model: rt.models[0] },
+                            },
+                          });
+                          flashSaved(`已启用 ${rt.name}`);
+                        } finally {
+                          setEnablingLocalId(null);
+                        }
+                      }}
+                      className="px-3 py-1 rounded-lg bg-[var(--sage)] text-white font-medium hover:opacity-90 disabled:opacity-50 cursor-pointer apple-press"
+                    >
+                      {enablingLocalId === rt.id ? '启用中…' : '一键启用'}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {(() => {
+              const primaryProviders = config.providers.filter((p) => PRIMARY_PROVIDER_IDS.has(p.id));
+              const secondaryProviders = config.providers.filter((p) => !PRIMARY_PROVIDER_IDS.has(p.id));
+              const hasActiveSecondary = secondaryProviders.some((p) => p.enabled || Boolean(p.apiKey));
+              const extraExpanded = showExtraProviders || advancedMode || hasActiveSecondary;
+
+              const renderProviderCard = (p: ProviderConfig) => {
                 const tr = testResults[p.id];
                 const draft = providerDrafts[p.id] || {
                   baseUrl: p.baseUrl,
@@ -1217,6 +1466,7 @@ export function SettingsCenter({
                 };
                 const hasStoredKey = Boolean(p.apiKey);
                 const isCustom = p.id.startsWith('custom_');
+                const keyLink = PROVIDER_KEY_LINKS[p.id];
 
                 return (
                   <div
@@ -1224,18 +1474,32 @@ export function SettingsCenter({
                     className="p-4 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-canvas)] space-y-2.5"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <label className="inline-flex items-center gap-2 font-medium text-sm text-[var(--text-main)] cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={p.enabled}
-                          onChange={(e) => void updateProvider(p.id, { enabled: e.target.checked })}
-                          className="accent-[var(--accent)] w-3.5 h-3.5 cursor-pointer"
-                        />
-                        {p.name}
-                        <span className="text-[11px] px-2 py-0.5 rounded-full bg-[var(--bg-surface)] border border-[var(--border-soft)] text-[var(--text-muted)]">
-                          {p.kind}
-                        </span>
-                      </label>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <label className="inline-flex items-center gap-2 font-medium text-sm text-[var(--text-main)] cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={p.enabled}
+                            onChange={(e) => void updateProvider(p.id, { enabled: e.target.checked })}
+                            className="accent-[var(--accent)] w-3.5 h-3.5 cursor-pointer"
+                          />
+                          {p.name}
+                        </label>
+                        {advancedMode && (
+                          <span className="text-[11px] px-2 py-0.5 rounded-full bg-[var(--bg-surface)] border border-[var(--border-soft)] text-[var(--text-muted)]">
+                            {p.kind}
+                          </span>
+                        )}
+                        {keyLink && !hasStoredKey && (
+                          <a
+                            href={keyLink}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-0.5 text-[11px] text-[var(--accent-text)] hover:underline"
+                          >
+                            获取 Key <ExternalLink className="w-3 h-3" />
+                          </a>
+                        )}
+                      </div>
                       <div className="flex items-center gap-1.5">
                         {draft.dirty && (
                           <button
@@ -1268,20 +1532,22 @@ export function SettingsCenter({
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-1 md:grid-cols-3 gap-2 text-xs">
-                      <input
-                        value={draft.baseUrl}
-                        onChange={(e) =>
-                          setProviderDrafts((prev) => ({
-                            ...prev,
-                            [p.id]: { ...draft, baseUrl: e.target.value, dirty: true },
-                          }))
-                        }
-                        onBlur={() => void commitProviderDraft(p)}
-                        placeholder="Base URL"
-                        aria-label={`${p.name} Base URL`}
-                        className="px-2.5 py-2 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-main)]"
-                      />
+                    <div className={`grid grid-cols-1 ${advancedMode || !PRIMARY_PROVIDER_IDS.has(p.id) ? 'md:grid-cols-3' : 'md:grid-cols-2'} gap-2 text-xs`}>
+                      {(advancedMode || !PRIMARY_PROVIDER_IDS.has(p.id)) && (
+                        <input
+                          value={draft.baseUrl}
+                          onChange={(e) =>
+                            setProviderDrafts((prev) => ({
+                              ...prev,
+                              [p.id]: { ...draft, baseUrl: e.target.value, dirty: true },
+                            }))
+                          }
+                          onBlur={() => void commitProviderDraft(p)}
+                          placeholder="Base URL"
+                          aria-label={`${p.name} Base URL`}
+                          className="px-2.5 py-2 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-main)]"
+                        />
+                      )}
                       <input
                         type="password"
                         value={draft.apiKey}
@@ -1293,9 +1559,11 @@ export function SettingsCenter({
                         }
                         onBlur={() => void commitProviderDraft(p)}
                         placeholder={
-                          hasStoredKey && isMaskedSecretValue(p.apiKey)
-                            ? '已配置（留空保持不变）'
-                            : '填入 API Key'
+                          p.kind === 'ollama' || p.id === 'lmstudio_local'
+                            ? '本地模型无需 API Key（留空即可）'
+                            : hasStoredKey && isMaskedSecretValue(p.apiKey)
+                              ? '已配置（留空保持不变）'
+                              : '填入 API Key'
                         }
                         aria-label={`${p.name} API Key`}
                         className="px-2.5 py-2 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] text-[var(--text-main)]"
@@ -1331,60 +1599,83 @@ export function SettingsCenter({
                     )}
                   </div>
                 );
-              })}
-            </div>
+              };
 
-            <div className="p-4 rounded-xl border border-dashed border-[var(--border-strong)] space-y-2.5">
-              <div className="text-xs font-semibold text-[var(--text-main)]">添加自定义渠道</div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2 text-xs">
-                <input
-                  value={customName}
-                  onChange={(e) => setCustomName(e.target.value)}
-                  placeholder="渠道名称"
-                  className="px-2.5 py-2 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
-                />
-                <select
-                  value={customKind}
-                  onChange={(e) => setCustomKind(e.target.value as ProviderKind)}
-                  aria-label="协议类型"
-                  className="px-2.5 py-2 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
-                >
-                  <option value="openai">OpenAI 协议</option>
-                  <option value="anthropic">Anthropic 协议</option>
-                  <option value="gemini">Gemini 协议</option>
-                  <option value="ollama">Ollama 本地</option>
-                </select>
-                <input
-                  value={customUrl}
-                  onChange={(e) => setCustomUrl(e.target.value)}
-                  placeholder="https://.../v1"
-                  className="px-2.5 py-2 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
-                />
-                <input
-                  type="password"
-                  value={customKey}
-                  onChange={(e) => setCustomKey(e.target.value)}
-                  placeholder="API Key"
-                  className="px-2.5 py-2 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
-                />
-                <div className="flex gap-2">
-                  <input
-                    value={customModel}
-                    onChange={(e) => setCustomModel(e.target.value)}
-                    placeholder="模型名（逗号分隔）"
-                    className="flex-1 min-w-0 px-2.5 py-2 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => void addCustomProvider()}
-                    aria-label="添加自定义模型渠道"
-                    className="inline-flex items-center justify-center px-3 py-2 rounded-lg bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] cursor-pointer apple-press shrink-0"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-            </div>
+              return (
+                <>
+                  <div className="space-y-3">{primaryProviders.map(renderProviderCard)}</div>
+
+                  <div className="pt-2 border-t border-[var(--border-soft)] space-y-3">
+                    <button
+                      type="button"
+                      onClick={() => setShowExtraProviders((v) => !v)}
+                      className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-main)] cursor-pointer"
+                    >
+                      {extraExpanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+                      海外模型、中转站与自定义渠道（{secondaryProviders.length}）
+                    </button>
+
+                    {extraExpanded && (
+                      <div className="space-y-3">
+                        {secondaryProviders.map(renderProviderCard)}
+
+                        <div className="p-4 rounded-xl border border-dashed border-[var(--border-strong)] space-y-2.5">
+                          <div className="text-xs font-semibold text-[var(--text-main)]">添加自定义渠道</div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2 text-xs">
+                            <input
+                              value={customName}
+                              onChange={(e) => setCustomName(e.target.value)}
+                              placeholder="渠道名称"
+                              className="px-2.5 py-2 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
+                            />
+                            <select
+                              value={customKind}
+                              onChange={(e) => setCustomKind(e.target.value as ProviderKind)}
+                              aria-label="协议类型"
+                              className="px-2.5 py-2 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
+                            >
+                              <option value="openai">OpenAI 协议</option>
+                              <option value="anthropic">Anthropic 协议</option>
+                              <option value="gemini">Gemini 协议</option>
+                              <option value="ollama">Ollama 本地</option>
+                            </select>
+                            <input
+                              value={customUrl}
+                              onChange={(e) => setCustomUrl(e.target.value)}
+                              placeholder="https://.../v1"
+                              className="px-2.5 py-2 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
+                            />
+                            <input
+                              type="password"
+                              value={customKey}
+                              onChange={(e) => setCustomKey(e.target.value)}
+                              placeholder="API Key"
+                              className="px-2.5 py-2 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
+                            />
+                            <div className="flex gap-2">
+                              <input
+                                value={customModel}
+                                onChange={(e) => setCustomModel(e.target.value)}
+                                placeholder="模型名（逗号分隔）"
+                                className="flex-1 min-w-0 px-2.5 py-2 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-main)]"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => void addCustomProvider()}
+                                aria-label="添加自定义模型渠道"
+                                className="inline-flex items-center justify-center px-3 py-2 rounded-lg bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] cursor-pointer apple-press shrink-0"
+                              >
+                                <Plus className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </>
+              );
+            })()}
           </div>
         )}
 

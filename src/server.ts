@@ -486,6 +486,7 @@ export async function startTimeHeronServer(opts?: StartServerOptions): Promise<R
         ? req.body.sessionId.trim()
         : 'boss';
     const rawImages = Array.isArray(req.body?.images) ? req.body.images : [];
+    const uploadsRoot = path.resolve(uploadsDir);
     const safeImages = rawImages
       .slice(0, 4)
       .map((item: any) => {
@@ -495,7 +496,6 @@ export async function startTimeHeronServer(opts?: StartServerOptions): Promise<R
         const rawPath = String(item?.filePath || '');
         // Security: only allow files strictly inside uploadsDir
         const resolved = rawPath ? path.resolve(rawPath) : '';
-        const uploadsRoot = path.resolve(uploadsDir);
         if (!resolved || (!resolved.startsWith(uploadsRoot + path.sep) && resolved !== uploadsRoot)) {
           return null;
         }
@@ -505,8 +505,30 @@ export async function startTimeHeronServer(opts?: StartServerOptions): Promise<R
       })
       .filter((x: any): x is NonNullable<typeof x> => Boolean(x));
 
-    if (!message && safeImages.length === 0) {
-      res.status(400).json({ error: '消息或图片不能同时为空' });
+    const rawFiles = Array.isArray(req.body?.files) ? req.body.files : [];
+    const safeFiles = rawFiles
+      .slice(0, 6)
+      .map((item: any) => {
+        const name = String(item?.name || 'file').slice(0, 180);
+        const mimeType = item?.mimeType ? String(item.mimeType).slice(0, 120) : undefined;
+        const rawPath = String(item?.filePath || '');
+        // Security: only allow files strictly inside uploadsDir
+        const resolved = rawPath ? path.resolve(rawPath) : '';
+        if (!resolved || (!resolved.startsWith(uploadsRoot + path.sep) && resolved !== uploadsRoot)) {
+          return null;
+        }
+        if (!fs.existsSync(resolved)) return null;
+        try {
+          if (!fs.statSync(resolved).isFile()) return null;
+        } catch {
+          return null;
+        }
+        return { name, ...(mimeType ? { mimeType } : {}), filePath: resolved, size: Number(item?.size || 0) || undefined };
+      })
+      .filter((x: any): x is NonNullable<typeof x> => Boolean(x));
+
+    if (!message && safeImages.length === 0 && safeFiles.length === 0) {
+      res.status(400).json({ error: '消息或附件不能同时为空' });
       return;
     }
     const rawThinking = req.body?.thinkingLevel;
@@ -518,6 +540,7 @@ export async function startTimeHeronServer(opts?: StartServerOptions): Promise<R
         sessionId,
         thinkingLevel,
         images: safeImages.length > 0 ? safeImages : undefined,
+        files: safeFiles.length > 0 ? safeFiles : undefined,
       });
       broadcast({ type: 'sessions:updated', data: ctx.sessions.listSessions() });
       res.json({ ok: true, ...out });
@@ -989,7 +1012,15 @@ export async function startTimeHeronServer(opts?: StartServerOptions): Promise<R
     if (req.body?.mcpServers) {
       void ctx.mcpSkills.syncServers().catch(() => undefined);
     }
+    if (req.body?.browser) {
+      void ctx.browser.refreshKernelIfChanged().catch(() => undefined);
+    }
     res.json({ config: ctx.llm.getSanitizedConfig() });
+  });
+
+  app.get('/api/providers/detect-local', async (_req, res) => {
+    const runtimes = await ctx.llm.detectLocalRuntimes();
+    res.json({ ok: true, runtimes });
   });
 
   app.post('/api/providers/test', async (req, res) => {
@@ -1920,6 +1951,45 @@ export async function startTimeHeronServer(opts?: StartServerOptions): Promise<R
   app.get('/api/browser/status', async (_req, res) => {
     const status = await ctx.browser.getStatus();
     res.json({ ok: true, status });
+  });
+
+  app.get('/api/browser/kernels', (_req, res) => {
+    const catalog = ctx.browser.getKernelCatalog();
+    res.json({ ok: true, ...catalog });
+  });
+
+  app.post('/api/browser/kernel', async (req, res) => {
+    try {
+      const mode = req.body?.mode === 'custom' ? 'custom' : 'auto';
+      const presetId = typeof req.body?.presetId === 'string' ? req.body.presetId.trim() : mode;
+      const rawPath = typeof req.body?.executablePath === 'string' ? req.body.executablePath.trim() : '';
+      let resolvedPath = '';
+      if (mode === 'custom') {
+        if (!rawPath) {
+          res.status(400).json({ ok: false, error: '请填入或选择浏览器内核可执行文件路径' });
+          return;
+        }
+        const resolved = ctx.browser.resolveCustomKernelPath(rawPath);
+        if (!resolved) {
+          res.status(400).json({ ok: false, error: `未找到可执行文件：${rawPath}` });
+          return;
+        }
+        resolvedPath = resolved;
+      }
+      ctx.llm.updateConfig({
+        browser: {
+          mode,
+          presetId: presetId || mode,
+          executablePath: resolvedPath,
+        },
+      });
+      await ctx.browser.refreshKernelIfChanged();
+      const status = await ctx.browser.getStatus();
+      const catalog = ctx.browser.getKernelCatalog();
+      res.json({ ok: true, status, catalog, config: ctx.llm.getSanitizedConfig() });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
   });
 
   app.post('/api/browser/launch', async (req, res) => {

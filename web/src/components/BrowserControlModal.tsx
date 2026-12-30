@@ -14,7 +14,9 @@ import {
   ChevronDown,
   CornerDownLeft,
   Send,
+  Sliders,
 } from 'lucide-react';
+import { BrowserKernelPicker } from './BrowserKernelPicker';
 
 interface BrowserTab {
   index: number;
@@ -82,6 +84,7 @@ export function BrowserControlModal({ onClose }: { onClose: () => void }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [imgKey, setImgKey] = useState<string>(() => String(Date.now()));
+  const [kernelPanelOpen, setKernelPanelOpen] = useState(false);
 
   const previewContainerRef = useRef<HTMLDivElement | null>(null);
   const previewImgRef = useRef<HTMLImageElement | null>(null);
@@ -311,16 +314,40 @@ export function BrowserControlModal({ onClose }: { onClose: () => void }) {
               </span>
             )}
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="关闭浏览器控制窗口"
-            title="关闭 (Esc)"
-            className="p-1.5 rounded-lg text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-main)] cursor-pointer transition-colors"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setKernelPanelOpen((v) => !v)}
+              className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-xs font-medium cursor-pointer transition-colors apple-press ${
+                kernelPanelOpen
+                  ? 'border-[var(--accent-ring)] bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                  : 'border-[var(--border-soft)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:text-[var(--text-main)]'
+              }`}
+            >
+              <Sliders className="w-3.5 h-3.5" /> 选择内核
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="关闭浏览器控制窗口"
+              title="关闭 (Esc)"
+              className="p-1.5 rounded-lg text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-main)] cursor-pointer transition-colors"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
+
+        {(kernelPanelOpen || (status && !status.available)) && (
+          <div className="p-3.5 rounded-2xl bg-[var(--bg-canvas)]/70 border border-[var(--border-soft)]">
+            <BrowserKernelPicker
+              compact
+              onKernelChanged={async () => {
+                await refreshStatus();
+              }}
+            />
+          </div>
+        )}
 
         <div className="flex flex-wrap items-center gap-2">
           <button
@@ -538,11 +565,11 @@ export function BrowserControlModal({ onClose }: { onClose: () => void }) {
             <div className="text-center p-8 space-y-2 text-xs text-[var(--text-muted)] max-w-md mx-auto">
               <Globe className="w-7 h-7 mx-auto opacity-30" />
               <div className="font-medium text-[var(--text-secondary)]">
-                {status?.available ? '浏览器未启动' : '未检测到 Chrome / Edge 浏览器'}
+                {status?.available ? '浏览器未启动' : '未检测到可用的浏览器内核'}
               </div>
               {!status?.available && (
                 <div className="text-[11px] leading-relaxed">
-                  请安装 Google Chrome 或 Microsoft Edge，或通过环境变量 <code className="px-1 py-0.5 rounded bg-[var(--bg-subtle)] font-mono">TIMEHERON_CHROME_PATH</code> 指定可执行文件路径后重试。
+                  可在上方直接下载 Chrome / Edge / CloakBrowser（开源反指纹内核），或指定电脑上已安装的浏览器路径。
                 </div>
               )}
             </div>

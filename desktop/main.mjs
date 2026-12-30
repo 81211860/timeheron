@@ -992,6 +992,18 @@ function registerIpcHandlers() {
     return res.filePaths[0];
   });
 
+  ipcMain.handle('timeheron:select-file', async (event) => {
+    if (!isAuthorizedIpcSender(event)) return null;
+    const owner = BrowserWindow.fromWebContents(event.sender) || (isWindowAlive(mainWindow) ? mainWindow : undefined);
+    const dialogOpts = {
+      properties: ['openFile'],
+      title: '选择浏览器可执行文件或应用',
+    };
+    const res = owner ? await dialog.showOpenDialog(owner, dialogOpts) : await dialog.showOpenDialog(dialogOpts);
+    if (res.canceled || !res.filePaths || res.filePaths.length === 0) return null;
+    return res.filePaths[0];
+  });
+
   ipcMain.handle('timeheron:shell-open-path', async (event, targetPath) => {
     if (!isAuthorizedIpcSender(event)) return '未授权的调用来源';
     try {

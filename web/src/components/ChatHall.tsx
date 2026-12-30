@@ -32,11 +32,15 @@ import {
   Slash,
   AlertCircle,
   Play,
+  FileText,
+  Ban,
 } from 'lucide-react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import type {
+  AppConfig,
   BuiltinSkillRecipe,
+  FileAttachment,
   IdeaCard,
   ImageAttachment,
   PermissionMode,
@@ -48,6 +52,7 @@ import type {
 import { stripMarkdownForSpeech } from '../utils';
 import { HeronMark } from './HeronMark';
 import { ConfirmDialog } from './ConfirmDialog';
+import { OnboardingCard } from './OnboardingCard';
 
 const THINKING_OPTIONS: Array<{ id: ThinkingLevel; short: string; label: string }> = [
   { id: 'auto', short: '思考·自动', label: '自动' },
@@ -149,6 +154,8 @@ export function ChatHall({
   onTogglePermissionMode,
   onToggleDrawer,
   onOpenMemory,
+  config,
+  onSaveConfig,
   needsApiKey,
   onOpenSettings,
   wechatConnected,
@@ -157,6 +164,8 @@ export function ChatHall({
   onSendMessage,
   onRegenerateTurn,
   onStop,
+  onSteerTask,
+  onCancelTask,
   onAcceptIdea,
   onDismissIdea,
   onPatrolNow,
@@ -186,20 +195,31 @@ export function ChatHall({
   onTogglePermissionMode: () => void;
   onToggleDrawer: () => void;
   onOpenMemory: () => void;
+  config?: AppConfig | null;
+  onSaveConfig?: (patch: Partial<AppConfig>) => Promise<void>;
   needsApiKey?: boolean;
   onOpenSettings?: () => void;
   wechatConnected?: boolean;
   onOpenWechatQr?: () => void;
   onOpenBrowser?: () => void;
-  onSendMessage: (msg: string, images?: ImageAttachment[]) => Promise<{ ok: boolean; error?: string }>;
+  onSendMessage: (
+    msg: string,
+    images?: ImageAttachment[],
+    files?: FileAttachment[]
+  ) => Promise<{ ok: boolean; error?: string }>;
   onRegenerateTurn: (turnId: string, editedMessage?: string) => Promise<{ ok: boolean; error?: string }>;
   onStop: () => void;
+  onSteerTask?: (id: string, instruction: string) => Promise<void>;
+  onCancelTask?: (id: string) => void;
   onAcceptIdea: (id: string) => void;
   onDismissIdea: (id: string) => void;
   onPatrolNow: () => Promise<void>;
 }) {
   const [input, setInput] = useState('');
   const [pendingImages, setPendingImages] = useState<ImageAttachment[]>([]);
+  const [pendingFiles, setPendingFiles] = useState<FileAttachment[]>([]);
+  const [inlineSteerText, setInlineSteerText] = useState('');
+  const [inlineSteerBusy, setInlineSteerBusy] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
   const [composerError, setComposerError] = useState('');
@@ -501,9 +521,10 @@ export function ChatHall({
     const isRecipe = explicitText !== undefined;
     const text = (explicitText ?? input).trim();
     const imgsToSend = isRecipe ? [] : pendingImages;
-    if ((!text && imgsToSend.length === 0) || isGenerating) return;
+    const filesToSend = isRecipe ? [] : pendingFiles;
+    if ((!text && imgsToSend.length === 0 && filesToSend.length === 0) || isGenerating) return;
     if (needsApiKey) {
-      setComposerError('尚未配置可用的模型渠道，请先点击上方「去设置」启用一个 API 渠道。');
+      setComposerError('尚未配置可用的模型渠道，请先在上方完成 30 秒连接。');
       return;
     }
 
@@ -514,15 +535,25 @@ export function ChatHall({
     // Immediate recipes consume only an active slash query, never the draft's attachments.
     const shouldClearInput = !isRecipe || slashActive;
     if (shouldClearInput) setInput('');
-    if (!isRecipe) setPendingImages([]);
+    if (!isRecipe) {
+      setPendingImages([]);
+      setPendingFiles([]);
+    }
     autoScrollRef.current = true;
 
-    const res = await onSendMessage(text, imgsToSend.length > 0 ? imgsToSend : undefined);
+    const res = await onSendMessage(
+      text,
+      imgsToSend.length > 0 ? imgsToSend : undefined,
+      filesToSend.length > 0 ? filesToSend : undefined
+    );
     if (!res.ok) {
       // P1-17: Never silently drop user draft or attachments on failure!
       if (shouldClearInput) setInput((cur) => cur || input);
       if (imgsToSend.length > 0) {
         setPendingImages((cur) => (cur.length > 0 ? cur : imgsToSend));
+      }
+      if (filesToSend.length > 0) {
+        setPendingFiles((cur) => (cur.length > 0 ? cur : filesToSend));
       }
       setComposerError(res.error || '发送失败，已保留你的草稿，请重试');
       return;
@@ -572,8 +603,16 @@ export function ChatHall({
             ].slice(0, 4)
           );
         } else {
-          setInput((prev) =>
-            `${prev ? prev + '\n' : ''}我刚上传了文件「${data.name}」（路径：${data.path}），帮我看看并按需处理。`
+          setPendingFiles((prev) =>
+            [
+              ...prev,
+              {
+                name: data.name || file.name,
+                mimeType: data.mimeType || file.type || undefined,
+                filePath: data.path,
+                size: data.size || file.size,
+              },
+            ].slice(0, 6)
           );
         }
       }
@@ -1151,7 +1190,15 @@ export function ChatHall({
         className="flex-1 overflow-y-auto px-4 sm:px-8 pt-4 pb-44 muse-scroll"
       >
         <div className="max-w-[740px] mx-auto space-y-7">
-          {needsApiKey && (
+          {needsApiKey && onSaveConfig && onOpenSettings ? (
+            <div className="pt-4">
+              <OnboardingCard
+                config={config ?? null}
+                onSaveConfig={onSaveConfig}
+                onOpenFullSettings={onOpenSettings}
+              />
+            </div>
+          ) : needsApiKey ? (
             <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-soft)] px-4 py-3 flex items-center justify-between gap-3 shadow-[var(--shadow-card)]">
               <span className="text-[13px] text-[var(--text-secondary)]">
                 首次使用：填入任意模型 API Key（或开启本地 Ollama）即可开聊
@@ -1166,7 +1213,7 @@ export function ChatHall({
                 </button>
               )}
             </div>
-          )}
+          ) : null}
 
           {turns.length === 0 && !isGenerating && (
             <div className="pt-16 sm:pt-24 space-y-8">
@@ -1234,9 +1281,54 @@ export function ChatHall({
                     </div>
                   )}
 
+                  {turn.files && turn.files.length > 0 && (
+                    <div className="flex flex-wrap justify-end gap-1.5 max-w-[82%]">
+                      {turn.files.map((f, idx) => (
+                        <span
+                          key={`${f.filePath}_${idx}`}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-surface)] text-xs text-[var(--text-main)] shadow-2xs"
+                        >
+                          <FileText className="w-3.5 h-3.5 text-[var(--accent-text)] shrink-0" />
+                          <span className="max-w-[200px] truncate">{f.name}</span>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
                   {isEditingThis ? (
                     <div className="w-full max-w-[88%] rounded-2xl bg-[var(--bg-surface)] border border-[var(--accent-ring)] p-3 space-y-2 shadow-[var(--shadow-card)]">
-                      <textarea
+                      {pendingFiles.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 pb-1">
+                {pendingFiles.map((f, idx) => (
+                  <div
+                    key={`${f.filePath}_${idx}`}
+                    className="inline-flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-subtle)] text-xs text-[var(--text-main)] max-w-[240px]"
+                  >
+                    <FileText className="w-3.5 h-3.5 text-[var(--accent-text)] shrink-0" />
+                    <span className="truncate" title={f.name}>
+                      {f.name}
+                    </span>
+                    {typeof f.size === 'number' && f.size > 0 && (
+                      <span className="text-[10.5px] text-[var(--text-muted)] shrink-0 tabular-nums">
+                        {f.size < 1024 * 1024
+                          ? `${Math.max(1, Math.round(f.size / 1024))}KB`
+                          : `${(f.size / (1024 * 1024)).toFixed(1)}MB`}
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setPendingFiles((prev) => prev.filter((_, i) => i !== idx))}
+                      aria-label={`移除附件 ${f.name}`}
+                      className="p-0.5 rounded-full hover:bg-[var(--bg-surface)] text-[var(--text-muted)] hover:text-[var(--text-main)] cursor-pointer shrink-0"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <textarea
                         autoFocus
                         rows={3}
                         value={editingTurnText}
@@ -1579,6 +1671,74 @@ export function ChatHall({
             </div>
           )}
 
+          {/* Invisible Short-Context Long-Task Progress & Live Steering Strip (zero token/compaction jargon) */}
+          {activeRunning && (
+            <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-soft)] shadow-[var(--shadow-card)] px-3.5 py-2.5 space-y-2">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="w-2 h-2 rounded-full bg-[var(--accent-ring)] animate-pulse shrink-0" />
+                  <span className="font-medium text-[var(--text-main)] truncate">{activeRunning.title}</span>
+                  <span className="text-[11.5px] text-[var(--text-muted)] shrink-0 tabular-nums">
+                    正在处理第 {Math.max(1, activeRunning.currentStep)} 步
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={onToggleDrawer}
+                    className="text-[11.5px] text-[var(--accent-text)] hover:underline cursor-pointer"
+                  >
+                    详情
+                  </button>
+                  {onCancelTask && (
+                    <button
+                      type="button"
+                      onClick={() => onCancelTask(activeRunning.id)}
+                      className="inline-flex items-center gap-0.5 text-[11.5px] text-[var(--danger-text)] hover:opacity-80 cursor-pointer"
+                    >
+                      <Ban className="w-3 h-3" /> 停止
+                    </button>
+                  )}
+                </div>
+              </div>
+              {activeRunning.currentAction && (
+                <div className="text-[11.5px] text-[var(--text-muted)] truncate">{activeRunning.currentAction}</div>
+              )}
+              {onSteerTask && (
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    const note = inlineSteerText.trim();
+                    if (!note || inlineSteerBusy) return;
+                    setInlineSteerBusy(true);
+                    try {
+                      await onSteerTask(activeRunning.id, note);
+                      setInlineSteerText('');
+                    } finally {
+                      setInlineSteerBusy(false);
+                    }
+                  }}
+                  className="flex items-center gap-1.5"
+                >
+                  <input
+                    value={inlineSteerText}
+                    onChange={(e) => setInlineSteerText(e.target.value)}
+                    placeholder="中途补充或调整要求，下一步直接生效…"
+                    aria-label="中途补充任务要求"
+                    className="flex-1 min-w-0 h-7 px-2.5 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-canvas)] text-xs text-[var(--text-main)] placeholder:text-[var(--text-muted)] outline-none focus:border-[var(--accent-ring)]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={inlineSteerBusy || !inlineSteerText.trim()}
+                    className="h-7 px-2.5 rounded-lg bg-[var(--accent)] text-white text-xs font-medium hover:bg-[var(--accent-hover)] disabled:opacity-35 cursor-pointer shrink-0 apple-press"
+                  >
+                    补充
+                  </button>
+                </form>
+              )}
+            </div>
+          )}
+
           <form
             onSubmit={handleSubmit}
             onDragOver={(e) => {
@@ -1650,6 +1810,37 @@ export function ChatHall({
                     <span>加图</span>
                   </button>
                 )}
+              </div>
+            )}
+
+            {pendingFiles.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 pb-1">
+                {pendingFiles.map((f, idx) => (
+                  <div
+                    key={`${f.filePath}_${idx}`}
+                    className="inline-flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-subtle)] text-xs text-[var(--text-main)] max-w-[240px]"
+                  >
+                    <FileText className="w-3.5 h-3.5 text-[var(--accent-text)] shrink-0" />
+                    <span className="truncate" title={f.name}>
+                      {f.name}
+                    </span>
+                    {typeof f.size === 'number' && f.size > 0 && (
+                      <span className="text-[10.5px] text-[var(--text-muted)] shrink-0 tabular-nums">
+                        {f.size < 1024 * 1024
+                          ? `${Math.max(1, Math.round(f.size / 1024))}KB`
+                          : `${(f.size / (1024 * 1024)).toFixed(1)}MB`}
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setPendingFiles((prev) => prev.filter((_, i) => i !== idx))}
+                      aria-label={`移除附件 ${f.name}`}
+                      className="p-0.5 rounded-full hover:bg-[var(--bg-surface)] text-[var(--text-muted)] hover:text-[var(--text-main)] cursor-pointer shrink-0"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </div>
+                ))}
               </div>
             )}
 
@@ -1819,10 +2010,10 @@ export function ChatHall({
               ) : (
                 <button
                   type="submit"
-                  disabled={needsApiKey || (!input.trim() && pendingImages.length === 0)}
+                  disabled={needsApiKey || (!input.trim() && pendingImages.length === 0 && pendingFiles.length === 0)}
                   aria-label="发送消息"
                   className="w-8 h-8 rounded-[10px] bg-[var(--accent)] text-white flex items-center justify-center hover:bg-[var(--accent-hover)] disabled:opacity-35 cursor-pointer apple-press shrink-0"
-                  title={needsApiKey ? '请先在设置中配置并启用模型渠道' : '发送 (Enter)'}
+                  title={needsApiKey ? '请先完成上方模型连接' : '发送 (Enter)'}
                 >
                   <Send className="w-3.5 h-3.5" />
                 </button>

@@ -5,14 +5,14 @@
   <p>24K 甜点区稳跑长任务 · 纯本地 SQLite 记忆与全文文件夹搜索（无向量库） · 写前 Diff 与一键回滚 · 微信扫码遥控与手机审批 · 0-Token 哨兵 · MCP / ACP / Skills · 三端安装包双击即用</p>
   <p>
     <a href="README_EN.md"><strong>English README</strong></a> ·
-    <a href="#v111-核心亮点">v1.1.1 亮点</a> ·
+    <a href="#v120-核心亮点">v1.2.0 亮点</a> ·
     <a href="#为什么选时间鹤核心优势对比">核心优势</a> ·
     <a href="#实测基准数据">实测基准</a> ·
     <a href="#快速开始">快速开始</a> ·
     <a href="https://github.com/81211860/timeheron/releases">桌面安装包下载</a>
   </p>
   <p>
-    <img src="https://img.shields.io/badge/Version-v1.1.1-0071E3?style=flat-square" alt="Version v1.1.1" />
+    <img src="https://img.shields.io/badge/Version-v1.2.0-0071E3?style=flat-square" alt="Version v1.2.0" />
     <img src="https://img.shields.io/badge/macOS_%7C_Windows_%7C_Linux-Desktop_App-1D1D1F?style=flat-square" alt="Cross Platform Desktop App" />
     <img src="https://img.shields.io/badge/Node.js-%E2%89%A522.13-3A3A3C?style=flat-square" alt="Node >= 22.13" />
     <img src="https://img.shields.io/badge/SQLite-WAL%20%2B%20FTS5-1D7A43?style=flat-square" alt="SQLite WAL + FTS5" />
@@ -34,14 +34,14 @@
 
 ---
 
-## v1.1.1 核心亮点
+## v1.2.0 核心亮点
 
-1. **全新 Apple 质感桌面界面**：浅色 / 深色双主题、系统无衬线字体、磨砂可收起侧栏、WCAG 无障碍对比度全通过，支持 `⌘,` / `⌘\` / `Esc` 快捷键与桌面端全局快捷浮窗（`⌘/Ctrl + Shift + Space`）。
-2. **多会话完整工作流 + `/` 快捷配方**：支持多话题新建、切换、重命名、全文搜索、编辑重发、重新生成、Markdown 导出，以及 6 套开箱即用的 `/` 日常效率配方。
-3. **纯本地文件夹全文知识库 + 免装 Office 解析**：内置纯 JS 解析器直读 `.docx` / `.xlsx` / `.pptx` / `.pdf`；在「记忆 → 工具 → 索引文件夹」手动一键建立本地 FTS5 全文索引，**无需向量数据库**即可在对话里跨整个文件夹秒搜文档。
-4. **文件安全网（写前 Diff + 任务级一键回滚）& 手机审批**：写入前可预览 Unified Diff，支持微信短号（`批准 #xxxx`）与 Telegram 按钮审批。改写或删除前，单个文件或目录 ≤ 25 MB 才保存内容快照；撤销移动或重命名时，通过原子重命名将文件移回原位。删除优先进系统废纸篓，移入失败则中止。
-5. **0-Token 文件夹 / 网页哨兵监控**：文件夹按文件名（相对路径）、大小和修改时间计算 SHA-256 指纹，网页按提取的正文内容计算指纹。定时巡检时，**指纹不变就不调用模型（0 Token）**。
-6. **可选本机记忆 MCP Server**：默认关闭；按需开启后，本机 `http://127.0.0.1:3800/mcp`（Bearer Token 独立鉴权）可把你的时间鹤本地记忆与授权文档库共享给 Claude Code / Cursor / Codex 等 MCP 客户端。
+1. **面向纯小白的 30 秒开箱引导 + 渐进式高级模式**：首次打开直接提供国产主流预设（DeepSeek / 硅基流动 / 通义千问 / 智谱 GLM / Kimi，附官方获取 Key 直达链接），并**自动探测本机已运行的 Ollama / LM Studio 一键免费启用**；MCP / ACP / 插件 / 多渠道 IM / Cron / Git 时光机等开发者能力默认收进「高级 / 开发者模式」开关，小白零门槛、极客一键全开。
+2. **隐形短上下文长任务 + 清洁文件附件**：后台长任务在对话底部直接展示紧凑进度条（「正在处理第 X 步」+「中途补充」输入框），把短上下文自动瘦身与接力完全藏在幕后、用结果说话；同时修复 Ollama 默认 2K/4K `num_ctx` 静默截断暗坑，本地小模型也能稳跑几十步长活。拖入 Word / Excel / PPT / PDF 以清洁文件胶囊展示，告别乱路径。
+3. **内置浏览器支持用户自选内核（含指纹浏览器 & 自定义路径）**：安装包维持轻量（~148 MB），默认自动复用本机 Chrome / Edge；同时可在设置或浏览器弹窗中自由切换本机其他内核、选用开源反指纹内核（如适合外贸/多账号隔离的 **CloakBrowser**），或自定义任意 Chromium 系内核路径。
+4. **纯本地文件夹全文知识库 + 免装 Office 解析**：内置纯 JS 解析器直读 `.docx` / `.xlsx` / `.pptx` / `.pdf`；在「记忆 → 本地文件」一键建立本地 FTS5 全文索引，**无需向量数据库**即可在对话里跨整个文件夹秒搜文档。
+5. **文件安全网（写前 Diff + 任务级一键回滚）& 手机审批**：写入前可预览 Unified Diff，支持微信短号（`批准 #xxxx`）与 Telegram 按钮审批。改写或删除前，单个文件或目录 ≤ 25 MB 才保存内容快照；撤销移动或重命名时，通过原子重命名将文件移回原位。删除优先进系统废纸篓，移入失败则中止。
+6. **0-Token 文件夹 / 网页哨兵监控 & Apple 质感桌面端**：浅色 / 深色双主题、全局快捷浮窗（`⌘/Ctrl + Shift + Space`）、6 套 `/` 日常效率配方；文件夹/网页指纹不变就不调用模型（0 Token）。
 
 ---
 

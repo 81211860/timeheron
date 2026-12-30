@@ -1135,3 +1135,133 @@ test('v1.1.1: web tasks stay local and failed remote tasks send no artifact data
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('v1.2.0: Ollama streamChat explicitly sends options.num_ctx aligned with budgets to prevent silent truncation', async () => {
+  const tmp = makeTempDir('timeheron-v120-ollama-');
+  const receivedBodies: Array<Record<string, any>> = [];
+  const mockOllama = http.createServer((req, res) => {
+    if (req.url === '/api/chat' && req.method === 'POST') {
+      let raw = '';
+      req.on('data', (chunk) => {
+        raw += String(chunk);
+      });
+      req.on('end', () => {
+        receivedBodies.push(JSON.parse(raw));
+        res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
+        res.write(JSON.stringify({ message: { role: 'assistant', content: 'ok' }, done: false }) + '\n');
+        res.end(JSON.stringify({ done: true, prompt_eval_count: 120, eval_count: 12 }) + '\n');
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((resolve) => mockOllama.listen(0, '127.0.0.1', () => resolve()));
+  const addr = mockOllama.address() as { port: number };
+  const k = await bootMuseKernel(tmp);
+  try {
+    const cfg = k.ctx.llm.getConfig();
+    k.ctx.llm.updateConfig({
+      providers: cfg.providers.map((p) =>
+        p.id === 'ollama_local'
+          ? { ...p, enabled: true, baseUrl: `http://127.0.0.1:${addr.port}`, models: ['qwen2.5:14b'] }
+          : p
+      ),
+      roles: {
+        ...cfg.roles,
+        worker: { ...cfg.roles.worker, providerId: 'ollama_local', model: 'qwen2.5:14b', maxTokens: 16384 },
+      },
+      budgets: { ...cfg.budgets, workerMaxTokens: 24000, hardCeilingTokens: 64000 },
+    });
+
+    const out = await k.ctx.llm.streamChat({
+      role: 'worker',
+      messages: [{ role: 'user', content: 'ping ollama' }],
+    });
+    assert.equal(out.content, 'ok');
+    assert.equal(receivedBodies.length, 1);
+    assert.equal(receivedBodies[0].options?.num_ctx, 32768);
+
+    // Clamp to hardCeilingTokens when configured to 32000
+    k.ctx.llm.updateConfig({
+      budgets: { ...k.ctx.llm.getConfig().budgets, workerMaxTokens: 28000, hardCeilingTokens: 32000 },
+    });
+    await k.ctx.llm.streamChat({
+      role: 'worker',
+      messages: [{ role: 'user', content: 'ping clamped' }],
+    });
+    assert.equal(receivedBodies[1].options?.num_ctx, 32000);
+  } finally {
+    await k.stop();
+    await new Promise<void>((resolve) => mockOllama.close(() => resolve()));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('v1.2.0: browser kernel catalog, custom path selection, domestic presets & clean file attachment context', async () => {
+  const tmp = makeTempDir('timeheron-v120-ux-');
+  const srv = await startTimeHeronServer({ host: '127.0.0.1', port: 0, dataDir: tmp });
+  try {
+    // 1. Fresh config defaults: advancedMode=false & domestic presets upfront
+    const cfgRes = await fetch(`${srv.url}/api/config`).then((r) => r.json());
+    assert.equal(cfgRes.config.advancedMode, false);
+    const ids = (cfgRes.config.providers as Array<{ id: string }>).map((p) => p.id);
+    for (const expectedId of ['deepseek_official', 'siliconflow', 'dashscope', 'zhipu', 'moonshot', 'ollama_local', 'lmstudio_local']) {
+      assert.ok(ids.includes(expectedId), `missing preset ${expectedId}`);
+    }
+
+    // 2. Local runtime auto-probe endpoint
+    const localProbe = await fetch(`${srv.url}/api/providers/detect-local`).then((r) => r.json());
+    assert.equal(localProbe.ok, true);
+    assert.ok(Array.isArray(localProbe.runtimes));
+    assert.ok(localProbe.runtimes.some((rt: any) => rt.id === 'ollama'));
+    assert.ok(localProbe.runtimes.some((rt: any) => rt.id === 'lmstudio'));
+
+    // 3. Browser kernel catalog & custom executable validation
+    const catalog = await fetch(`${srv.url}/api/browser/kernels`).then((r) => r.json());
+    assert.equal(catalog.ok, true);
+    assert.ok(catalog.recommended.some((r: any) => r.id === 'cloakbrowser'));
+    assert.ok(catalog.recommended.some((r: any) => r.id === 'chrome'));
+
+    const badKernel = await fetch(`${srv.url}/api/browser/kernel`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'custom', executablePath: path.join(tmp, 'does-not-exist-browser') }),
+    });
+    assert.equal(badKernel.status, 400);
+
+    const fakeBin = path.join(tmp, 'fake-cloakbrowser');
+    fs.writeFileSync(fakeBin, '#!/bin/sh\necho ok\n', 'utf8');
+    const okKernel = await fetch(`${srv.url}/api/browser/kernel`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'custom', presetId: 'custom', executablePath: fakeBin }),
+    }).then((r) => r.json());
+    assert.equal(okKernel.ok, true);
+    assert.equal(okKernel.config.browser.mode, 'custom');
+    assert.equal(okKernel.config.browser.executablePath, path.resolve(fakeBin));
+
+    const autoKernel = await fetch(`${srv.url}/api/browser/kernel`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'auto' }),
+    }).then((r) => r.json());
+    assert.equal(autoKernel.ok, true);
+    assert.equal(autoKernel.config.browser.mode, 'auto');
+
+    // 4. Chat file attachment path-traversal guard: outside uploadsDir must be stripped -> 400 empty
+    const traversalChat = await fetch(`${srv.url}/api/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        message: '',
+        files: [{ name: 'passwd', filePath: '/etc/hosts' }],
+      }),
+    });
+    assert.equal(traversalChat.status, 400);
+  } finally {
+    await srv.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

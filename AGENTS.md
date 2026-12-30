@@ -9,13 +9,13 @@
 
 **TimeHeron（时间鹤）** 是一款**本地优先（Local-First）的私人 AI 助理**，目标用户是想双击开箱即用、用有限上下文预算稳定跑完复杂长任务的个人用户。核心护城河：
 
-1. **短上下文稳跑长任务**：`sssm-loop.ts`（Tier-1 零 LLM 观察掩码/可逆折叠 ReFold + 24K 甜点区 7 段式 Handover + 质检返修 + 中途纠偏 + AWM 技能草稿沉淀）。
-2. **单文件百万字本地记忆**：`aoci-memory.ts` + `memory-store.ts`（Node 内置 `node:sqlite` WAL + FTS5 + 纯 JS `Float32Array` 混合检索 + 双时态 `valid_to` + 闲时睡眠巩固 + Git 时光机）。
-3. **免穿透手机远控闭环**：`bot-bridges.ts`（个人微信 ClawBot 扫码 / QQ WebSocket / Telegram 长轮询 / 飞书 / 企微）+ 手机端短号/按钮远程审批 + 成品文件回传 + 语音条 STT。
-4. **桌面与生态联动**：持久化 Playwright 浏览器 ARIA 无障碍树 + 按需 SoM 视觉兜底（`browser-controller.ts`）、MCP Client（按需搜索 + Elicitation + Code Mode）、反向暴露本机记忆与通知 MCP Server（`mcp-server-host.ts`）、ACP 外部本机 Agent 编排（`acp-agents.ts`）、0-Token 事件驱动哨兵（`watchers.ts`）、Electron 托盘常驻与全局快捷浮窗（`desktop/main.mjs`）。
+1. **短上下文稳跑长任务**：`sssm-loop.ts`（Tier-1 零 LLM 观察掩码/可逆折叠 ReFold + 24K 甜点区 7 段式 Handover + 质检返修 + 中途纠偏；面向小白默认隐形，只显示步骤与中途补充，统计留在设置页）。
+2. **单文件百万字本地记忆与全文知识库**：`aoci-memory.ts` + `memory-store.ts` + `doc-engine.ts`（Node 内置 `node:sqlite` WAL + FTS5 + 中文 Bigram + 2 跳图谱 + 双时态 `valid_to` + 闲时睡眠巩固 + Git 时光机 + 手动一键索引授权文件夹全文检索，**零向量库、零后台静默 Embedding**）。
+3. **免穿透手机远控闭环**：`bot-bridges.ts`（个人微信 ClawBot 扫码 / QQ WebSocket / Telegram 长轮询 / 飞书 / 企微）+ 手机端短号/按钮远程审批 + 成品回传（Telegram/飞书支持文件回传，微信支持分段正文报告）+ 显式 opt-in 语音 STT。
+4. **面向小白的渐进式界面 + 开放生态**：默认关闭 `advancedMode`（首页 30 秒国产/本地模型引导卡 + 微信扫码 + 极简记忆与本地知识库 + 清洁附件胶囊），开启高级模式后完整露出 MCP Client（按需 `mcp_search_tools`）、可选反向本地记忆 MCP Server（`mcp-server-host.ts`）、ACP 外部本机 Agent 编排（`acp-agents.ts`）、Cordis 热插拔插件、0-Token 哨兵（`watchers.ts`）、多 IM 渠道与 Git 时光机；内置持久化 Playwright 浏览器（ARIA 无障碍树 + 用户自选内核，支持 Chrome / Edge / CloakBrowser 反指纹内核 / 自定义路径）。
 
 ### 架构硬红线
-- **保持轻量单机定位**：严禁引入 Docker、外置图库/向量库（Neo4j/Qdrant）、或数百 MB 的原生二进制依赖（如 `sqlite-vec` 动态库、ONNX Runtime、`whisper.cpp` 原生二进制打包）。优先使用 Node 内置能力（`node:sqlite`、`node:crypto`、`node:vm`）与轻量纯 JS 库（如 `jszip`）。
+- **保持轻量单机定位**：严禁引入 Docker、外置图库/向量库（Neo4j/Qdrant）、或数百 MB 的原生二进制依赖（如 `sqlite-vec` 动态库、ONNX Runtime、`whisper.cpp` 或直接往安装包塞 200MB+ 独立浏览器内核）。优先使用 Node 内置能力（`node:sqlite`、`node:crypto`）与轻量纯 JS 库（如 `jszip`）；浏览器内核由用户按需选用本机 Chrome/Edge/CloakBrowser 或自定义路径。
 - **严禁泄露隐私**：测试与开发一律使用独立临时 `TIMEHERON_DATA_DIR`（如 `/tmp/...`），严禁把用户真实 `data/`、API Key、微信 Token、个人路径写入代码或提交到 Git。
 
 ---
@@ -32,23 +32,23 @@ src/
     context-budget.ts           # 四阶段上下文预算压缩
     official-bots.ts            # 官方 Bot 协议工具
   plugins/
-    config-llm.ts               # 多模型适配 (OpenAI/Anthropic/Gemini/Ollama)、RouteLLM 级联、STT/Embedding
-    memory-store.ts             # SQLite WAL + FTS5 + 纯 JS 向量 RRF + 双时态记忆表
-    aoci-memory.ts              # 记忆沉淀、睡眠巩固、Git 时光机与文件夹扫描
-    doc-engine.ts               # 大文档精读、纯 JS jszip Office (.docx/.xlsx/.pptx) 解析、托管文件夹增量索引
-    sentinel-gate.ts            # 安全护栏、路径物理防逃逸、CaMeL 污点追踪、审批短号、文件快照与一键回滚
-    sssm-loop.ts                # Pi Worker 长任务循环、Tier-1 零 LLM 可逆折叠、AWM 技能沉淀
+    config-llm.ts               # 多模型适配 (OpenAI/Anthropic/Gemini/Ollama 含 num_ctx 防截断)、RouteLLM 级联、本地运行时探测、显式 STT
+    memory-store.ts             # SQLite WAL + FTS5 + 2 跳轻图 + 双时态记忆表（零向量库）
+    aoci-memory.ts              # 记忆沉淀、睡眠巩固、Git 时光机与文件夹目录扫描
+    doc-engine.ts               # 大文档精读、纯 JS jszip Office (.docx/.xlsx/.pptx) 解析、手动授权文件夹 FTS5 全文知识库
+    sentinel-gate.ts            # 安全护栏、路径物理防逃逸、CaMeL 污点追踪、审批短号、写前 Diff 快照与原子移动/一键回滚
+    sssm-loop.ts                # Pi Worker 长任务循环、Tier-1 零 LLM 可逆折叠、24K 甜点 Handover
     session-log.ts              # 多会话 JSONL/SQLite 日志与检索导出
-    toolbox.ts                  # 工具注册表（文件/命令/搜索/文档/外部工具桥接）
-    boss-orchestrator.ts        # 主对话编排、多会话/重生成、任务派发与审批/成品回推
-    browser-controller.ts       # Playwright 持久化浏览器、ARIA 快照、按需 SoM、通用滚轮滑动
-    mcp-skills.ts               # MCP Client、动态工具搜索、Elicitation、Code Mode、SKILL.md 管理
+    toolbox.ts                  # 工具注册表（文件/命令/搜索/文档/知识库 doc_search_knowledge/外部工具桥接）
+    boss-orchestrator.ts        # 主对话编排、多会话/重生成/清洁文件附件、任务派发与审批/成品回推
+    browser-controller.ts       # Playwright 持久化浏览器、ARIA 快照、用户自选内核（Chrome/Edge/CloakBrowser/自定义）、通用滚轮滑动
+    mcp-skills.ts               # MCP Client、动态按需工具搜索（mcp_search_tools）、SKILL.md 管理
     mcp-server-host.ts          # 反向暴露仅回环 + Bearer Token 本地个人记忆与通知 MCP Server
     acp-agents.ts               # 本机外部 Agent 发现 (PATH + 常见 App 内置路径) 与 ACP/CLI 编排
     plugin-creator.ts           # Cordis 热插拔本地插件管理（mtime 热重载）
-    bot-bridges.ts              # 微信/QQ/TG/飞书长连接、手机审批拦截、成品文件回传、语音条转文字
+    bot-bridges.ts              # 微信/QQ/TG/飞书长连接、手机审批拦截、远程任务完工回推、语音条转文字
     scheduler.ts                # 严格 5 位 Cron 校验与自然语言定时任务
-    proactive-ideas.ts          # 主动巡检与技能草稿确认卡片
+    proactive-ideas.ts          # 主动巡检与建议卡片
     watchers.ts                 # 0-Token 文件夹/网页 Hash Diff 哨兵与 6 个内置 /技能 配方
 web/src/                        # React + Vite + Tailwind CSS v4 前端（Apple HIG 视觉体系）
 desktop/                        # Electron 主进程 (main.mjs) 与预加载安全桥 (preload.cjs)
@@ -93,6 +93,7 @@ tests/                          # sentinel-hardening.test.ts / v2-upgrade.test.t
   - 传入外部 `opts.signal` 时必须用 `AbortSignal.any([opts.signal, AbortSignal.timeout(ms)])`，写 `opts.signal ?? timeout` 会让超时失效。
   - 流式读取超时/中止务必 `reader.cancel().catch(() => {})` 防连接泄漏。
   - OpenAI 推理模型（`o1`/`o3`/`o4-mini`）用 `max_completion_tokens` 替代 `max_tokens`。
+  - Ollama `/api/chat` **必须显式传入 `options.num_ctx`**（按角色软预算与 `hardCeilingTokens` 计算并向上对齐 4K），否则 Ollama 默认 2K/4K 会静默截断系统提示词与工具定义。
   - 改动工具调用协议时，需兼顾 OpenAI、Anthropic（`tool_use`/`tool_result` block）、Gemini（`functionDeclarations`）、Ollama（`/api/chat` tools）四条链路。
 - **macOS 桌面端 `PATH` 缺失（`mcp-skills.ts`、`acp-agents.ts`）**：
   - macOS 打包后的 GUI 应用不继承交互式 Shell 的 `PATH`，直接 spawn `npx`/`uvx`/`codex` 会报 `ENOENT`。必须主动补齐 `/opt/homebrew/bin`、`/usr/local/bin`、`~/.nvm`、`~/.volta/bin` 以及常见 App 内置路径（如 `/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin`）。

@@ -253,10 +253,15 @@ ${living.entityDirectory ? `\n### 你平时记在心里的线索轮廓\n${living
           hasImgs && !baseText.includes('本地路径：')
             ? `\n[附带 ${t.images!.length} 张图片：${t.images!.map((i) => `${i.name}${i.filePath ? `（本地路径：${i.filePath}）` : ''}`).join('、')}]`
             : '';
+        const hasFiles = t.files && t.files.length > 0;
+        const fileNote =
+          hasFiles && !baseText.includes('本地路径：')
+            ? `\n[附带 ${t.files!.length} 个文档附件：${t.files!.map((f) => `${f.name}（本地路径：${f.filePath}）`).join('、')}]`
+            : '';
         const hydrated = hasImgs && imageTurnSeqs.has(t.seq) ? hydrateTurnImages(t.images) : undefined;
         return {
           role: (t.role === 'system_notice' ? 'user' : t.role) as ChatMessage['role'],
-          content: `${baseText}${imgNote}`.trim(),
+          content: `${baseText}${imgNote}${fileNote}`.trim(),
           ...(hydrated ? { images: hydrated } : {}),
         };
       });

@@ -5,6 +5,7 @@ import { Context, Service } from '@deepseek-ai/cordis';
 import type {
   AppConfig,
   ChatMessage,
+  LocalRuntimeProbeResult,
   ProviderConfig,
   RoleKey,
   ThinkingLevel,
@@ -60,16 +61,8 @@ const DEFAULT_CONFIG: AppConfig = {
   assistantName: 'TimeHeron',
   personaStyle: '',
   permissionMode: 'balanced',
+  advancedMode: false,
   providers: [
-    {
-      id: 'openai_compat',
-      name: 'OpenAI 兼容渠道 (NewAPI / OneAPI / 中转)',
-      kind: 'openai',
-      baseUrl: 'https://api.openai.com/v1',
-      apiKey: '',
-      models: ['gpt-4o', 'gpt-4o-mini'],
-      enabled: false,
-    },
     {
       id: 'deepseek_official',
       name: 'DeepSeek 官方',
@@ -77,6 +70,69 @@ const DEFAULT_CONFIG: AppConfig = {
       baseUrl: 'https://api.deepseek.com/v1',
       apiKey: '',
       models: ['deepseek-chat', 'deepseek-reasoner'],
+      enabled: false,
+    },
+    {
+      id: 'siliconflow',
+      name: '硅基流动 (SiliconFlow)',
+      kind: 'openai',
+      baseUrl: 'https://api.siliconflow.cn/v1',
+      apiKey: '',
+      models: ['Qwen/Qwen3-32B', 'deepseek-ai/DeepSeek-V3', 'Qwen/Qwen2.5-72B-Instruct'],
+      enabled: false,
+    },
+    {
+      id: 'dashscope',
+      name: '通义千问 (阿里云百炼)',
+      kind: 'openai',
+      baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+      apiKey: '',
+      models: ['qwen-plus', 'qwen-max', 'qwen-turbo'],
+      enabled: false,
+    },
+    {
+      id: 'zhipu',
+      name: '智谱 GLM',
+      kind: 'openai',
+      baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
+      apiKey: '',
+      models: ['glm-4-plus', 'glm-4-flash'],
+      enabled: false,
+    },
+    {
+      id: 'moonshot',
+      name: 'Kimi (月之暗面)',
+      kind: 'openai',
+      baseUrl: 'https://api.moonshot.cn/v1',
+      apiKey: '',
+      models: ['kimi-k2-0711-preview', 'moonshot-v1-auto'],
+      enabled: false,
+    },
+    {
+      id: 'ollama_local',
+      name: 'Ollama 本地免费模型',
+      kind: 'ollama',
+      baseUrl: 'http://127.0.0.1:11434',
+      apiKey: '',
+      models: ['qwen2.5:14b', 'llama3.1:8b'],
+      enabled: false,
+    },
+    {
+      id: 'lmstudio_local',
+      name: 'LM Studio 本地免费模型',
+      kind: 'openai',
+      baseUrl: 'http://127.0.0.1:1234/v1',
+      apiKey: '',
+      models: ['local-model'],
+      enabled: false,
+    },
+    {
+      id: 'openai_compat',
+      name: 'OpenAI 兼容渠道 (NewAPI / OneAPI / 中转)',
+      kind: 'openai',
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: '',
+      models: ['gpt-4o', 'gpt-4o-mini'],
       enabled: false,
     },
     {
@@ -113,15 +169,6 @@ const DEFAULT_CONFIG: AppConfig = {
       baseUrl: 'https://openrouter.ai/api/v1',
       apiKey: '',
       models: ['anthropic/claude-sonnet-4', 'google/gemini-2.5-flash', 'deepseek/deepseek-chat'],
-      enabled: false,
-    },
-    {
-      id: 'ollama_local',
-      name: 'Ollama 本地离线模型',
-      kind: 'ollama',
-      baseUrl: 'http://127.0.0.1:11434',
-      apiKey: '',
-      models: ['qwen2.5:14b', 'llama3.1:8b'],
       enabled: false,
     },
   ],
@@ -232,6 +279,11 @@ const DEFAULT_CONFIG: AppConfig = {
   mcpServer: {
     enabled: false,
     token: '',
+  },
+  browser: {
+    mode: 'auto',
+    executablePath: '',
+    presetId: 'auto',
   },
   watchers: [],
 };
@@ -440,6 +492,7 @@ export class ConfigLlmService extends Service {
       const merged: AppConfig = {
         ...def,
         ...raw,
+        advancedMode: typeof raw.advancedMode === 'boolean' ? raw.advancedMode : false,
         roles: { ...def.roles, ...(raw.roles || {}) },
         budgets: { ...def.budgets, ...(raw.budgets || {}) },
         proactive: { ...def.proactive, ...(raw.proactive || {}) },
@@ -447,6 +500,7 @@ export class ConfigLlmService extends Service {
         voice: normalizedVoice,
         desktop: { ...(def.desktop || {}), ...(raw.desktop || {}) },
         mcpServer: { ...(def.mcpServer || {}), ...(raw.mcpServer || {}) },
+        browser: { ...(def.browser || {}), ...(raw.browser || {}) },
         watchers: Array.isArray(raw.watchers) ? raw.watchers : (def.watchers || []),
         providers: raw.providers && raw.providers.length > 0 ? raw.providers : def.providers,
       };
@@ -557,6 +611,10 @@ export class ConfigLlmService extends Service {
         }
       : current.mcpServer;
 
+    const nextBrowser = patch.browser
+      ? { ...(current.browser || {}), ...patch.browser }
+      : current.browser;
+
     const nextRemote = patch.remote
       ? {
           ...current.remote,
@@ -623,6 +681,7 @@ export class ConfigLlmService extends Service {
       voice: nextVoice,
       desktop: nextDesktop,
       mcpServer: nextMcpServer,
+      browser: nextBrowser,
       watchers: patch.watchers !== undefined ? patch.watchers : current.watchers,
     };
 
@@ -636,6 +695,52 @@ export class ConfigLlmService extends Service {
       }
     }
     return snapshot;
+  }
+
+  /**
+   * Fast loopback-only probe for local free LLM runtimes (Ollama on :11434 and LM Studio on :1234).
+   * Never makes external network requests.
+   */
+  async detectLocalRuntimes(): Promise<LocalRuntimeProbeResult[]> {
+    const probeOllama = async (): Promise<LocalRuntimeProbeResult> => {
+      const baseUrl = 'http://127.0.0.1:11434';
+      try {
+        const resp = await fetch(`${baseUrl}/api/tags`, {
+          signal: AbortSignal.timeout(1200),
+        });
+        if (!resp.ok) {
+          return { id: 'ollama', name: 'Ollama', baseUrl, kind: 'ollama', running: false, models: [] };
+        }
+        const json = (await resp.json().catch(() => ({}))) as { models?: Array<{ name?: string }> };
+        const models = Array.isArray(json.models)
+          ? json.models.map((m) => String(m?.name || '').trim()).filter(Boolean)
+          : [];
+        return { id: 'ollama', name: 'Ollama', baseUrl, kind: 'ollama', running: true, models };
+      } catch {
+        return { id: 'ollama', name: 'Ollama', baseUrl, kind: 'ollama', running: false, models: [] };
+      }
+    };
+
+    const probeLmStudio = async (): Promise<LocalRuntimeProbeResult> => {
+      const baseUrl = 'http://127.0.0.1:1234/v1';
+      try {
+        const resp = await fetch(`${baseUrl}/models`, {
+          signal: AbortSignal.timeout(1200),
+        });
+        if (!resp.ok) {
+          return { id: 'lmstudio', name: 'LM Studio', baseUrl, kind: 'openai', running: false, models: [] };
+        }
+        const json = (await resp.json().catch(() => ({}))) as { data?: Array<{ id?: string }> };
+        const models = Array.isArray(json.data)
+          ? json.data.map((m) => String(m?.id || '').trim()).filter(Boolean)
+          : [];
+        return { id: 'lmstudio', name: 'LM Studio', baseUrl, kind: 'openai', running: true, models };
+      } catch {
+        return { id: 'lmstudio', name: 'LM Studio', baseUrl, kind: 'openai', running: false, models: [] };
+      }
+    };
+
+    return Promise.all([probeOllama(), probeLmStudio()]);
   }
 
   getMetrics(): UsageMetrics {
@@ -2165,17 +2270,35 @@ export class ConfigLlmService extends Service {
       };
     });
 
+    const dedupedTools = dedupeTools(opts.tools);
+
+    // Fix Ollama silent 2K/4K truncation: explicitly pass options.num_ctx aligned with budgets
+    const roleSoftCap =
+      opts.role === 'worker'
+        ? this.configCache.budgets.workerMaxTokens || 24000
+        : this.configCache.budgets.bossEoCCMaxTokens || 48000;
+    const hardCap = this.configCache.budgets.hardCeilingTokens || 200000;
+    const estInputTokens = Math.ceil(
+      (JSON.stringify(formattedMessages).length + (dedupedTools.length > 0 ? JSON.stringify(dedupedTools).length : 0)) /
+        3
+    );
+    const outReserve = Math.min(opts.maxTokens ?? 4096, 8192);
+    const rawNumCtx = Math.max(16384, roleSoftCap + outReserve, estInputTokens + outReserve);
+    const roundedNumCtx = Math.ceil(rawNumCtx / 4096) * 4096;
+    const maxSafeOllamaCtx = Math.min(Math.max(16384, hardCap), 131072);
+    const targetNumCtx = Math.min(roundedNumCtx, maxSafeOllamaCtx);
+
     const body: Record<string, unknown> = {
       model,
       messages: formattedMessages,
       stream: true,
       options: {
+        num_ctx: targetNumCtx,
         ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
         ...(opts.maxTokens !== undefined ? { num_predict: opts.maxTokens } : {}),
       },
     };
 
-    const dedupedTools = dedupeTools(opts.tools);
     if (dedupedTools.length > 0) {
       body.tools = dedupedTools;
     }

@@ -20,6 +20,7 @@ import type {
   AppConfig,
   ApprovalRequest,
   ArtifactRecord,
+  FileAttachment,
   IdeaCard,
   ImageAttachment,
   MemorySnapshot,
@@ -612,7 +613,8 @@ export function App() {
 
   const handleSendMessage = async (
     message: string,
-    images?: ImageAttachment[]
+    images?: ImageAttachment[],
+    files?: FileAttachment[]
   ): Promise<{ ok: boolean; error?: string }> => {
     setIsGenerating(true);
     setStreamingText('');
@@ -629,6 +631,7 @@ export function App() {
           sessionId,
           thinkingLevel,
           ...(images && images.length > 0 ? { images } : {}),
+          ...(files && files.length > 0 ? { files } : {}),
         }),
       });
       if (!resp.ok) {
@@ -1136,6 +1139,8 @@ export function App() {
               }}
               onToggleDrawer={() => setDrawerOpen((v) => !v)}
               onOpenMemory={() => setNav('memory')}
+              config={config}
+              onSaveConfig={handleSaveConfig}
               needsApiKey={needsApiKey}
               onOpenSettings={() => {
                 setSettingsInitialTab('providers');
@@ -1147,6 +1152,8 @@ export function App() {
               onSendMessage={handleSendMessage}
               onRegenerateTurn={handleRegenerateTurn}
               onStop={handleStop}
+              onSteerTask={handleSteerTask}
+              onCancelTask={handleCancelTask}
               onAcceptIdea={handleAcceptIdea}
               onDismissIdea={handleDismissIdea}
               onPatrolNow={handlePatrolNow}
@@ -1162,6 +1169,7 @@ export function App() {
                   tasks={tasks}
                   approvals={approvals}
                   softCap={config?.budgets.workerMaxTokens ?? 24000}
+                  advancedMode={Boolean(config?.advancedMode)}
                   onClose={() => setDrawerOpen(false)}
                   onApprove={handleApprove}
                   onReject={handleReject}
@@ -1267,7 +1275,9 @@ export function App() {
                         )}
 
                         <div className="text-[12px] text-[var(--text-muted)] tabular-nums">
-                          执行 {t.currentStep} 步 · 峰值 {(t.peakContextTokens / 1000).toFixed(1)}K · 压缩 {t.compactionCount} 次 · 省下 ~{(t.tokensSavedEstimate / 1000).toFixed(1)}K tokens
+                          {config?.advancedMode
+                            ? `执行 ${t.currentStep} 步 · 峰值 ${(t.peakContextTokens / 1000).toFixed(1)}K · 压缩 ${t.compactionCount} 次 · 省下 ~${(t.tokensSavedEstimate / 1000).toFixed(1)}K tokens`
+                            : `共处理 ${t.currentStep} 步`}
                         </div>
 
                         {t.artifacts.length > 0 && (
@@ -1346,7 +1356,12 @@ export function App() {
 
         {nav === 'memory' && (
           <Suspense fallback={<LazyFallback />}>
-            <MemoryStudio memory={memory} onRefresh={refreshAll} />
+            <MemoryStudio
+              memory={memory}
+              advancedMode={Boolean(config?.advancedMode)}
+              onSaveConfig={handleSaveConfig}
+              onRefresh={refreshAll}
+            />
           </Suspense>
         )}
 
@@ -1357,6 +1372,7 @@ export function App() {
               ideas={ideas}
               schedules={schedules}
               watchers={watchers}
+              advancedMode={Boolean(config?.advancedMode)}
               onSaveConfig={handleSaveConfig}
               onPatrolNow={handlePatrolNow}
               onRefreshAll={refreshAll}

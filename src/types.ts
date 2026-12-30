@@ -152,6 +152,32 @@ export interface LocalMcpServerConfig {
   token?: string;
 }
 
+export interface BrowserEngineConfig {
+  mode?: 'auto' | 'custom';
+  executablePath?: string;
+  presetId?: string;
+}
+
+export interface DetectedBrowserOption {
+  id: string;
+  name: string;
+  executablePath: string;
+  category: 'system' | 'fingerprint' | 'playwright';
+  installed: boolean;
+  description?: string;
+  downloadUrl?: string;
+  installHint?: string;
+}
+
+export interface LocalRuntimeProbeResult {
+  id: 'ollama' | 'lmstudio';
+  name: string;
+  baseUrl: string;
+  kind: 'ollama' | 'openai';
+  running: boolean;
+  models: string[];
+}
+
 export interface WatcherRule {
   id: string;
   name: string;
@@ -175,6 +201,7 @@ export interface AppConfig {
   assistantName: string;
   personaStyle?: string;
   permissionMode?: PermissionMode;
+  advancedMode?: boolean;
   providers: ProviderConfig[];
   roles: Record<RoleKey, RoleRouteConfig>;
   budgets: ContextBudgetConfig;
@@ -185,6 +212,7 @@ export interface AppConfig {
   voice?: VoiceConfig;
   desktop?: DesktopConfig;
   mcpServer?: LocalMcpServerConfig;
+  browser?: BrowserEngineConfig;
   watchers?: WatcherRule[];
 }
 
@@ -199,6 +227,13 @@ export interface ImageAttachment {
   mimeType: string;
   url: string;
   filePath?: string;
+  size?: number;
+}
+
+export interface FileAttachment {
+  name: string;
+  mimeType?: string;
+  filePath: string;
   size?: number;
 }
 
@@ -225,6 +260,7 @@ export interface SessionTurn {
   role: 'user' | 'assistant' | 'tool' | 'system_notice';
   content: string;
   images?: ImageAttachment[];
+  files?: FileAttachment[];
   reasoning?: string;
   toolCalls?: ToolCallRecord[];
   toolCallId?: string;

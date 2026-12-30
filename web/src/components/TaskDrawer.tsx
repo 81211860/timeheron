@@ -242,6 +242,7 @@ export function TaskDrawer({
   tasks,
   approvals,
   softCap = 24000,
+  advancedMode = false,
   onClose,
   onApprove,
   onReject,
@@ -255,6 +256,7 @@ export function TaskDrawer({
   tasks: TaskRecord[];
   approvals: ApprovalRequest[];
   softCap?: number;
+  advancedMode?: boolean;
   onClose: () => void;
   onApprove: (id: string) => void;
   onReject: (id: string) => void;
@@ -365,24 +367,32 @@ export function TaskDrawer({
                     </div>
                   )}
 
-                  <div className="space-y-1">
+                  {advancedMode ? (
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11.5px] text-[var(--text-muted)] tabular-nums">
+                        <span className="inline-flex items-center gap-1">
+                          <Cpu className="w-3 h-3" />
+                          {(t.activeContextTokens / 1000).toFixed(1)}K / {softCapLabel}
+                          {t.compactionCount > 0 ? ` · 压缩 ${t.compactionCount} 次` : ''}
+                        </span>
+                        <span className="inline-flex items-center gap-1">
+                          <Clock className="w-3 h-3" /> 第 {t.currentStep} 步
+                        </span>
+                      </div>
+                      <div className="h-1.5 bg-[var(--bg-subtle)] rounded-full overflow-hidden">
+                        <div
+                          className={`h-full rounded-full transition-all ${isBurst ? 'bg-[var(--amber-text)]' : 'bg-[var(--accent-ring)]'}`}
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                    </div>
+                  ) : (
                     <div className="flex items-center justify-between text-[11.5px] text-[var(--text-muted)] tabular-nums">
                       <span className="inline-flex items-center gap-1">
-                        <Cpu className="w-3 h-3" />
-                        {(t.activeContextTokens / 1000).toFixed(1)}K / {softCapLabel}
-                        {t.compactionCount > 0 ? ` · 压缩 ${t.compactionCount} 次` : ''}
-                      </span>
-                      <span className="inline-flex items-center gap-1">
-                        <Clock className="w-3 h-3" /> 第 {t.currentStep} 步
+                        <Clock className="w-3 h-3" /> 已处理 {Math.max(0, t.currentStep)} 步
                       </span>
                     </div>
-                    <div className="h-1.5 bg-[var(--bg-subtle)] rounded-full overflow-hidden">
-                      <div
-                        className={`h-full rounded-full transition-all ${isBurst ? 'bg-[var(--amber-text)]' : 'bg-[var(--accent-ring)]'}`}
-                        style={{ width: `${pct}%` }}
-                      />
-                    </div>
-                  </div>
+                  )}
 
                   {t.steeringLog && t.steeringLog.length > 0 && (
                     <div className="space-y-1 pt-0.5">
@@ -486,7 +496,7 @@ export function TaskDrawer({
                       {t.summary && (
                         <div className="whitespace-pre-wrap leading-relaxed">{t.summary.slice(0, 700)}</div>
                       )}
-                      {t.latestHandover && (
+                      {advancedMode && t.latestHandover && (
                         <pre className="whitespace-pre-wrap font-mono text-[10.5px] text-[var(--text-muted)]">
                           {t.latestHandover.rawMarkdown.slice(0, 900)}
                         </pre>

@@ -4,14 +4,14 @@
   <p><strong>Local-First Personal AI Assistant · 24K Sweet-Spot Long-Horizon Agent · Local SQLite Memory & Full-Text Knowledge Search · Pre-Write Diff & Rollback · Mobile Remote Approval</strong></p>
   <p>
     <a href="README.md"><strong>中文文档</strong></a> ·
-    <a href="#whats-new-in-v111">v1.1.1 Highlights</a> ·
+    <a href="#whats-new-in-v120">v1.2.0 Highlights</a> ·
     <a href="#why-timeheron">Why TimeHeron</a> ·
     <a href="#verified-benchmarks">Benchmarks</a> ·
     <a href="#quick-start">Quick Start</a> ·
     <a href="https://github.com/81211860/timeheron/releases">Downloads</a>
   </p>
   <p>
-    <img src="https://img.shields.io/badge/Version-v1.1.1-0071E3?style=flat-square" alt="Version v1.1.1" />
+    <img src="https://img.shields.io/badge/Version-v1.2.0-0071E3?style=flat-square" alt="Version v1.2.0" />
     <img src="https://img.shields.io/badge/macOS_%7C_Windows_%7C_Linux-Desktop_App-1D1D1F?style=flat-square" alt="Cross Platform Desktop App" />
     <img src="https://img.shields.io/badge/Node.js-%E2%89%A522.13-3A3A3C?style=flat-square" alt="Node >= 22.13" />
     <img src="https://img.shields.io/badge/SQLite-WAL%20%2B%20FTS5-1D7A43?style=flat-square" alt="SQLite WAL + FTS5" />
@@ -22,14 +22,14 @@
 
 ---
 
-## What's New in v1.1.1
+## What's New in v1.2.0
 
-1. **Apple HIG-Inspired Desktop UI**: Crisp light & dark palettes, system typography, collapsible frosted sidebar, 40/40 WCAG contrast pass, `⌘, / ⌘\ / Esc` shortcuts, and an Electron **Global Quick Bar** (`⌘/Ctrl + Shift + Space`).
-2. **Multi-Session Workflow & `/` Recipes**: Create, switch, rename, search, edit-and-resend, regenerate, export Markdown transcripts, and launch 6 built-in `/` workflow recipes.
-3. **Pure-Local Folder Full-Text Knowledge Search + Pure-JS Office Parser**: Parse `.docx`, `.xlsx`, `.pptx`, and `.pdf` without installing Office; manually index authorized local folders into `node:sqlite` FTS5 for instant cross-document search with **zero external vector database and zero background cloud embeddings**.
-4. **File Safety Net (Pre-Write Diff + 1-Click Rollback) & Mobile Approvals**: Preview a unified diff before writing and approve changes via WeChat short codes (`批准 #xxxx`) or Telegram buttons. Before edits or deletions, TimeHeron saves content snapshots only for files or directories up to 25 MB each. Rollback undoes moves and renames by atomically renaming the item back to its original path. Deletions go to the OS Trash and stop if the transfer fails.
-5. **0-Token Folder & Webpage Watchers**: Folder watchers compute a SHA-256 fingerprint from each file’s name (relative path), size, and modification time. Webpage watchers fingerprint the extracted page text. Scheduled checks make **zero LLM calls when the fingerprint is unchanged**.
-6. **Optional Local Memory MCP Server**: Disabled by default; when enabled, exposes `http://127.0.0.1:3800/mcp` (loopback-only + Bearer token auth) so Claude Code, Cursor, or Codex can share your local TimeHeron memory and authorized document search.
+1. **30-Second Beginner Onboarding & Progressive Advanced Mode**: First-run setup card with domestic/global presets plus **1-click auto-detection of local Ollama & LM Studio**; developer controls (MCP, ACP, local plugins, multi-IM bridges, raw Cron, Git time machine, budget sliders) stay cleanly tucked behind an optional `Advanced / Developer Mode` toggle (off by default).
+2. **Invisible Short-Context Long Tasks & Clean Document Chips**: Running background tasks surface a quiet inline progress & live-steering bar right above the chat composer without technical token/handover clutter, while explicit Ollama `options.num_ctx` sizing prevents silent 2K/4K truncation on local models. Dragging `.docx` / `.xlsx` / `.pptx` / `.pdf` files shows clean removable attachment chips instead of raw paths.
+3. **User-Selectable Built-In Browser Kernels**: Keeps desktop installers lightweight (~148 MB) by reusing system Chrome/Edge by default, while letting users switch between detected browsers, anti-detect Chromium kernels such as **CloakBrowser** (for multi-account / cross-border isolation), or any custom executable / `.app` path.
+4. **Pure-Local Folder Full-Text Knowledge Search + Pure-JS Office Parser**: Parse `.docx`, `.xlsx`, `.pptx`, and `.pdf` without installing Office; manually index authorized local folders into `node:sqlite` FTS5 for instant cross-document search with **zero external vector database and zero background cloud embeddings**.
+5. **File Safety Net (Pre-Write Diff + 1-Click Rollback) & Mobile Approvals**: Preview a unified diff before writing and approve changes via WeChat short codes (`批准 #xxxx`) or Telegram buttons. Before edits or deletions, TimeHeron saves content snapshots only for files or directories up to 25 MB each. Rollback undoes moves and renames by atomically renaming the item back to its original path. Deletions go to the OS Trash and stop if the transfer fails.
+6. **0-Token Folder & Webpage Watchers + Apple HIG Desktop UI**: Light/dark themes, Global Quick Bar (`⌘/Ctrl + Shift + Space`), 6 built-in `/` recipes, and hash-diff watchers that make **zero LLM calls when nothing changed**.
 
 ---
 

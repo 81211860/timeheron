@@ -5,6 +5,7 @@ import type {
   ApprovalRequest,
   ChatImageInput,
   ChatMessage,
+  FileAttachment,
   ImageAttachment,
   SessionTurn,
   TaskRecord,
@@ -29,6 +30,7 @@ export interface HandleUserMessageOptions {
   skipWait?: boolean;
   thinkingLevel?: ThinkingLevel;
   images?: ImageAttachment[];
+  files?: FileAttachment[];
   /** Internal: skip appending a duplicate user turn when regenerating after exclusive truncation */
   reuseExistingUserTurn?: SessionTurn;
 }
@@ -426,9 +428,11 @@ export class BossOrchestratorService extends Service {
   private isSimpleCasualChat(
     message: string,
     images?: ImageAttachment[],
-    thinkingLevel?: ThinkingLevel
+    thinkingLevel?: ThinkingLevel,
+    files?: FileAttachment[]
   ): boolean {
     if (images && images.length > 0) return false;
+    if (files && files.length > 0) return false;
     if (thinkingLevel === 'high' || thinkingLevel === 'medium') return false;
     const text = message.replace(/^\[来自[^\]]+\]\s*/, '').trim();
     if (!text || text.length > 48) return false;
@@ -525,10 +529,15 @@ ${living.entityDirectory ? `\n### 你平时记在心里的线索轮廓\n${living
         hasImgs && !baseText.includes('本地路径：')
           ? `\n[附带 ${t.images!.length} 张图片：${t.images!.map((i) => `${i.name}${i.filePath ? `（本地路径：${i.filePath}）` : ''}`).join('、')}]`
           : '';
+      const hasFiles = t.files && t.files.length > 0;
+      const fileNote =
+        hasFiles && !baseText.includes('本地路径：')
+          ? `\n[附带 ${t.files!.length} 个文档附件：${t.files!.map((f) => `${f.name}（本地路径：${f.filePath}）`).join('、')}]`
+          : '';
       const hydrated = hasImgs && imageTurnSeqs.has(t.seq) ? hydrateTurnImages(t.images) : undefined;
       return {
         role: (t.role === 'system_notice' ? 'user' : t.role) as ChatMessage['role'],
-        content: `${baseText}${imgNote}`.trim(),
+        content: `${baseText}${imgNote}${fileNote}`.trim(),
         ...(hydrated ? { images: hydrated } : {}),
       };
     });
@@ -629,6 +638,7 @@ ${living.entityDirectory ? `\n### 你平时记在心里的线索轮廓\n${living
       sessionId: sid,
       source: src,
       images: userTurn.images,
+      files: userTurn.files,
       thinkingLevel: opts?.thinkingLevel,
       reuseExistingUserTurn: reuseTurn,
     });
@@ -645,7 +655,14 @@ ${living.entityDirectory ? `\n### 你平时记在心里的线索轮廓\n${living
       const sessionId = (opts?.sessionId || 'boss').trim() || 'boss';
       const runId = shortId('run');
       const images = opts?.images && opts.images.length > 0 ? opts.images : undefined;
-      const effectiveMessage = message.trim() || (images ? '请帮我看看这张图片。' : '');
+      const files = opts?.files && opts.files.length > 0 ? opts.files : undefined;
+      const effectiveMessage =
+        message.trim() ||
+        (files
+          ? `请帮我查看并处理我上传的文件：${files.map((f) => `《${f.name}》`).join('、')}`
+          : images
+            ? '请帮我看看这张图片。'
+            : '');
 
       const userTurn =
         opts?.reuseExistingUserTurn ||
@@ -653,6 +670,7 @@ ${living.entityDirectory ? `\n### 你平时记在心里的线索轮廓\n${living
           role: 'user',
           content: effectiveMessage,
           ...(images ? { images } : {}),
+          ...(files ? { files } : {}),
           source,
         }));
       if (!opts?.reuseExistingUserTurn) {
@@ -677,7 +695,7 @@ ${living.entityDirectory ? `\n### 你平时记在心里的线索轮廓\n${living
         assistantName: appCfg.assistantName,
         personaStyle: appCfg.personaStyle,
       });
-      const isSimpleChat = this.isSimpleCasualChat(effectiveMessage, images, opts?.thinkingLevel);
+      const isSimpleChat = this.isSimpleCasualChat(effectiveMessage, images, opts?.thinkingLevel, files);
 
       try {
         const skillsCatalog = this.ctx.mcpSkills.buildCompactSkillsIndex();

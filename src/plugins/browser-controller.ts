@@ -2,7 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Context, Service } from '@deepseek-ai/cordis';
 import { chromium, type BrowserContext, type Locator, type Page } from 'playwright-core';
-import { detectSystemBrowser } from '../utils/platform.js';
+import {
+  detectSystemBrowser,
+  listAvailableBrowsers,
+  resolveBrowserExecutablePath,
+  type DetectedBrowser,
+} from '../utils/platform.js';
+import type { BrowserEngineConfig, DetectedBrowserOption } from '../types.js';
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -218,13 +224,15 @@ function parseAriaSnapshotMetadata(yaml: string): {
  *   viewport coordinate maps, and guarantees DOM overlay cleanup right after screenshotting.
  */
 export class BrowserControllerService extends Service {
+  static inject = ['llm'];
+
   private profileDir: string;
   private latestScreenshotPath: string;
   private context: BrowserContext | null = null;
   private activePage: Page | null = null;
   private isHeadless = true;
   private screenshotUpdatedAt: string | null = null;
-  private detected = detectSystemBrowser();
+  private launchedExecutablePath = '';
 
   private lastSnapshotMode: 'aria' | 'dom_shadow' = 'aria';
   private ariaRefs = new Set<string>();
@@ -242,11 +250,52 @@ export class BrowserControllerService extends Service {
     });
   }
 
-  getDetectedBrowser() {
-    if (!this.detected) {
-      this.detected = detectSystemBrowser();
+  private getConfiguredBrowser(): BrowserEngineConfig {
+    const raw = this.ctx.llm?.getConfig?.()?.browser;
+    return {
+      mode: raw?.mode === 'custom' ? 'custom' : 'auto',
+      executablePath: typeof raw?.executablePath === 'string' ? raw.executablePath.trim() : '',
+      presetId: typeof raw?.presetId === 'string' ? raw.presetId.trim() : 'auto',
+    };
+  }
+
+  getDetectedBrowser(): DetectedBrowser | null {
+    const cfg = this.getConfiguredBrowser();
+    if (cfg.mode === 'custom' && cfg.executablePath) {
+      return detectSystemBrowser(cfg.executablePath);
     }
-    return this.detected;
+    return detectSystemBrowser();
+  }
+
+  getKernelCatalog(): {
+    current: DetectedBrowser | null;
+    configured: BrowserEngineConfig;
+    installed: DetectedBrowserOption[];
+    recommended: DetectedBrowserOption[];
+    runningExecutablePath: string;
+  } {
+    const configured = this.getConfiguredBrowser();
+    const { installed, recommended } = listAvailableBrowsers();
+    const current = this.getDetectedBrowser();
+    return {
+      current,
+      configured,
+      installed,
+      recommended,
+      runningExecutablePath: this.context ? this.launchedExecutablePath : '',
+    };
+  }
+
+  resolveCustomKernelPath(rawPath: string): string | null {
+    return resolveBrowserExecutablePath(rawPath);
+  }
+
+  async refreshKernelIfChanged(): Promise<void> {
+    if (!this.context) return;
+    const next = this.getDetectedBrowser();
+    if (!next || next.executablePath !== this.launchedExecutablePath) {
+      await this.close();
+    }
   }
 
   getLatestScreenshotPath(): string {
@@ -286,18 +335,22 @@ export class BrowserControllerService extends Service {
     const browser = this.getDetectedBrowser();
     if (!browser) {
       throw new Error(
-        '未检测到可用的 Chrome / Edge / Chromium 浏览器。请安装 Chrome/Edge，或设置环境变量 TIMEHERON_CHROME_PATH，或运行 npx playwright install chromium。'
+        '未检测到可用的浏览器内核。请点击右上角「选择内核」下载安装 Chrome / Edge / CloakBrowser，或指定本机已有浏览器路径。'
       );
     }
 
-    // If switching between headless <-> headed, relaunch cleanly preserving cookies on disk
-    if (this.context && this.isHeadless !== wantHeadless) {
+    // If switching between headless <-> headed or switching browser kernel, relaunch cleanly preserving cookies on disk
+    if (
+      this.context &&
+      (this.isHeadless !== wantHeadless || this.launchedExecutablePath !== browser.executablePath)
+    ) {
       await this.close();
     }
 
     if (!this.context) {
       fs.mkdirSync(this.profileDir, { recursive: true });
       this.isHeadless = wantHeadless;
+      this.launchedExecutablePath = browser.executablePath;
       this.context = await chromium.launchPersistentContext(this.profileDir, {
         executablePath: browser.executablePath,
         headless: wantHeadless,
@@ -311,6 +364,7 @@ export class BrowserControllerService extends Service {
       this.context.on('close', () => {
         this.context = null;
         this.activePage = null;
+        this.launchedExecutablePath = '';
         this.resetPageState();
       });
       this.context.on('page', (p) => {
@@ -337,6 +391,7 @@ export class BrowserControllerService extends Service {
     const ctx = this.context;
     this.context = null;
     this.activePage = null;
+    this.launchedExecutablePath = '';
     this.resetPageState();
     if (ctx) {
       await ctx.close().catch(() => undefined);
